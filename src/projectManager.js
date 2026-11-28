@@ -980,6 +980,10 @@ export async function switchProject(app, id, options = {}) {
         // Sync UI settings
         const spacingEl = document.getElementById('settings-brush-spacing');
         if (spacingEl) spacingEl.value = app.engine.brush.spacing;
+        const spacingValEl = document.getElementById('brush-spacing-val');
+        if (spacingValEl && Number.isFinite(app.engine.brush.spacing)) {
+            spacingValEl.innerText = `${(app.engine.brush.spacing * 100).toFixed(1)}%`;
+        }
 
         if (isNewProject) {
             // Fast-path: brand-new project has 0 chunks, 0 refs, 0 history, 0 timelapse frames!

@@ -21,15 +21,19 @@ import { setupIgnoreSystem } from './ignore.js';
 import { TimelapseRecorder } from './recording.js';
 import { initFluidPaint, activateFluidPaint, deactivateFluidPaint, syncFluidSettingsFromTip, warmFluidSolver } from './tools/fluidPaint.js';
 import { initAirPaint, activateAirPaint, deactivateAirPaint, syncAirSettingsFromTip, warmAirSolver } from './tools/airPaint.js';
-import { initSumiPaint, activateSumiPaint, deactivateSumiPaint, syncSumiSettingsFromTip, syncSumiTip, warmSumiSolver, updateSumiSubtoolUI, stopSumiSimulation } from './tools/sumiPaint.js';
+import { initSumiPaint, activateSumiPaint, deactivateSumiPaint, syncSumiSettingsFromTip, syncSumiTip, warmSumiSolver, updateSumiSubtoolUI, stopSumiSimulation, flushSumiToChunks, sumiSettings } from './tools/sumiPaint.js';
+import { drySettings, getDefaultDryToolConfigs, syncDrySettingsFromTip, syncDryTip, applyDryMediaPreset, updateDryMediaUI, warmDryBrushSolver } from './tools/dryBrush.js';
 import { ensureSmudgeBuffers, warmSmudgeSolver } from './tools/smudge.js';
 import { warmLiquifySolver } from './tools/liquify.js';
 import { warmEraserSolver } from './tools/eraser.js';
+import { warmMainBrushSolver } from './tools/mainBrushGpu.js';
+import { warmWireframeSolver } from './tools/wireframe.js';
 import { acquireBackupCanvas, releaseBackupCanvas } from './engine/backupPool.js';
 import { wasmCore } from './wasm/wasmBridge.js';
 import { PerfMonitor } from './perfMonitor.js';
 import { runPhantomToolsPrewarm } from './tools/prewarm.js';
 import { LayerColorController } from './colorCorrection.js';
+import { initSelectionPanel, activateSelectionPanel, deactivateSelectionPanel, cloneSelectionPath } from './tools/selection.js';
 
 class App {
   constructor() {
@@ -128,52 +132,58 @@ class App {
             const tipSettings = this.getCurrentTipSettings();
             if (tipSettings) {
                 tipSettings.tip = tip;
+                const isMainOrWire = (tool === TOOLS.BRUSH || tool === TOOLS.WIREFRAME);
                 
                 // Set sizes & opacity & flow
-                this.engine.brush.size = tipSettings.size;
-                this.engine.brush.opacity = tipSettings.opacity;
-                this.engine.brush.flow = tipSettings.flow;
-                this.engine.brush.falloff = tipSettings.falloff ?? 0.50;
-                this.engine.brush.liquifyQuality = tipSettings.liquifyQuality ?? 2;
-                this.engine.brush.sumiQuality = tipSettings.sumiQuality ?? 3;
-                this.engine.brush.sumiPauseWhilePainting = !!tipSettings.sumiPauseWhilePainting;
+                this.engine.brush.size = tipSettings.size ?? currentSettings.size ?? 40;
+                this.engine.brush.opacity = tipSettings.opacity ?? currentSettings.opacity ?? 1.0;
+                this.engine.brush.flow = tipSettings.flow ?? currentSettings.flow ?? 1.0;
+                this.engine.brush.falloff = tipSettings.falloff ?? currentSettings.falloff ?? 0.50;
+                this.engine.brush.liquifyQuality = tipSettings.liquifyQuality ?? currentSettings.liquifyQuality ?? 2;
+                this.engine.brush.sumiQuality = tipSettings.sumiQuality ?? currentSettings.sumiQuality ?? 3;
+                this.engine.brush.sumiPauseWhilePainting = !!(tipSettings.sumiPauseWhilePainting ?? currentSettings.sumiPauseWhilePainting);
+                this.engine.brush.sumiUseHeightmap = !!(tipSettings.sumiUseHeightmap ?? currentSettings.sumiUseHeightmap);
+                this.engine.brush.sumiHeightSource = ((tipSettings.sumiHeightSource || currentSettings.sumiHeightSource) === 'layer') ? 'layer' : 'surface';
+                this.engine.brush.airUseHeightmap = !!(tipSettings.airUseHeightmap ?? currentSettings.airUseHeightmap);
+                this.engine.brush.airHeightSource = ((tipSettings.airHeightSource || currentSettings.airHeightSource) === 'layer') ? 'layer' : 'surface';
                 
                 // Sensitivity
-                this.engine.brush.speedSize = tipSettings.speedSize;
-                this.engine.brush.speedOpacity = tipSettings.speedOpacity;
-                this.engine.brush.speedValue = tipSettings.speedValue;
-                this.engine.brush.speedHue = tipSettings.speedHue;
-                this.engine.brush.speedHeight = tipSettings.speedHeight ?? 0;
-                this.engine.brush.speedWater = tipSettings.speedWater ?? (tool === TOOLS.SUMI ? -45 : 0);
-                this.engine.brush.speedMax = tipSettings.speedMax ?? 5.0;
+                this.engine.brush.speedSize = tipSettings.speedSize ?? currentSettings.speedSize ?? 0;
+                this.engine.brush.speedOpacity = tipSettings.speedOpacity ?? currentSettings.speedOpacity ?? 0;
+                this.engine.brush.speedValue = tipSettings.speedValue ?? currentSettings.speedValue ?? 0;
+                this.engine.brush.speedHue = tipSettings.speedHue ?? currentSettings.speedHue ?? 0;
+                this.engine.brush.speedHeight = tipSettings.speedHeight ?? currentSettings.speedHeight ?? 0;
+                this.engine.brush.speedWater = tipSettings.speedWater ?? currentSettings.speedWater ?? (tool === TOOLS.SUMI ? -45 : 0);
+                this.engine.brush.speedMax = tipSettings.speedMax ?? currentSettings.speedMax ?? 5.0;
                 
-                // Impasto
-                this.engine.brush.paintHeight = (tool === TOOLS.ERASER || tool === TOOLS.SMUDGE) ? 0 : (tipSettings.paintHeight || 0);
-                this.engine.brush.oiliness = (tool === TOOLS.ERASER || tool === TOOLS.SMUDGE) ? 0 : (tipSettings.oiliness ?? 0.5);
-                this.engine.brush.airbrush = (tool === TOOLS.ERASER) ? 0 : (tipSettings.airbrush || 0);
+                // Impasto & Airbrush
+                this.engine.brush.paintHeight = (tool === TOOLS.BRUSH) ? (tipSettings.paintHeight ?? currentSettings.paintHeight ?? 0) : 0;
+                this.engine.brush.oiliness = (tool === TOOLS.BRUSH) ? (tipSettings.oiliness ?? currentSettings.oiliness ?? 0.5) : 0;
+                this.engine.brush.airbrush = (tool === TOOLS.BRUSH || tool === TOOLS.SMUDGE) ? (tipSettings.airbrush ?? currentSettings.airbrush ?? 0) : 0;
                 
                 // Spacing, Pressure, Jitter
-                this.engine.brush.spacing = tipSettings.spacing ?? 0.05;
-                this.engine.brush.pressureEnabled = tipSettings.pressureEnabled ?? true;
-                this.engine.brush.pressureOpacityInfluence = tipSettings.pressureOpacityInfluence ?? ((tool === TOOLS.SMUDGE || tool === TOOLS.WIREFRAME || tool === TOOLS.SUMI) ? 0.0 : 1.0);
-                this.engine.brush.pressureSizeInfluence = tipSettings.pressureSizeInfluence ?? 1.0;
-                this.engine.brush.jitterSize = (tipSettings.jitterSize ?? 0) / 100;
-                this.engine.brush.jitterAngle = ((tipSettings.jitterAngle ?? 0) * Math.PI) / 180;
-                this.engine.brush.jitterPos = (tipSettings.jitterPos ?? 0) / 100;
-                this.engine.brush.jitterHue = (tipSettings.jitterHue ?? 0) / 100;
+                this.engine.brush.spacing = tipSettings.spacing ?? currentSettings.spacing ?? 0.05;
+                this.engine.brush.pressureEnabled = tipSettings.pressureEnabled ?? currentSettings.pressureEnabled ?? true;
+                this.engine.brush.pressureInfluence = tipSettings.pressureInfluence ?? currentSettings.pressureInfluence ?? 1.0;
+                this.engine.brush.pressureOpacityInfluence = tipSettings.pressureOpacityInfluence ?? currentSettings.pressureOpacityInfluence ?? ((tool === TOOLS.SMUDGE || tool === TOOLS.WIREFRAME || tool === TOOLS.SUMI) ? 0.0 : 1.0);
+                this.engine.brush.pressureSizeInfluence = tipSettings.pressureSizeInfluence ?? currentSettings.pressureSizeInfluence ?? 1.0;
+                this.engine.brush.jitterSize = (tipSettings.jitterSize ?? currentSettings.jitterSize ?? 0) / 100;
+                this.engine.brush.jitterAngle = ((tipSettings.jitterAngle ?? currentSettings.jitterAngle ?? 0) * Math.PI) / 180;
+                this.engine.brush.jitterPos = (tipSettings.jitterPos ?? currentSettings.jitterPos ?? 0) / 100;
+                this.engine.brush.jitterHue = (tipSettings.jitterHue ?? currentSettings.jitterHue ?? 0) / 100;
                 
                 // Smudge
-                this.engine.brush.smudgeFlowBoost = tipSettings.smudgeFlowBoost ?? 1.0;
-                this.engine.brush.smudgePickup = tipSettings.smudgePickup ?? 2.0;
-                this.engine.brush.smudgeAlpha = tipSettings.smudgeAlpha ?? true;
+                this.engine.brush.smudgeFlowBoost = tipSettings.smudgeFlowBoost ?? currentSettings.smudgeFlowBoost ?? 1.0;
+                this.engine.brush.smudgePickup = tipSettings.smudgePickup ?? currentSettings.smudgePickup ?? 2.0;
+                this.engine.brush.smudgeAlpha = tipSettings.smudgeAlpha ?? currentSettings.smudgeAlpha ?? true;
                 
                 // Sharpen
-                this.engine.brush.brushSharpen = tipSettings.brushSharpen ?? 0.0;
+                this.engine.brush.brushSharpen = (isMainOrWire || tool === TOOLS.ERASER) ? (tipSettings.brushSharpen ?? currentSettings.brushSharpen ?? 0.0) : 0.0;
                 
                 // Wireframe
-                this.engine.brush.wireDensity = tipSettings.wireDensity ?? 30;
-                this.engine.brush.wireRange = tipSettings.wireRange ?? 4.0;
-                this.engine.brush.wireMinDist = tipSettings.wireMinDist ?? 0.5;
+                this.engine.brush.wireDensity = tipSettings.wireDensity ?? currentSettings.wireDensity ?? 30;
+                this.engine.brush.wireRange = tipSettings.wireRange ?? currentSettings.wireRange ?? 4.0;
+                this.engine.brush.wireMinDist = tipSettings.wireMinDist ?? currentSettings.wireMinDist ?? 0.5;
 
                 // Fluid Paint
                 if (tool === TOOLS.FLUID) {
@@ -185,15 +195,24 @@ class App {
                     syncAirSettingsFromTip(tipSettings);
                 }
 
-                // Sumi-e Ink & Bristles
+                // Sumi-e Ink & Bristles / Dry Media Mode (keep user-selected wet/dry mode & active subtool across tip changes)
                 if (tool === TOOLS.SUMI) {
+                    if (currentSettings.sumiDryMediaMode !== undefined) tipSettings.sumiDryMediaMode = !!currentSettings.sumiDryMediaMode;
+                    if (currentSettings.sumiMode) tipSettings.sumiMode = currentSettings.sumiMode;
+                    if (currentSettings.drySubTool) tipSettings.drySubTool = currentSettings.drySubTool;
+                    if (currentSettings.dryPreset) tipSettings.dryPreset = currentSettings.dryPreset;
+                    if (currentSettings.drySmudgeToolAmount !== undefined) tipSettings.drySmudgeToolAmount = currentSettings.drySmudgeToolAmount;
+                    if (currentSettings.dryToolConfigs) tipSettings.dryToolConfigs = currentSettings.dryToolConfigs;
                     syncSumiSettingsFromTip(tipSettings);
                     syncSumiTip(this.engine);
+                    syncDrySettingsFromTip(tipSettings);
+                    syncDryTip(this.engine);
                 }
             }
         }
 
         if (this.engine && !this.engine._isLoadingProject && !this._isSwitchingProject && !this._isPrewarming) {
+            this._warmTipCachesForActiveBrush();
             this.scheduleTipWarmup(0, tool);
         }
 
@@ -458,6 +477,20 @@ class App {
     map[TOOLS.SUMI].sumiHeightSource = 'surface';
     map[TOOLS.SUMI].sumiQuality = 3;
     map[TOOLS.SUMI].sumiPauseWhilePainting = false;
+    map[TOOLS.SUMI].sumiDryMediaMode = false;
+    map[TOOLS.SUMI].drySubTool = 'draw';
+    map[TOOLS.SUMI].dryPreset = 'charcoal';
+    map[TOOLS.SUMI].dryTuftShape = 'mix';
+    map[TOOLS.SUMI].dryPigmentLoad = 82;
+    map[TOOLS.SUMI].dryWaxiness = 6;
+    map[TOOLS.SUMI].dryToothThreshold = 14;
+    map[TOOLS.SUMI].dryTipWearRate = 44;
+    map[TOOLS.SUMI].dryDustChipping = 64;
+    map[TOOLS.SUMI].dryKnockAway = 32;
+    map[TOOLS.SUMI].drySmudge = 38;
+    map[TOOLS.SUMI].drySmudgeToolAmount = 65;
+    map[TOOLS.SUMI].dryToolConfigs = getDefaultDryToolConfigs();
+    map[TOOLS.SUMI].dryAutoSharpen = false;
     return map;
   }
 
@@ -637,6 +670,10 @@ class App {
             this.engine._isLoadingProject = false;
             this.engine._resetInteractionState({ cancelActive: false });
             this.engine.refresh();
+            if (!this._isPrewarming) {
+                this._warmTipCachesForActiveBrush();
+                this.scheduleTipWarmup(0, this.activeTool);
+            }
             if (this.engine.gpuRenderer) {
                 this.engine.gpuRenderer.requestRender();
             }
@@ -882,9 +919,9 @@ class App {
       if (!this.engine._tipColorCache || this.engine._tipColorCache.key !== cacheKey || this.engine._tipColorCache.color !== color || this.engine._tipColorCache.srcTip !== b.tip) {
         this.engine._updateTipCache(cacheSize, airbrush, color);
       }
-      if ((b.paintHeight || 0) > 0 && typeof this.engine._updateReliefCache === 'function') {
-        const blur = airbrush * cacheSize * 0.45;
-        this.engine._updateReliefCache(cacheSize, blur);
+      if (((b.paintHeight || 0) > 0.005 || (b.oiliness || 0) > 0.005) && typeof this.engine._ensureReliefCache === 'function') {
+        const reliefBlur = Math.max(0.2, ((b.paintHeight || 0) * 0.1 + (b.oiliness || 0) * 0.02)) * 4 * (1 - airbrush * 0.4);
+        this.engine._ensureReliefCache(cacheSize, reliefBlur);
       }
     }
   }
@@ -905,9 +942,14 @@ class App {
       try {
         this._warmTipCachesForActiveBrush();
         if (t === TOOLS.SUMI) {
-          syncSumiTip(this.engine);
-          warmSumiSolver(this.engine);
-        } else if (t === TOOLS.FLUID || t === TOOLS.AIR || t === TOOLS.SMUDGE || t === TOOLS.ERASER || t === TOOLS.LIQUIFY) {
+          if (drySettings.enabled) {
+            syncDryTip(this.engine);
+            warmDryBrushSolver(this.engine);
+          } else {
+            syncSumiTip(this.engine);
+            warmSumiSolver(this.engine);
+          }
+        } else if (t === TOOLS.BRUSH || t === TOOLS.WIREFRAME || t === TOOLS.FLUID || t === TOOLS.AIR || t === TOOLS.SMUDGE || t === TOOLS.ERASER || t === TOOLS.LIQUIFY) {
           this._warmToolSolver(t);
         }
       } catch (_) {}
@@ -927,8 +969,12 @@ class App {
 
   _warmToolSolver(tool) {
     if (!this.engine || !tool) return;
-    if (tool === TOOLS.BRUSH || tool === TOOLS.WIREFRAME) {
+    if (tool === TOOLS.BRUSH) {
       this._warmTipCachesForActiveBrush();
+      warmMainBrushSolver(this.engine);
+    } else if (tool === TOOLS.WIREFRAME) {
+      this._warmTipCachesForActiveBrush();
+      warmWireframeSolver(this.engine);
     } else if (tool === TOOLS.LIQUIFY) {
       if (!warmLiquifySolver(this.engine) && wasmCore && wasmCore.ready) {
         wasmCore.liquifyPrewarm();
@@ -942,8 +988,13 @@ class App {
     } else if (tool === TOOLS.AIR) {
       warmAirSolver(this.engine);
     } else if (tool === TOOLS.SUMI) {
-      syncSumiTip(this.engine);
-      warmSumiSolver(this.engine);
+      if (drySettings.enabled) {
+        syncDryTip(this.engine);
+        warmDryBrushSolver(this.engine);
+      } else {
+        syncSumiTip(this.engine);
+        warmSumiSolver(this.engine);
+      }
     } else if (tool === TOOLS.ERASER) {
       this._warmTipCachesForActiveBrush();
       warmEraserSolver(this.engine);
@@ -1177,6 +1228,7 @@ class App {
     initFluidPaint(this);
     initAirPaint(this);
     initSumiPaint(this);
+    initSelectionPanel(this);
     this.syncCanvasMixMode();
   }
 
@@ -1499,10 +1551,8 @@ class App {
         // Refresh grid textures & application styles based on settings loaded
         this.engine.setupBoard();
 
-        // PER-TOOL BRUSH SETTINGS (Start from clean defaults on existing project switch so zero leakage occurs)
-        if (!options.isNewProject) {
-            this.brushSettings = this._createDefaultBrushSettings();
-        }
+        // PER-TOOL BRUSH SETTINGS (Always reset to clean defaults so zero leakage occurs across projects)
+        this.brushSettings = this._createDefaultBrushSettings();
 
         let savedBrushes = (perToolMap && Object.keys(perToolMap).length > 0) ? perToolMap : null;
         let migratedFromLegacyMonolith = false;
@@ -1685,7 +1735,23 @@ class App {
                         migrated._sumiQualDefaultV1 = true;
                         changed = true;
                     }
-                    this.brushSettings[tool] = { ...this.brushSettings[tool], ...migrated };
+                    const mergedTool = { ...this.brushSettings[tool], ...migrated };
+                    if (mergedTool.tips && typeof mergedTool.tips === 'object') {
+                        const baseDef = this.brushSettings[tool];
+                        Object.keys(mergedTool.tips).forEach((tid) => {
+                            const tp = mergedTool.tips[tid];
+                            if (!tp || typeof tp !== 'object') return;
+                            Object.keys(baseDef).forEach((k) => {
+                                if (k === 'tips' || k === 'tip' || k === 'activeBankIndex' || k === 'activeGeneratedIndex' || k.startsWith('_')) return;
+                                if (tp[k] === undefined && baseDef[k] !== undefined) {
+                                    tp[k] = (k === 'dryToolConfigs' && typeof getDefaultDryToolConfigs === 'function')
+                                        ? getDefaultDryToolConfigs()
+                                        : baseDef[k];
+                                }
+                            });
+                        });
+                    }
+                    this.brushSettings[tool] = mergedTool;
                     if (changed) {
                         this.storage.saveToolSetting(tool, this._serializeToolForStorage(this.brushSettings[tool]), pid, false).catch(() => {});
                     }
@@ -1729,12 +1795,17 @@ class App {
 
         const spacing = settings['brushSpacing'];
         if (spacing) {
-            this.engine.brush.spacing = parseFloat(spacing);
+            const parsedSpacing = parseFloat(spacing);
+            this.engine.brush.spacing = parsedSpacing;
             const spEl = this._el('settings-brush-spacing');
             if (spEl) spEl.value = spacing;
+            const spValEl = this._el('brush-spacing-val');
+            if (spValEl && Number.isFinite(parsedSpacing)) spValEl.innerText = `${(parsedSpacing * 100).toFixed(1)}%`;
         } else {
             const spEl = this._el('settings-brush-spacing');
             if (spEl) spEl.value = '0.05';
+            const spValEl = this._el('brush-spacing-val');
+            if (spValEl) spValEl.innerText = '5.0%';
         }
 
     } catch (e) {
@@ -1750,7 +1821,13 @@ class App {
     this.setColor(lastColor, { skipSave: true });
     this._updateHSVFromHex(lastColor);
     
-    // 5. APPLY BRUSH (Sync UI sliders)
+    // 5. RESTORE LAST SELECTED TOOL & APPLY BRUSH (Sync UI sliders)
+    try {
+        const savedTool = await this.storage?.loadUiState('last_active_tool');
+        if (savedTool && this.brushSettings[savedTool] && savedTool !== TOOLS.PICKER && savedTool !== TOOLS.REF_MOVE) {
+            this.activeTool = savedTool;
+        }
+    } catch (_) {}
     this.setTool(this.activeTool, true);
   }
 
@@ -1805,6 +1882,7 @@ class App {
           'panel-fluid': [180, 310],
           'panel-air': [184, 340],
           'panel-sumi': [196, 390],
+          'panel-selection': [212, 300],
           'panel-perf-monitor': [320, 440]
       };
       const fallback = defaults[id] || [220, 240];
@@ -1826,6 +1904,7 @@ class App {
           'panel-fluid',
           'panel-air',
           'panel-sumi',
+          'panel-selection',
           'panel-perf-monitor'
       ];
       const canvasContainer = document.getElementById('canvas-container');
@@ -1901,6 +1980,7 @@ class App {
           'panel-fluid': { left: '20px', top: '120px' },
           'panel-air': { left: '20px', top: '120px' },
           'panel-sumi': { left: '20px', top: '120px' },
+          'panel-selection': { left: '20px', top: '120px' },
           'panel-perf-monitor': { left: '280px', top: '80px' }
       };
       Object.entries(inlineDefaults).forEach(([id, coords]) => {
@@ -1965,12 +2045,41 @@ class App {
       if (e.repeat && ['z', 'y'].includes(e.key.toLowerCase())) return;
       
       if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (this.activeTool === TOOLS.SUMI && drySettings.enabled) {
+          const drySubMap = {
+            Digit1: { subTool: 'draw', preset: 'charcoal', label: 'CHARCOAL DRAW' },
+            Digit2: { subTool: 'draw', preset: 'graphite', label: 'GRAPHITE DRAW' },
+            Digit3: { subTool: 'draw', preset: 'wax', label: 'WAX DRAW' },
+            Digit4: { subTool: 'smudge', preset: null, label: 'DRY SMUDGE' },
+            Digit5: { subTool: 'eraser', preset: null, label: 'DRY ERASER' }
+          };
+          const dryAct = drySubMap[e.code];
+          if (dryAct) {
+            e.preventDefault();
+            this.updateActiveSetting('drySubTool', dryAct.subTool, null, !!dryAct.preset);
+            if (dryAct.preset) {
+              applyDryMediaPreset(this, dryAct.preset);
+            } else {
+              const ts = this.getCurrentTipSettings();
+              if (ts) syncDrySettingsFromTip(ts);
+              if (this.engine) syncDryTip(this.engine);
+              updateDryMediaUI(this);
+            }
+            this._status(`DRY MEDIA: ${dryAct.label}`);
+            return;
+          }
+        }
         const sumiSubMap = { Digit1: 'draw', Digit2: 'water', Digit3: 'blow', Digit4: 'dry', Digit5: 'eraser' };
         const sumiSubMode = sumiSubMap[e.code];
         if (sumiSubMode) {
           e.preventDefault();
           if (this.activeTool !== TOOLS.SUMI) {
             this.setTool(TOOLS.SUMI);
+          }
+          if (drySettings.enabled) {
+            this.updateActiveSetting('sumiDryMediaMode', false, null, true);
+            drySettings.enabled = false;
+            updateDryMediaUI(this);
           }
           this.updateActiveSetting('sumiMode', sumiSubMode);
           const ts = this.getCurrentTipSettings();
@@ -1984,6 +2093,15 @@ class App {
           e.preventDefault();
           stopSumiSimulation(this.engine);
           this._status('SUMI SIMULATION STOPPED (FULL DRY)');
+          return;
+        }
+        if (e.code === 'KeyD') {
+          if (e.repeat) return;
+          e.preventDefault();
+          if (this.activeTool !== TOOLS.SUMI) {
+            this.setTool(TOOLS.SUMI);
+          }
+          this.toggleSumiDryMode();
           return;
         }
       }
@@ -2038,7 +2156,7 @@ class App {
             if (this.engine.floatingSelection) {
                 this.engine._applySelection();
             } else if (this.engine.activeSelectionPath) {
-                const prevPath = this.engine.activeSelectionPath ? [...this.engine.activeSelectionPath] : null;
+                const prevPath = cloneSelectionPath(this.engine.activeSelectionPath);
                 this.engine._pushHistory({ type: 'selection', path: prevPath });
                 this.engine.clearSelection();
             }
@@ -2129,7 +2247,7 @@ class App {
               this._status('EXPORT CANCELLED');
           }
           if (this.engine.activeSelectionPath || this.engine.floatingSelection) {
-              const prevPath = this.engine.activeSelectionPath ? [...this.engine.activeSelectionPath] : null;
+              const prevPath = cloneSelectionPath(this.engine.activeSelectionPath);
               this.engine._pushHistory({ type: 'selection', path: prevPath });
               this.engine.clearSelection();
           }
@@ -2520,6 +2638,10 @@ class App {
     const isFluid = tool === TOOLS.FLUID;
     const isAir = tool === TOOLS.AIR;
     const isSumi = tool === TOOLS.SUMI;
+    if (isSumi) {
+        syncDrySettingsFromTip(tipSettings);
+    }
+    const isDryMedia = isSumi && !!drySettings.enabled;
     const hasAdv = isBrush || isSmudge || isWire || isEraser || isFluid || isAir || isSumi;
 
     setDisp('height-control', isBrush ? 'block' : 'none');
@@ -2527,9 +2649,9 @@ class App {
     setDisp('smudge-alpha-control', isSmudge ? 'block' : 'none');
     setDisp('smudge-pickup-control', isSmudge ? 'block' : 'none');
     setDisp('airbrush-control', (isBrush || isSmudge) ? 'block' : 'none');
-    setDisp('sumi-span-control', isSumi ? 'block' : 'none');
+    setDisp('sumi-span-control', (isSumi && !isDryMedia) ? 'block' : 'none');
     setDisp('sumi-bristles-control', isSumi ? 'block' : 'none');
-    setDisp('sumi-split-control', isSumi ? 'block' : 'none');
+    setDisp('sumi-split-control', (isSumi && !isDryMedia) ? 'block' : 'none');
 
     setDisp('control-opacity', (isLiq || isSumi) ? 'none' : 'block');
     setDisp('control-flow', isSumi ? 'none' : 'block');
@@ -2548,15 +2670,16 @@ class App {
     setDisp('cat-wireframe', isWire ? 'block' : 'none');
     setDisp('cat-fluid', isFluid ? 'block' : 'none');
     setDisp('cat-air', isAir ? 'block' : 'none');
-    setDisp('cat-sumi-brush', isSumi ? 'block' : 'none');
-    setDisp('cat-sumi-paper', isSumi ? 'block' : 'none');
+    setDisp('cat-sumi-brush', (isSumi && !isDryMedia) ? 'block' : 'none');
+    setDisp('cat-sumi-paper', (isSumi && !isDryMedia) ? 'block' : 'none');
+    setDisp('cat-dry-media', isDryMedia ? 'block' : 'none');
     setDisp('cat-speed-tuning', hasAdv ? 'block' : 'none');
 
     if (!this._advTitleEl) this._advTitleEl = document.querySelector('#panel-advanced-brush .panel-title');
     if (this._advTitleEl) {
         this._advTitleEl.innerText = isEraser
             ? 'ADVANCED ERASER'
-            : (isFluid ? 'ADVANCED FLUID' : (isAir ? 'ADVANCED WATERCOLOR' : (isSumi ? 'ADVANCED SUMI-E' : 'ADVANCED BRUSH')));
+            : (isFluid ? 'ADVANCED FLUID' : (isAir ? 'ADVANCED WATERCOLOR' : (isSumi ? (isDryMedia ? 'ADVANCED DRY MEDIA' : 'ADVANCED SUMI-E') : 'ADVANCED BRUSH')));
     }
 
     const getVal = (key, defaultVal) => (tipSettings[key] !== undefined ? tipSettings[key] : defaultVal);
@@ -2645,8 +2768,11 @@ class App {
         setDisp('group-brush-spacing', isSumi ? 'none' : '');
         setDisp('group-sumi-pressure-gate', isSumi ? '' : 'none');
         if (!isSumi) {
+            const spacingVal = getVal('spacing', 0.05);
             const spacingEl = el('settings-brush-spacing');
-            if (spacingEl) spacingEl.value = getVal('spacing', 0.05);
+            if (spacingEl) spacingEl.value = spacingVal;
+            const spacingValEl = el('brush-spacing-val');
+            if (spacingValEl) spacingValEl.innerText = `${(parseFloat(spacingVal) * 100).toFixed(1)}%`;
         }
 
         const pressureEnable = el('settings-pressure-enable');
@@ -2857,6 +2983,7 @@ class App {
             this.engine.brush.sumiPauseWhilePainting = sumiPause;
         }
         updateSumiSubtoolUI(getVal('sumiMode', 'draw'));
+        updateDryMediaUI(this);
     }
 
     // Active tip label badge for visible panel
@@ -2995,10 +3122,67 @@ class App {
             sumiUseHeightmap: settings.sumiUseHeightmap ?? false,
             sumiHeightSource: settings.sumiHeightSource || 'surface',
             sumiQuality: settings.sumiQuality ?? 3,
-            sumiPauseWhilePainting: !!settings.sumiPauseWhilePainting
+            sumiPauseWhilePainting: !!settings.sumiPauseWhilePainting,
+            sumiDryMediaMode: !!settings.sumiDryMediaMode,
+            drySubTool: settings.drySubTool || 'draw',
+            dryPreset: settings.dryPreset || 'charcoal',
+            dryTuftShape: settings.dryTuftShape || 'mix',
+            dryPigmentLoad: settings.dryPigmentLoad ?? 82,
+            dryWaxiness: settings.dryWaxiness ?? 6,
+            dryToothThreshold: settings.dryToothThreshold ?? 14,
+            dryTipWearRate: settings.dryTipWearRate ?? 44,
+            dryDustChipping: settings.dryDustChipping ?? 64,
+            dryKnockAway: settings.dryKnockAway ?? 32,
+            drySmudge: settings.drySmudge ?? 38,
+            drySmudgeToolAmount: settings.drySmudgeToolAmount ?? 65,
+            dryToolConfigs: settings.dryToolConfigs || getDefaultDryToolConfigs(),
+            dryAutoSharpen: !!settings.dryAutoSharpen
         };
     }
-    return settings.tips[tipId];
+    const existingTip = settings.tips[tipId];
+    Object.keys(settings).forEach((k) => {
+        if (k === 'tips' || k === 'tip' || k === 'activeBankIndex' || k === 'activeGeneratedIndex' || k.startsWith('_')) return;
+        if (existingTip[k] === undefined && settings[k] !== undefined) {
+            existingTip[k] = (k === 'dryToolConfigs' && typeof getDefaultDryToolConfigs === 'function')
+                ? getDefaultDryToolConfigs()
+                : settings[k];
+        }
+    });
+    if (this.activeTool === TOOLS.SUMI) {
+        if (existingTip.drySmudgeToolAmount === undefined) {
+            existingTip.drySmudgeToolAmount = settings.drySmudgeToolAmount ?? 65;
+        }
+        if (!existingTip.dryToolConfigs) {
+            existingTip.dryToolConfigs = settings.dryToolConfigs || getDefaultDryToolConfigs();
+        }
+    }
+    return existingTip;
+  }
+
+  toggleSumiDryMode() {
+    const nextDry = !drySettings.enabled;
+    if (nextDry && this.engine) {
+      flushSumiToChunks(this.engine, true);
+      warmDryBrushSolver(this.engine);
+    }
+    this.updateActiveSetting('sumiDryMediaMode', nextDry);
+    const ts = this.getCurrentTipSettings();
+    if (ts) {
+      syncSumiSettingsFromTip(ts);
+      syncDrySettingsFromTip(ts);
+    }
+    if (this.engine) {
+      syncDryTip(this.engine);
+      syncSumiTip(this.engine);
+    }
+    updateDryMediaUI(this);
+    if (!nextDry) {
+      updateSumiSubtoolUI(sumiSettings.mode);
+    }
+    if (this.engine && this.engine._updateBrushCursor) {
+      this.engine._updateBrushCursor();
+    }
+    this._status(nextDry ? 'DRY MEDIA MODE: CHARCOAL / GRAPHITE / WAX' : 'SUMI-E INK MODE: WET INK');
   }
 
   updateActiveSetting(key, val, mappedVal = null, skipSave = false) {
@@ -3010,8 +3194,41 @@ class App {
     if (tipSettings) {
         tipSettings[key] = val;
     }
+
+    // Persist per-tool dry configs (charcoal/graphite/wax) so switching tools keeps user tweaks
+    const DRY_CFG_KEY_MAP = {
+        dryTuftShape: 'tuftShape',
+        dryPigmentLoad: 'pigmentLoad',
+        dryWaxiness: 'waxiness',
+        dryToothThreshold: 'toothThreshold',
+        dryTipWearRate: 'tipWearRate',
+        dryDustChipping: 'dustChipping',
+        dryKnockAway: 'knockAway',
+        drySmudge: 'drySmudge',
+        sumiPressureGate: 'pressureGate'
+    };
+    const cfgField = DRY_CFG_KEY_MAP[key];
+    if (cfgField && this.activeTool === TOOLS.SUMI && (tipSettings?.drySubTool || drySettings.subTool || 'draw') === 'draw') {
+        const rawPreset = tipSettings?.dryPreset || drySettings.preset || 'charcoal';
+        const presetKey = rawPreset === 'chalk' ? 'charcoal' : rawPreset;
+        if (!this.brushSettings[TOOLS.SUMI].dryToolConfigs) {
+            this.brushSettings[TOOLS.SUMI].dryToolConfigs = getDefaultDryToolConfigs();
+        }
+        if (this.brushSettings[TOOLS.SUMI].dryToolConfigs[presetKey]) {
+            this.brushSettings[TOOLS.SUMI].dryToolConfigs[presetKey][cfgField] = val;
+        }
+        if (tipSettings) {
+            if (!tipSettings.dryToolConfigs) {
+                tipSettings.dryToolConfigs = getDefaultDryToolConfigs();
+            }
+            if (tipSettings.dryToolConfigs[presetKey]) {
+                tipSettings.dryToolConfigs[presetKey][cfgField] = val;
+            }
+        }
+    }
     
-    if (this.tipManager) {
+    // Keep global TipManager slot metadata isolated from other tools (Sumi/Fluid/Air/Smudge/Eraser/etc.)
+    if (this.tipManager && this.activeTool === TOOLS.BRUSH) {
         if (key === 'paintHeight' || key === 'oiliness' || key === 'airbrush') {
             this.tipManager.updateActiveTipSettings(
                 key === 'paintHeight' ? val : undefined,
@@ -3030,7 +3247,7 @@ class App {
     if (
         key === 'size' || key === 'airbrush' || key === 'brushSharpen' ||
         key === 'paintHeight' || key === 'oiliness' ||
-        key.startsWith('fluid') || key.startsWith('air') || key.startsWith('sumi') || key.startsWith('smudge')
+        key.startsWith('fluid') || key.startsWith('air') || key.startsWith('sumi') || key.startsWith('smudge') || key.startsWith('dry')
     ) {
         this.scheduleTipWarmup(70);
     }
@@ -3043,17 +3260,39 @@ class App {
 
   setTool(tool, force = false) {
     if (this.activeTool === tool && !force) return;
-    this.prevTool = this.activeTool;
-    this.activeTool = tool;
-    if (this.perfMonitor) this.perfMonitor.markToolChange(tool, this.prevTool);
-    
-    // Reset any stuck stroke or pointing states from previous tool (keep Liquify session warm until another tool actually draws)
+    const prevTool = this.activeTool;
+
+    // Reset any stuck stroke or pointing states & flush pending GPU commits BEFORE switching tools
     if (this.engine) {
         if (this.engine.isDrawing) {
             try { this.engine._endStroke(); } catch (e) { this.engine.isDrawing = false; }
         }
         this.engine._resetInteractionState({ cancelActive: false });
+        if (this.engine.flushPendingGpuCommits) {
+            this.engine.flushPendingGpuCommits({ keepSumiSession: true });
+        }
     }
+
+    // Deactivate outgoing tool panels & active tool buffers BEFORE loading incoming tool state
+    if (prevTool === TOOLS.FLUID && tool !== TOOLS.FLUID) {
+        deactivateFluidPaint(this);
+    }
+    if (prevTool === TOOLS.AIR && tool !== TOOLS.AIR) {
+        deactivateAirPaint(this);
+    }
+    if (prevTool === TOOLS.SUMI && tool !== TOOLS.SUMI) {
+        deactivateSumiPaint(this);
+    }
+    if (prevTool === TOOLS.LASSO && tool !== TOOLS.LASSO) {
+        deactivateSelectionPanel(this);
+    }
+
+    this.prevTool = prevTool;
+    this.activeTool = tool;
+    if (!force && tool && tool !== TOOLS.PICKER && tool !== TOOLS.REF_MOVE) {
+        this.storage?.saveUiState('last_active_tool', tool);
+    }
+    if (this.perfMonitor) this.perfMonitor.markToolChange(tool, this.prevTool);
 
     // Deselect reference image when switching to anything that isn't generic move, only if one was selected
     if (tool !== TOOLS.REF_MOVE && this.engine.selectedRefIndex !== -1) {
@@ -3102,7 +3341,7 @@ class App {
         this.lastBrush = tool;
     }
     
-    // Apply per-brush settings
+    // Apply per-brush settings cleanly
     const settings = this.brushSettings[tool];
     this.engine.brush.type = tool;
 
@@ -3131,20 +3370,30 @@ class App {
         }, 0);
     }
 
-    // Restore this tool's specific active tip in the panel
+    // Restore this tool's specific active tip & full brush configuration
     if (this.tipManager && (tool === TOOLS.BRUSH || tool === TOOLS.WIREFRAME || tool === TOOLS.ERASER || tool === TOOLS.SMUDGE || tool === TOOLS.FLUID || tool === TOOLS.AIR || tool === TOOLS.SUMI)) {
         this.tipManager.activeBankIndex = settings.activeBankIndex !== undefined ? settings.activeBankIndex : 0;
         this.tipManager.activeGeneratedIndex = settings.activeGeneratedIndex !== undefined ? settings.activeGeneratedIndex : -1;
         this.tipManager._renderPalette(false);
         this.tipManager.refreshTip(true);
-    } else {
-        this.engine.brush.size = settings.size;
-        this.engine.brush.opacity = settings.opacity;
-        this.engine.brush.flow = settings.flow;
+    } else if (settings) {
+        this.engine.brush.tip = null;
+        this.engine.brush.size = settings.size ?? 40;
+        this.engine.brush.opacity = settings.opacity ?? 1.0;
+        this.engine.brush.flow = settings.flow ?? 1.0;
         this.engine.brush.falloff = settings.falloff ?? 0.50;
         this.engine.brush.liquifyQuality = settings.liquifyQuality ?? 2;
         this.engine.brush.sumiQuality = settings.sumiQuality ?? 3;
         this.engine.brush.sumiPauseWhilePainting = !!settings.sumiPauseWhilePainting;
+        this.engine.brush.paintHeight = 0;
+        this.engine.brush.oiliness = 0;
+        this.engine.brush.airbrush = 0;
+        this.engine.brush.brushSharpen = 0;
+        this.engine.brush.spacing = settings.spacing ?? 0.05;
+        this.engine.brush.jitterSize = 0;
+        this.engine.brush.jitterAngle = 0;
+        this.engine.brush.jitterPos = 0;
+        this.engine.brush.jitterHue = 0;
         this.engine.brush.speedSize = (tool === TOOLS.LIQUIFY) ? 0 : (settings.speedSize ?? 0);
         this.engine.brush.speedOpacity = (tool === TOOLS.LIQUIFY) ? 0 : (settings.speedOpacity ?? 0);
         this.engine.brush.speedValue = (tool === TOOLS.LIQUIFY) ? 0 : (settings.speedValue ?? 0);
@@ -3153,6 +3402,7 @@ class App {
         this.engine.brush.speedWater = (tool === TOOLS.LIQUIFY) ? 0 : (settings.speedWater ?? 0);
         this.engine.brush.speedMax = settings.speedMax ?? 5.0;
         this.engine.brush.pressureEnabled = settings.pressureEnabled ?? true;
+        this.engine.brush.pressureInfluence = (tool === TOOLS.LIQUIFY) ? 0.0 : (settings.pressureInfluence ?? 1.0);
         this.engine.brush.pressureSizeInfluence = (tool === TOOLS.LIQUIFY) ? 0.0 : (settings.pressureSizeInfluence ?? 1.0);
         this.engine.brush.pressureOpacityInfluence = (tool === TOOLS.LIQUIFY) ? 0.0 : (settings.pressureOpacityInfluence ?? (tool === TOOLS.SUMI ? 0.0 : 1.0));
         this._updateBrushSettingsUI(tool);
@@ -3175,23 +3425,17 @@ class App {
         touchPickerBtn.classList.toggle('active-tool', tool === TOOLS.PICKER);
     }
 
-    if (this.prevTool === TOOLS.FLUID) {
-        deactivateFluidPaint(this);
-    }
     if (tool === TOOLS.FLUID) {
         activateFluidPaint(this);
-    }
-    if (this.prevTool === TOOLS.AIR) {
-        deactivateAirPaint(this);
     }
     if (tool === TOOLS.AIR) {
         activateAirPaint(this);
     }
-    if (this.prevTool === TOOLS.SUMI && tool !== TOOLS.SUMI) {
-        deactivateSumiPaint(this);
-    }
     if (tool === TOOLS.SUMI) {
         activateSumiPaint(this);
+    }
+    if (tool === TOOLS.LASSO) {
+        activateSelectionPanel(this);
     }
 
     if (this.engine && this.engine._updateBrushCursor) {
@@ -3501,6 +3745,19 @@ class App {
             settings.sumiHeightSource = 'surface';
             settings.sumiQuality = 3;
             settings.sumiPauseWhilePainting = false;
+            settings.drySubTool = 'draw';
+            settings.dryPreset = 'charcoal';
+            settings.dryTuftShape = 'mix';
+            settings.dryPigmentLoad = 82;
+            settings.dryWaxiness = 6;
+            settings.dryToothThreshold = 14;
+            settings.dryTipWearRate = 44;
+            settings.dryDustChipping = 64;
+            settings.dryKnockAway = 32;
+            settings.drySmudge = 38;
+            settings.drySmudgeToolAmount = 65;
+            settings.dryToolConfigs = getDefaultDryToolConfigs();
+            settings.dryAutoSharpen = false;
         }
         if (settings.tips && settings.tips[tipId]) {
             delete settings.tips[tipId];

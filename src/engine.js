@@ -1,6 +1,6 @@
 import { CHUNK_SIZE as DEFAULT_CHUNK_SIZE, LAYERS_COUNT, TOOLS } from './constants.js';
 import * as liquify from './tools/liquify.js';
-import { paintWireframeIncrementally } from './tools/wireframe.js';
+import { paintWireframeIncrementally, endWireframeStroke, cancelWireframeStroke } from './tools/wireframe.js';
 import { GPURenderer } from './engine/gpuRenderer.js';
 import { CanvasSurfaceManager } from './engine/canvasSurfaceGpu.js';
 import { wasmCore } from './wasm/wasmBridge.js';
@@ -12,13 +12,21 @@ import {
   normalizeSelectionPath,
   drawSelectionMask,
   updateGizmoHoverUI,
-  clearGizmoHoverUI
+  clearGizmoHoverUI,
+  transformSelectionPath,
+  cloneSelectionPath,
+  getSelectionBounds,
+  bumpSelectionVersion,
+  selectionSettings,
+  hasSelectionPerspective
 } from './tools/selection.js';
 import { paintSmudgeOnChunks, flushSmudgeCaches } from './tools/smudge.js';
 import { airSettings, flushAirCaches } from './tools/airPaint.js';
 import { flushFluidCaches } from './tools/fluidPaint.js';
 import { sumiSettings, flushSumiToChunks, cancelSumiStroke, flushSumiCaches, clearSumiPassiveArchive } from './tools/sumiPaint.js';
-import { endEraserStroke, cancelEraserStroke, flushEraserCaches } from './tools/eraser.js';
+import { drySettings } from './tools/dryBrush.js';
+import { endEraserStroke, cancelEraserStroke, flushEraserCaches, beginEraserBatch, flushEraserBatch } from './tools/eraser.js';
+import { endMainBrushStroke, cancelMainBrushStroke, flushMainBrushCaches, beginMainBrushBatch, flushMainBrushBatch } from './tools/mainBrushGpu.js';
 import { isMobileDevice } from './colorUtils.js';
 import {
   backupChunkLayer,
@@ -119,6 +127,7 @@ export class Engine {
       jitterHue: 0,
       type: TOOLS.BRUSH 
     };
+    this._reliefCacheGenId = 0;
 
     this.strokePoints = [];
     this.spacingAccumulator = 0;
@@ -242,7 +251,7 @@ export class Engine {
     
     // Dedicated UI Layer for overlays (Selection, Lasso, etc)
     this.uiLayer = document.createElement('div');
-    this.uiLayer.className = 'absolute inset-0 pointer-events-none z-100 w-full h-full';
+    this.uiLayer.className = 'absolute inset-0 pointer-events-none selection-ui-layer w-full h-full';
     this.container.appendChild(this.uiLayer);
 
     // Selection Viz Overlay
@@ -317,6 +326,12 @@ export class Engine {
       if (this.useGpuEraser) {
           endEraserStroke(this);
       }
+      if (this.useGpuMainBrush) {
+          endMainBrushStroke(this);
+      }
+      if (this.useGpuWireframe) {
+          endWireframeStroke(this);
+      }
   }
 
   whenGpuCommitsDone(cb) {
@@ -343,6 +358,8 @@ export class Engine {
       if (cancelActive) {
           cancelSumiStroke(this);
           cancelEraserStroke(this);
+          cancelMainBrushStroke(this);
+          cancelWireframeStroke(this);
       }
       if (this.activePointers) this.activePointers.clear();
       if (this._pointerTimes) this._pointerTimes.clear();
@@ -380,6 +397,7 @@ export class Engine {
       flushSmudgeCaches(this);
       flushSumiCaches(this);
       flushEraserCaches(this);
+      flushMainBrushCaches(this);
       if (wasmCore && wasmCore.ready && typeof wasmCore.liquifyEndAllSessions === 'function') {
           try { wasmCore.liquifyEndAllSessions(); } catch (_) {}
       }
@@ -1022,16 +1040,24 @@ export class Engine {
       if (isSimulationBrush) {
           this._moveStroke(events[events.length - 1]);
       } else {
-          const maxEvents = 12; 
+          const maxEvents = 24; 
           const step = Math.max(1, Math.ceil(events.length / maxEvents));
-          
-          for (let i = 0; i < events.length; i += step) {
-              this._moveStroke(events[i]);
-          }
-          
-          // Always process the final event to ensure accuracy
-          if ((events.length - 1) % step !== 0) {
-              this._moveStroke(events[events.length - 1]);
+          const batchMain = (this.isDrawing && this.brush.type === TOOLS.BRUSH && this.useGpuMainBrush);
+          const batchEraser = (this.isDrawing && this.brush.type === TOOLS.ERASER && this.useGpuEraser);
+          if (batchMain) beginMainBrushBatch(this);
+          if (batchEraser) beginEraserBatch(this);
+          try {
+              for (let i = 0; i < events.length; i += step) {
+                  this._moveStroke(events[i]);
+              }
+              
+              // Always process the final event to ensure accuracy
+              if ((events.length - 1) % step !== 0) {
+                  this._moveStroke(events[events.length - 1]);
+              }
+          } finally {
+              if (batchEraser) flushEraserBatch(this);
+              if (batchMain) flushMainBrushBatch(this);
           }
       }
 
@@ -1254,6 +1280,11 @@ export class Engine {
                 Boolean(e.altKey || this.keys['alt']),
                 this.isDrawing && this._gizmoDrag ? this._gizmoDrag : null
             );
+        } else if (!this.floatingSelection && this.lastMousePos && (
+            (this.brush.type === TOOLS.LASSO && (key === 'alt' || key === 'shift' || key === 'control' || key === 'meta')) ||
+            (this.activeSelectionPath && (key === 'control' || key === 'meta'))
+        )) {
+            this._updateBrushCursor();
         }
     });
     window.addEventListener('keyup', (e) => {
@@ -1278,6 +1309,11 @@ export class Engine {
                 Boolean(e.altKey || this.keys['alt']),
                 this.isDrawing && this._gizmoDrag ? this._gizmoDrag : null
             );
+        } else if (!this.floatingSelection && this.lastMousePos && (
+            (this.brush.type === TOOLS.LASSO && (key === 'alt' || key === 'shift' || key === 'control' || key === 'meta')) ||
+            (this.activeSelectionPath && (key === 'control' || key === 'meta'))
+        )) {
+            this._updateBrushCursor();
         }
     });
     
@@ -1918,7 +1954,11 @@ export class Engine {
       
       const isExport = this.isExportMode;
       const hasLasso = !!(this.lassoPath && this.lassoPath.length > 0);
-      const hasSelection = !!(this.activeSelectionPath);
+      const floatingOutlinePath = (this.floatingSelection && this.floatingSelection.sourcePath)
+          ? transformSelectionPath(this.floatingSelection.sourcePath, this.floatingSelection)
+          : null;
+      const displayPath = this.activeSelectionPath || floatingOutlinePath;
+      const hasSelection = !!(displayPath);
       
       if (!hasLasso && !hasSelection && !isExport) {
           if (this._selectionVizCleared) return;
@@ -1976,70 +2016,135 @@ export class Engine {
               ctx.fillRect(0, 0, rect.width, rect.height);
           }
       } else {
-          // Draw existing active selection if present
+          // Draw existing active selection or transformed floating contour if present
           if (hasSelection) {
-              // 1. Ensure our offscreen mask layout canvases exist and have correct dimensions
-              if (!this._tempMaskCanvas) {
-                  this._tempMaskCanvas = document.createElement('canvas');
-              }
-              if (this._tempMaskCanvas.width !== rect.width || this._tempMaskCanvas.height !== rect.height) {
-                  this._tempMaskCanvas.width = rect.width;
-                  this._tempMaskCanvas.height = rect.height;
-              }
-              const tempMaskCtx = this._tempMaskCanvas.getContext('2d');
-              tempMaskCtx.clearRect(0, 0, rect.width, rect.height);
-              
-              // Draw the unified compound mask onto tempMaskCanvas
-              // All individual paths are rendered here.
-              const norm = this.normalizeSelectionPath(this.activeSelectionPath);
-              norm.forEach(sub => {
-                  tempMaskCtx.beginPath();
-                  const points = sub.points;
-                  const skip = Math.max(1, Math.floor(points.length / 500));
-                  points.forEach((p, i) => {
-                      if (i % skip !== 0 && i !== points.length - 1) return;
-                      const s = this._worldToScreen(p.x, p.y);
-                      if (i === 0) tempMaskCtx.moveTo(s.x, s.y);
-                      else tempMaskCtx.lineTo(s.x, s.y);
-                  });
-                  tempMaskCtx.closePath();
-                  
-                  if (sub.type === 'subtract') {
-                      tempMaskCtx.globalCompositeOperation = 'destination-out';
-                  } else {
-                      tempMaskCtx.globalCompositeOperation = 'source-over';
-                  }
-                  tempMaskCtx.fillStyle = '#ffffff';
-                  tempMaskCtx.fill();
-              });
+              const fs = this.floatingSelection;
+              const floatingSelKey = (fs && fs.sourcePath)
+                  ? `${fs.x},${fs.y},${fs.scaleX ?? fs.scale ?? 1},${fs.scaleY ?? fs.scale ?? 1},${fs.rotation || 0},${fs.mirrorX ? 1 : 0},${fs.mirrorY ? 1 : 0},${fs.width},${fs.height}`
+                  : '';
+              const outlineKey = `${rect.width},${rect.height}|${this.zoom}|${this.pan.x},${this.pan.y}|${this.rotation || 0}|${this.isMirrored ? 1 : 0}|${this._selectionVersion || 0}|${this.activeSelectionPath ? 1 : 0}|${floatingSelKey}`;
 
-              // 2. Ensure our outline canvas exists and matches size
-              if (!this._tempOutlineCanvas) {
-                  this._tempOutlineCanvas = document.createElement('canvas');
+              if (this._outlineCacheKey !== outlineKey || !this._tempOutlineCanvas || this._tempOutlineCanvas.width !== rect.width || this._tempOutlineCanvas.height !== rect.height) {
+                  // 1. Ensure our offscreen mask layout canvases exist and have correct dimensions
+                  if (!this._tempMaskCanvas) {
+                      this._tempMaskCanvas = document.createElement('canvas');
+                  }
+                  if (this._tempMaskCanvas.width !== rect.width || this._tempMaskCanvas.height !== rect.height) {
+                      this._tempMaskCanvas.width = rect.width;
+                      this._tempMaskCanvas.height = rect.height;
+                  }
+                  const tempMaskCtx = this._tempMaskCanvas.getContext('2d');
+                  tempMaskCtx.clearRect(0, 0, rect.width, rect.height);
+
+                  let minSX = Infinity, minSY = Infinity, maxSX = -Infinity, maxSY = -Infinity;
+                  const trackScreenPt = (sx, sy) => {
+                      if (sx < minSX) minSX = sx;
+                      if (sy < minSY) minSY = sy;
+                      if (sx > maxSX) maxSX = sx;
+                      if (sy > maxSY) maxSY = sy;
+                  };
+
+                  // Draw the unified compound mask onto tempMaskCanvas
+                  const norm = this.normalizeSelectionPath(displayPath);
+                  norm.forEach(sub => {
+                      if (!sub) return;
+                      if (sub.kind === 'mask' && sub.canvas) {
+                          tempMaskCtx.save();
+                          tempMaskCtx.globalCompositeOperation = sub.type === 'subtract' ? 'destination-out' : 'source-over';
+                          const mw = sub.width || sub.canvas.width;
+                          const mh = sub.height || sub.canvas.height;
+                          const p0 = this._worldToScreen(sub.x, sub.y);
+                          const px = this._worldToScreen(sub.x + mw, sub.y);
+                          const py = this._worldToScreen(sub.x, sub.y + mh);
+                          const pxy = this._worldToScreen(sub.x + mw, sub.y + mh);
+                          trackScreenPt(p0.x, p0.y);
+                          trackScreenPt(px.x, px.y);
+                          trackScreenPt(py.x, py.y);
+                          trackScreenPt(pxy.x, pxy.y);
+                          const cw = sub.canvas.width || 1;
+                          const ch = sub.canvas.height || 1;
+                          tempMaskCtx.setTransform(
+                              (px.x - p0.x) / cw, (px.y - p0.y) / cw,
+                              (py.x - p0.x) / ch, (py.y - p0.y) / ch,
+                              p0.x, p0.y
+                          );
+                          tempMaskCtx.imageSmoothingEnabled = false;
+                          tempMaskCtx.drawImage(sub.canvas, 0, 0);
+                          tempMaskCtx.restore();
+                          return;
+                      }
+                      const points = sub.points;
+                      if (!points || points.length < 3) return;
+                      tempMaskCtx.beginPath();
+                      const skip = Math.max(1, Math.floor(points.length / 500));
+                      points.forEach((p, i) => {
+                          if (i % skip !== 0 && i !== points.length - 1) return;
+                          const s = this._worldToScreen(p.x, p.y);
+                          trackScreenPt(s.x, s.y);
+                          if (i === 0) tempMaskCtx.moveTo(s.x, s.y);
+                          else tempMaskCtx.lineTo(s.x, s.y);
+                      });
+                      tempMaskCtx.closePath();
+
+                      if (sub.type === 'subtract') {
+                          tempMaskCtx.globalCompositeOperation = 'destination-out';
+                      } else {
+                          tempMaskCtx.globalCompositeOperation = 'source-over';
+                      }
+                      tempMaskCtx.fillStyle = '#ffffff';
+                      tempMaskCtx.fill();
+                  });
+
+                  // 2. Ensure our outline canvas exists and matches size
+                  if (!this._tempOutlineCanvas) {
+                      this._tempOutlineCanvas = document.createElement('canvas');
+                  }
+                  if (this._tempOutlineCanvas.width !== rect.width || this._tempOutlineCanvas.height !== rect.height) {
+                      this._tempOutlineCanvas.width = rect.width;
+                      this._tempOutlineCanvas.height = rect.height;
+                  }
+                  const tempOutlineCtx = this._tempOutlineCanvas.getContext('2d');
+                  tempOutlineCtx.clearRect(0, 0, rect.width, rect.height);
+
+                  if (Number.isFinite(minSX)) {
+                      const pad = 4;
+                      const bx0 = Math.max(0, Math.floor(minSX - pad));
+                      const by0 = Math.max(0, Math.floor(minSY - pad));
+                      const bx1 = Math.min(rect.width, Math.ceil(maxSX + pad));
+                      const by1 = Math.min(rect.height, Math.ceil(maxSY + pad));
+                      const bw = bx1 - bx0;
+                      const bh = by1 - by0;
+                      if (bw > 0 && bh > 0) {
+                          tempOutlineCtx.save();
+                          const thickness = 1.5;
+                          const offsets = [
+                              [-thickness, 0], [thickness, 0], [0, -thickness], [0, thickness],
+                              [-thickness, -thickness], [thickness, thickness], [thickness, -thickness], [-thickness, thickness]
+                          ];
+                          const sw = Math.min(rect.width, bw + 4);
+                          const sh = Math.min(rect.height, bh + 4);
+                          const sx0 = Math.max(0, bx0 - 2);
+                          const sy0 = Math.max(0, by0 - 2);
+                          const swClip = Math.min(rect.width - sx0, sw);
+                          const shClip = Math.min(rect.height - sy0, sh);
+                          if (swClip > 0 && shClip > 0) {
+                              for (let i = 0; i < offsets.length; i++) {
+                                  const [dx, dy] = offsets[i];
+                                  tempOutlineCtx.drawImage(this._tempMaskCanvas, sx0, sy0, swClip, shClip, sx0 + dx, sy0 + dy, swClip, shClip);
+                              }
+                              tempOutlineCtx.globalCompositeOperation = 'destination-out';
+                              tempOutlineCtx.drawImage(this._tempMaskCanvas, sx0, sy0, swClip, shClip, sx0, sy0, swClip, shClip);
+                          }
+                          tempOutlineCtx.restore();
+                          this._outlineBBox = { x: bx0, y: by0, w: bw, h: bh };
+                      } else {
+                          this._outlineBBox = null;
+                      }
+                  } else {
+                      this._outlineBBox = null;
+                  }
+                  this._outlineCacheKey = outlineKey;
               }
-              if (this._tempOutlineCanvas.width !== rect.width || this._tempOutlineCanvas.height !== rect.height) {
-                  this._tempOutlineCanvas.width = rect.width;
-                  this._tempOutlineCanvas.height = rect.height;
-              }
-              const tempOutlineCtx = this._tempOutlineCanvas.getContext('2d');
-              tempOutlineCtx.clearRect(0, 0, rect.width, rect.height);
-              
-              // Render edge boundaries by dilating and subtracting (classic erosion/dilation outline shader)
-              tempOutlineCtx.save();
-              // Offset offsets to draw dilated contour (1.5px border)
-              const thickness = 1.5;
-              const offsets = [
-                  [-thickness, 0], [thickness, 0], [0, -thickness], [0, thickness],
-                  [-thickness, -thickness], [thickness, thickness], [thickness, -thickness], [-thickness, thickness]
-              ];
-              offsets.forEach(([dx, dy]) => {
-                  tempOutlineCtx.drawImage(this._tempMaskCanvas, dx, dy);
-              });
-              
-              // Subtract center/original mask
-              tempOutlineCtx.globalCompositeOperation = 'destination-out';
-              tempOutlineCtx.drawImage(this._tempMaskCanvas, 0, 0);
-              tempOutlineCtx.restore();
 
               // 3. Create the gorgeous animating marching-ants pattern if we haven't already
               if (!this._stripePatternCanvas) {
@@ -2064,21 +2169,25 @@ export class Engine {
                   stripeCtx.fill();
               }
 
-              // 4. Fill with pattern, then mask it to the exact 1px outline
-              ctx.save();
-              const stripePat = ctx.createPattern(this._stripePatternCanvas, 'repeat');
-              ctx.fillStyle = stripePat;
-              
-              const moveOffset = (Date.now() / 40) % 16;
-              ctx.translate(moveOffset, 0);
-              ctx.fillRect(-moveOffset, 0, rect.width + moveOffset, rect.height);
-              ctx.restore();
+              // 4. Fill with pattern clipped strictly to outline screen bbox, then mask it to the exact 1px outline
+              if (this._outlineBBox) {
+                  const bb = this._outlineBBox;
+                  ctx.save();
+                  if (!this._stripePattern) {
+                      this._stripePattern = ctx.createPattern(this._stripePatternCanvas, 'repeat');
+                  }
+                  ctx.fillStyle = this._stripePattern;
 
-              // Mask step
-              ctx.save();
-              ctx.globalCompositeOperation = 'destination-in';
-              ctx.drawImage(this._tempOutlineCanvas, 0, 0);
-              ctx.restore();
+                  const moveOffset = (Date.now() / 40) % 16;
+                  ctx.translate(moveOffset, 0);
+                  ctx.fillRect(bb.x - moveOffset, bb.y, bb.w + moveOffset, bb.h);
+                  ctx.restore();
+
+                  ctx.save();
+                  ctx.globalCompositeOperation = 'destination-in';
+                  ctx.drawImage(this._tempOutlineCanvas, bb.x, bb.y, bb.w, bb.h, bb.x, bb.y, bb.w, bb.h);
+                  ctx.restore();
+              }
           }
 
           // Draw the actively dragging lasso if present (WITHOUT ctx.closePath())
@@ -2136,19 +2245,12 @@ export class Engine {
   _getSelectionData(clearSource = false) {
       this.flushPendingGpuCommits();
       if (!this.activeSelectionPath) return null;
-      
-      const norm = this.normalizeSelectionPath(this.activeSelectionPath);
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      norm.forEach(sub => {
-          sub.points.forEach(p => {
-              minX = Math.min(minX, p.x);
-              minY = Math.min(minY, p.y);
-              maxX = Math.max(maxX, p.x);
-              maxY = Math.max(maxY, p.y);
-          });
-      });
 
-      // Align boundaries to exact integers with a 2-pixel padding to prevent subpixel antialiasing edge crops
+      const bounds = getSelectionBounds(this.activeSelectionPath);
+      if (!bounds) return null;
+      const { minX, minY, maxX, maxY } = bounds;
+
+      // Align boundaries to exact integers with 2px padding
       const padding = 2;
       const fMinX = Math.floor(minX) - padding;
       const fMinY = Math.floor(minY) - padding;
@@ -2163,6 +2265,7 @@ export class Engine {
       selectionCanvas.width = width;
       selectionCanvas.height = height;
       const sCtx = selectionCanvas.getContext('2d');
+      sCtx.imageSmoothingEnabled = false;
 
       const startCX = this.isStatic ? 0 : Math.floor(fMinX / this.chunkSize);
       const startCY = this.isStatic ? 0 : Math.floor(fMinY / this.chunkSize);
@@ -2184,14 +2287,26 @@ export class Engine {
           }
       }
 
-      // Intersect selectionCanvas with our compound selection mask using destination-in
+      // Build binary hard-alpha mask so cutout and floating piece share zero 0.5-alpha overlap seam
       const maskCanvas = document.createElement('canvas');
       maskCanvas.width = width;
       maskCanvas.height = height;
       const maskCtx = maskCanvas.getContext('2d');
       this.drawSelectionMask(maskCtx, this.activeSelectionPath, fMinX, fMinY);
 
+      const maskImg = maskCtx.getImageData(0, 0, width, height);
+      const mData = maskImg.data;
+      for (let i = 3; i < mData.length; i += 4) {
+          const on = mData[i] >= 128 ? 255 : 0;
+          mData[i - 3] = on;
+          mData[i - 2] = on;
+          mData[i - 1] = on;
+          mData[i] = on;
+      }
+      maskCtx.putImageData(maskImg, 0, 0);
+
       sCtx.save();
+      sCtx.imageSmoothingEnabled = false;
       sCtx.globalCompositeOperation = 'destination-in';
       sCtx.drawImage(maskCanvas, 0, 0);
       sCtx.restore();
@@ -2201,7 +2316,7 @@ export class Engine {
           ? sumiSolver.extractSelectionPores(this, this.activeLayer, fMinX, fMinY, width, height, maskCanvas, clearSource)
           : null;
 
-      // Clear the source areas if requested
+      // Clear the exact binarized mask from source chunks when requested
       if (clearSource) {
           for (let cx = startCX; cx <= endCX; cx++) {
               for (let cy = startCY; cy <= endCY; cy++) {
@@ -2211,21 +2326,13 @@ export class Engine {
                   const lx = this.isStatic ? -this.staticWidth / 2 : cx * this.chunkSize;
                   const ly = this.isStatic ? -this.staticHeight / 2 : cy * this.chunkSize;
 
-                  // Backup for undo
                   affectedChunks.set(id, captureLayerSnapshot(this, chunk, this.activeLayer));
 
-                  // Create chunk-local selection mask
-                  const chunkMask = document.createElement('canvas');
-                  chunkMask.width = chunk.width;
-                  chunkMask.height = chunk.height;
-                  const cmCtx = chunkMask.getContext('2d');
-                  this.drawSelectionMask(cmCtx, this.activeSelectionPath, lx, ly);
-
-                  // Subtract mask from main context
                   const ctx = chunk.ctxs[this.activeLayer];
                   ctx.save();
+                  ctx.imageSmoothingEnabled = false;
                   ctx.globalCompositeOperation = 'destination-out';
-                  ctx.drawImage(chunkMask, 0, 0);
+                  ctx.drawImage(maskCanvas, fMinX - lx, fMinY - ly);
                   ctx.restore();
                   
                   this._markDirty(id, this.activeLayer);
@@ -2269,17 +2376,33 @@ export class Engine {
 
   cut() {
       if (this.floatingSelection) {
-          // If we already have a floating selection, "cutting" it just moves it to clipboard and clears it
-          const clip = document.createElement('canvas');
-          clip.width = this.floatingSelection.canvas.width;
-          clip.height = this.floatingSelection.canvas.height;
-          clip.getContext('2d').drawImage(this.floatingSelection.canvas, 0, 0);
-          if (this.floatingSelection.sumiPoreData) {
+          const sel = this.floatingSelection;
+          const hasWarp = !!(sel.pins && sel.pins.length > 0);
+          const hasSkew = Math.abs(sel.skewX || 0) > 1e-4 || Math.abs(sel.skewY || 0) > 1e-4;
+          const hasPersp = hasSelectionPerspective(sel);
+          const selGpu = this.gpuRenderer && this.gpuRenderer.selectionGpu;
+
+          let clip;
+          if ((hasWarp || hasSkew || hasPersp) && selGpu) {
+              const baked = selGpu.bakeSelectionWorldCanvas(this, sel);
+              if (baked && baked.canvas) {
+                  clip = baked.canvas;
+              }
+          }
+          if (!clip) {
+              const srcC = sel.canvas || sel.originalCanvas;
+              clip = document.createElement('canvas');
+              clip.width = srcC.width;
+              clip.height = srcC.height;
+              clip.getContext('2d').drawImage(srcC, 0, 0);
+          }
+
+          if (sel.sumiPoreData) {
               const sumiSolver = this.gpuRenderer && this.gpuRenderer.sumiSolver;
-              if (this.floatingSelection.pins && this.floatingSelection.pins.length > 0 && sumiSolver && typeof sumiSolver.bakeSelectionPores === 'function') {
-                  clip._sumiPoreData = sumiSolver.bakeSelectionPores(this, this.floatingSelection);
+              if ((hasWarp || hasSkew || hasPersp) && sumiSolver && typeof sumiSolver.bakeSelectionPores === 'function') {
+                  clip._sumiPoreData = sumiSolver.bakeSelectionPores(this, sel);
               } else {
-                  clip._sumiPoreData = { ...this.floatingSelection.sumiPoreData };
+                  clip._sumiPoreData = { ...sel.sumiPoreData };
               }
           }
           this.clipboard = clip;
@@ -2308,6 +2431,7 @@ export class Engine {
           }
           this._pushHistory(act);
           this.activeSelectionPath = null;
+          bumpSelectionVersion(this);
           this.refresh();
           this._status('CUT');
           if (this.onDrawEnd) this.onDrawEnd();
@@ -2320,7 +2444,7 @@ export class Engine {
       if (!this.clipboard) return false;
       
       const prevSelection = this.floatingSelection ? { ...this.floatingSelection } : null;
-      const prevPath = this.activeSelectionPath ? [...this.activeSelectionPath] : null;
+      const prevPath = cloneSelectionPath(this.activeSelectionPath);
 
       if (this.floatingSelection) {
           this._applySelection();
@@ -2330,20 +2454,40 @@ export class Engine {
       const center = this._getMousePos({ clientX: rect.left + rect.width/2, clientY: rect.top + rect.height/2 });
       
       const clip = this.clipboard;
+      const x0 = center.wx - clip.width / 2;
+      const y0 = center.wy - clip.height / 2;
       this.transformMode = 'move';
       this.transformHistory = [];
       this.transformRedoHistory = [];
       this.floatingSelection = {
           canvas: clip,
-          x: center.wx - clip.width/2,
-          y: center.wy - clip.height/2,
+          originalCanvas: clip,
+          x: x0,
+          y: y0,
+          _origX: x0,
+          _origY: y0,
           width: clip.width,
           height: clip.height,
           opacity: 1,
           scale: 1,
+          scaleX: 1,
+          scaleY: 1,
+          skewX: 0,
+          skewY: 0,
+          cornerOffsets: null,
           rotation: 0,
           mirrorX: false,
           mirrorY: false,
+          deformMargin: 0,
+          sourcePath: [{
+              type: 'add',
+              points: [
+                  { x: x0, y: y0 },
+                  { x: x0 + clip.width, y: y0 },
+                  { x: x0 + clip.width, y: y0 + clip.height },
+                  { x: x0, y: y0 + clip.height }
+              ]
+          }],
           sumiPoreData: clip._sumiPoreData ? { ...clip._sumiPoreData } : null
       };
 
@@ -2354,7 +2498,9 @@ export class Engine {
           selection: prevSelection
       });
 
+      this.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(this);
       this.activeSelectionPath = null;
+      bumpSelectionVersion(this);
       this.refresh();
       this._updateSelectionPreview();
       this._status('TRANSFORMING');
@@ -2364,32 +2510,45 @@ export class Engine {
   startTransform() {
       if (!this.activeSelectionPath) return;
       this._status('TRANSFORMING');
+      this.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(this);
       
       const data = this._getSelectionData(true);
       if (!data) return;
       this.invalidateLiquifySession();
+
+      const sourcePathSnapshot = cloneSelectionPath(this.activeSelectionPath);
 
       this.transformMode = 'move';
       this.transformHistory = [];
       this.transformRedoHistory = [];
       this.floatingSelection = {
           canvas: data.canvas,
+          originalCanvas: data.canvas,
           x: data.x,
           y: data.y,
+          _origX: data.x,
+          _origY: data.y,
           width: data.width,
           height: data.height,
           opacity: 1,
           scale: 1,
+          scaleX: 1,
+          scaleY: 1,
+          skewX: 0,
+          skewY: 0,
+          cornerOffsets: null,
           rotation: 0,
           mirrorX: false,
           mirrorY: false,
+          deformMargin: 0,
+          sourcePath: sourcePathSnapshot,
           sumiPoreData: data.sumiPoreData ? { ...data.sumiPoreData } : null
       };
 
       const act = {
           type: 'transform',
           chunks: data.affectedChunks,
-          path: this.activeSelectionPath,
+          path: cloneSelectionPath(sourcePathSnapshot),
           selection: { ...this.floatingSelection }
       };
       if (data.sumiPassive && data.sumiPassive.size > 0) {
@@ -2400,6 +2559,7 @@ export class Engine {
       this._pushHistory(act);
 
       this.activeSelectionPath = null;
+      bumpSelectionVersion(this);
       this._updateSelectionPreview();
       this.refresh();
       if (this.onDrawEnd) this.onDrawEnd();
@@ -2888,6 +3048,13 @@ export class Engine {
         border = '2px solid #000';
         br = '0';
         overlayMode = 'export';
+    } else if (!this.floatingSelection && this.activeSelectionPath && (this.keys['control'] || this.keys['meta'] || (e && (e.ctrlKey || e.metaKey)))) {
+        w = 14;
+        h = 14;
+        br = '50%';
+        bgColor = 'transparent';
+        border = '2px solid #ffff00';
+        overlayMode = 'lasso-move';
     } else if (this.brush.type === TOOLS.WIREFRAME) {
         br = '50%';
         bgColor = 'transparent';
@@ -2901,10 +3068,13 @@ export class Engine {
             const resBucket = Math.max(64, Math.min(384, Math.ceil(s / 32) * 32));
             tipColor = `__air_dashed__:${resBucket}`;
         } else {
-            br = '50%';
+            const isDrySumi = this.brush.type === TOOLS.SUMI && drySettings.enabled;
+            br = (isDrySumi && drySettings.tuftShape === 'square') ? '0px' : '50%';
             bgColor = 'transparent';
             border = this.brush.type === TOOLS.SUMI
-                ? (sumiSettings.mode === 'eraser' ? '1.5px dashed #d74450' : (sumiSettings.mode === 'water' ? '1.5px dashed #2676d2' : '1.5px dashed #111111'))
+                ? (isDrySumi
+                    ? (drySettings.waxiness >= 65 ? '1.5px dashed #8a5a18' : '1.5px dashed #1f1f1f')
+                    : (sumiSettings.mode === 'eraser' ? '1.5px dashed #d74450' : (sumiSettings.mode === 'water' ? '1.5px dashed #2676d2' : '1.5px dashed #111111')))
                 : '1.5px dashed #333333';
         }
     } else if (this.brush.type === TOOLS.BRUSH || this.brush.type === TOOLS.FLUID) {
@@ -2938,11 +3108,35 @@ export class Engine {
         br = '2px';
         overlayMode = 'ref';
     } else if (this.brush.type === TOOLS.LASSO) {
-        w = 10;
-        h = 10;
+        const isCtrlMove = Boolean((this.keys['control'] || this.keys['meta'] || (e && (e.ctrlKey || e.metaKey))) && this.activeSelectionPath);
+        const isAdd = Boolean(this.keys['shift'] || (e && e.shiftKey));
+        const isSub = Boolean(this.keys['alt'] || (e && e.altKey));
+        w = 12;
+        h = 12;
         br = '50%';
         bgColor = 'transparent';
-        border = '1px solid black';
+        if (isCtrlMove) {
+            w = 14;
+            h = 14;
+            border = '2px solid #ffff00';
+            overlayMode = 'lasso-move';
+        } else if (isSub) {
+            border = '2px solid #ef4444';
+            overlayMode = 'lasso-sub';
+        } else if (isAdd) {
+            border = '2px solid #10b981';
+            overlayMode = 'lasso-add';
+        } else if (selectionSettings.subtool === 'wand') {
+            border = '2px solid #3b82f6';
+            overlayMode = 'lasso-wand';
+        } else if (selectionSettings.subtool === 'color') {
+            border = '2px solid #a855f7';
+            overlayMode = 'lasso-color';
+        } else {
+            w = 10;
+            h = 10;
+            border = '1px solid black';
+        }
     } else if (this.brush.type === TOOLS.LIQUIFY) {
         w = s;
         h = s;
@@ -2991,6 +3185,21 @@ export class Engine {
             ov.style.display = 'block';
         } else if (overlayMode === 'ref') {
             ov.innerHTML = '<div style="position:absolute;top:50%;left:5px;right:5px;height:2px;background:white;transform:translateY(-50%)"></div><div style="position:absolute;left:50%;top:5px;bottom:5px;width:2px;background:white;transform:translateX(-50%)"></div>';
+            ov.style.display = 'block';
+        } else if (overlayMode === 'lasso-add') {
+            ov.innerHTML = '<div class="lasso-mod-badge lasso-mod-add">+</div>';
+            ov.style.display = 'block';
+        } else if (overlayMode === 'lasso-sub') {
+            ov.innerHTML = '<div class="lasso-mod-badge lasso-mod-sub">−</div>';
+            ov.style.display = 'block';
+        } else if (overlayMode === 'lasso-move') {
+            ov.innerHTML = '<div class="lasso-mod-badge lasso-mod-move">MOVE</div>';
+            ov.style.display = 'block';
+        } else if (overlayMode === 'lasso-wand') {
+            ov.innerHTML = '<div class="lasso-mod-badge lasso-mod-wand">WAND</div>';
+            ov.style.display = 'block';
+        } else if (overlayMode === 'lasso-color') {
+            ov.innerHTML = '<div class="lasso-mod-badge lasso-mod-color">KEY</div>';
             ov.style.display = 'block';
         } else if (overlayMode === 'liquify') {
             const rInnerRatio = Math.max(0, Math.min(1, 1.0 - overlayFalloff));
@@ -3089,9 +3298,11 @@ export class Engine {
 
     const airAngleOffset = (this.brush.type === TOOLS.AIR && this.brush.tip && !airSettings.followStroke)
         ? ((airSettings.tipAngle || 0) * Math.PI / 180)
-        : ((this.brush.type === TOOLS.SUMI && this.brush.tip && !sumiSettings.followStroke)
-            ? ((sumiSettings.tipAngle || 0) * Math.PI / 180)
-            : 0);
+        : ((this.brush.type === TOOLS.SUMI && drySettings.enabled && !drySettings.followStroke)
+            ? ((drySettings.tipAngle || 0) * Math.PI / 180)
+            : ((this.brush.type === TOOLS.SUMI && this.brush.tip && !sumiSettings.followStroke)
+                ? ((sumiSettings.tipAngle || 0) * Math.PI / 180)
+                : 0));
     let transform = `translate3d(${mX - w * 0.5}px, ${mY - h * 0.5}px, 0) rotate(${this.rotation + airAngleOffset}rad)`;
     if (this.isMirrored) {
         transform += ' scaleX(-1)';
@@ -3529,7 +3740,9 @@ export class Engine {
   }
 
   clearSelection() {
+      this.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(this);
       this.activeSelectionPath = null;
+      bumpSelectionVersion(this);
       this.floatingSelection = null;
       this._gizmoDrag = null;
       this.transformHistory = [];
@@ -3798,14 +4011,7 @@ export class Engine {
         if ((oil > 0.005 || height > 0.005) && dist < 500) {
             // Oiliness now produces sharper highlights for a "wet" look, while impasto stays soft
             const reliefBlur = Math.max(0.2, (height * 0.1 + oil * 0.02)) * 4 * (1 - airbrush * 0.4);
-            const nominalSize = Math.max(1, this.brush.size || 100);
-            let masterBlur = reliefBlur * (128 / nominalSize);
-            masterBlur = Math.min(Math.max(0.1, masterBlur), 20);
-            masterBlur = Math.round(masterBlur * 4) / 4;
-            const reliefKey = `${masterBlur.toFixed(2)}_${this.brush.brushSharpen || 0}`;
-            if (!this._reliefCache || this._reliefCache.key !== reliefKey || this._reliefCache.srcTip !== this.brush.tip) {
-                this._updateReliefCache(cacheSize, reliefBlur);
-            }
+            this._ensureReliefCache(cacheSize, reliefBlur);
         }
     }
 
@@ -4202,6 +4408,30 @@ export class Engine {
     this._tipColorCache = { canvas: canv, key: `${airbrush}_${s}_${this.brush.brushSharpen || 0}_${tipVer}`, color, srcTip: this.brush.tip };
   }
 
+  _getReliefMasterKey(blur) {
+    const M = 128;
+    const nominalSize = Math.max(1, this.brush?.size || 100);
+    let masterBlur = blur * (M / nominalSize);
+    masterBlur = Math.min(Math.max(0.1, masterBlur), 20);
+    masterBlur = Math.round(masterBlur * 4) / 4;
+    const tipVer = (this.brush?.tip && this.brush.tip._tipVersion) || 0;
+    return `${masterBlur.toFixed(2)}_${this.brush?.brushSharpen || 0}_${tipVer}`;
+  }
+
+  _ensureReliefCache(s, blur) {
+    if (!this.brush.tip || this.brush.tip.width === 0 || s < 1) return null;
+    const masterKey = this._getReliefMasterKey(blur);
+    if (!this._reliefCache ||
+        this._reliefCache.key !== masterKey ||
+        this._reliefCache.srcTip !== this.brush.tip ||
+        !this._masterReliefCache ||
+        this._masterReliefCache.key !== masterKey ||
+        this._masterReliefCache.srcTip !== this.brush.tip) {
+        this._updateReliefCache(s, blur);
+    }
+    return this._reliefCache || null;
+  }
+
   _updateReliefCache(s, blur) {
     if (!this.brush.tip || this.brush.tip.width === 0 || s < 1) return;
 
@@ -4213,7 +4443,8 @@ export class Engine {
     // Quantize blur to 0.25 steps to avoid re-generating Sobel normal convolution on microscopic changes
     masterBlur = Math.round(masterBlur * 4) / 4;
 
-    const masterKey = `${masterBlur.toFixed(2)}_${this.brush.brushSharpen || 0}`;
+    const tipVer = this.brush.tip._tipVersion || 0;
+    const masterKey = `${masterBlur.toFixed(2)}_${this.brush.brushSharpen || 0}_${tipVer}`;
 
     if (!this._masterReliefCache || 
         this._masterReliefCache.key !== masterKey || 
@@ -4324,6 +4555,7 @@ export class Engine {
         phCtx.putImageData(highImgData, 0, 0);
 
         this._masterReliefCache = {
+            id: ++this._reliefCacheGenId,
             shadow: procShad,
             highlight: procHigh,
             key: masterKey,
@@ -4333,6 +4565,7 @@ export class Engine {
 
     // Directly reuse master relief textures - GPU scales them during drawImage with 0 CPU allocation
     this._reliefCache = {
+        id: this._masterReliefCache.id,
         shadow: this._masterReliefCache.shadow,
         highlight: this._masterReliefCache.highlight,
         key: masterKey,
@@ -4525,8 +4758,10 @@ export class Engine {
     const redoAction = {
         type: action.type,
         chunks: new Map(),
-        path: this.activeSelectionPath ? [...this.activeSelectionPath] : null,
-        selection: this.floatingSelection ? { ...this.floatingSelection } : null
+        path: cloneSelectionPath(this.activeSelectionPath),
+        selection: this.floatingSelection ? { ...this.floatingSelection } : null,
+        isSelectionApply: !!(action.isSelectionApply || (action.type === 'stroke' && action.selection)),
+        appliedPath: action.appliedPath ? cloneSelectionPath(action.appliedPath) : cloneSelectionPath(this.activeSelectionPath)
     };
 
     // Restore chunks
@@ -4543,12 +4778,18 @@ export class Engine {
 
     // Restore Selection/Transform state
     if (action.type === 'selection') {
-        this.activeSelectionPath = action.path;
+        this.activeSelectionPath = cloneSelectionPath(action.path);
+        bumpSelectionVersion(this);
     } else if (action.type === 'transform') {
         this.floatingSelection = null;
-        this.activeSelectionPath = action.path;
+        this.activeSelectionPath = cloneSelectionPath(action.path);
+        bumpSelectionVersion(this);
     } else if (action.type === 'stroke') {
-        if (action.selection) this.floatingSelection = action.selection;
+        if (action.selection) {
+            this.floatingSelection = action.selection;
+            this.activeSelectionPath = null;
+            bumpSelectionVersion(this);
+        }
     }
 
     // Dispose action containing selection only after restoring it to this.floatingSelection
@@ -4572,8 +4813,10 @@ export class Engine {
     const undoAction = {
         type: action.type,
         chunks: new Map(),
-        path: this.activeSelectionPath ? [...this.activeSelectionPath] : null,
-        selection: this.floatingSelection ? { ...this.floatingSelection } : null
+        path: cloneSelectionPath(this.activeSelectionPath),
+        selection: this.floatingSelection ? { ...this.floatingSelection } : null,
+        isSelectionApply: !!action.isSelectionApply,
+        appliedPath: action.appliedPath ? cloneSelectionPath(action.appliedPath) : null
     };
 
     if (action.chunks) {
@@ -4588,12 +4831,18 @@ export class Engine {
     }
 
     if (action.type === 'selection') {
-        this.activeSelectionPath = action.path;
+        this.activeSelectionPath = cloneSelectionPath(action.path);
+        bumpSelectionVersion(this);
     } else if (action.type === 'transform') {
         this.floatingSelection = action.selection;
         this.activeSelectionPath = null;
+        bumpSelectionVersion(this);
     } else if (action.type === 'stroke') {
-        if (action.selection) this.floatingSelection = null; // Re-applying stroke clears the "source" floating selection
+        if (action.selection || action.isSelectionApply) {
+            this.floatingSelection = null;
+            this.activeSelectionPath = action.appliedPath ? cloneSelectionPath(action.appliedPath) : null;
+            bumpSelectionVersion(this);
+        }
     }
 
     this._pushHistory(undoAction);

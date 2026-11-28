@@ -5,6 +5,7 @@ import { paintFluidOnChunks, startFluidPaintStroke, endFluidPaintStroke, cancelF
 import { startLiquifyStroke, paintLiquifyStroke, endLiquifyStroke, cancelLiquifyStroke } from '../tools/liquify.js';
 import { paintAirIncrementally, clearAirParticles, startAirPaintStroke, endAirPaintStroke } from '../tools/airPaint.js';
 import { startSumiPaintStroke, paintSumiMove, endSumiPaintStroke, cancelSumiStroke } from '../tools/sumiPaint.js';
+import { drySettings, startDryBrushStroke, paintDryBrushMove, endDryBrushStroke, cancelDryBrushStroke } from '../tools/dryBrush.js';
 import {
   startEraserStroke,
   paintEraserOnChunks,
@@ -13,9 +14,33 @@ import {
   beginEraserBatch,
   flushEraserBatch
 } from '../tools/eraser.js';
+import {
+  startMainBrushStroke,
+  paintMainBrushOnChunks,
+  endMainBrushStroke,
+  cancelMainBrushStroke,
+  beginMainBrushBatch,
+  flushMainBrushBatch
+} from '../tools/mainBrushGpu.js';
 import { isMobileDevice } from '../colorUtils.js';
 import { wasmCore } from '../wasm/wasmBridge.js';
-import { hitTestTransformGizmo, updateGizmoHoverUI } from '../tools/selection.js';
+import {
+  hitTestTransformGizmo,
+  updateGizmoHoverUI,
+  selectionSettings,
+  cloneSelectionPath,
+  translateSelectionPath,
+  createShapePolygon,
+  runMagicWandSelection,
+  runColorKeySelection,
+  commitSelectionPolygon,
+  bumpSelectionVersion,
+  cloneCornerOffsets,
+  isQuadStrictlyConvexNorm,
+  getCachedSelectionBounds,
+  doesBoxIntersectSelection,
+  applySelectionMaskToCtx
+} from '../tools/selection.js';
 import {
   backupChunkLayer,
   restoreBackupToLayer,
@@ -23,6 +48,51 @@ import {
   acquireBackupCanvas,
   releaseBackupCanvas
 } from './backupPool.js';
+
+function _parseRgb255(color) {
+  if (!color || typeof color !== 'string') return [0, 0, 0];
+  const s = color.trim();
+  if (s.charCodeAt(0) === 35) { // '#'
+    if (s.length === 4) {
+      const r = parseInt(s[1], 16) * 17;
+      const g = parseInt(s[2], 16) * 17;
+      const b = parseInt(s[3], 16) * 17;
+      return [r || 0, g || 0, b || 0];
+    }
+    if (s.length >= 7) {
+      const n = parseInt(s.slice(1, 7), 16);
+      if (!Number.isNaN(n)) return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+  } else if (s.startsWith('rgb')) {
+    const m = s.match(/\d+/g);
+    if (m && m.length >= 3) {
+      return [parseInt(m[0], 10) || 0, parseInt(m[1], 10) || 0, parseInt(m[2], 10) || 0];
+    }
+  }
+  return [0, 0, 0];
+}
+
+function _lerpHexColor(c1, c2, t, rgb1Cache = null, rgb2Cache = null) {
+  if (!c2 || c1 === c2 || t <= 0.0005) return c1;
+  if (t >= 0.9995) return c2;
+  const rgb1 = rgb1Cache || _parseRgb255(c1);
+  const rgb2 = rgb2Cache || _parseRgb255(c2);
+  const r = Math.round(rgb1[0] + (rgb2[0] - rgb1[0]) * t) & 255;
+  const g = Math.round(rgb1[1] + (rgb2[1] - rgb1[1]) * t) & 255;
+  const b = Math.round(rgb1[2] + (rgb2[2] - rgb1[2]) * t) & 255;
+  const hex = ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1);
+  return `#${hex}`;
+}
+
+function _lerpStrokePoint(a, b, t) {
+  return {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    size: a.size + (b.size - a.size) * t,
+    opacity: a.opacity + (b.opacity - a.opacity) * t,
+    color: _lerpHexColor(a.color, b.color, t)
+  };
+}
 
 export function _startStroke(e) {
   this.lastMousePos = { x: e.clientX, y: e.clientY };
@@ -132,6 +202,8 @@ export function _startStroke(e) {
               startSelY: sel.y,
               startScX: scX,
               startScY: scY,
+              startSkewX: sel.skewX || 0,
+              startSkewY: sel.skewY || 0,
               startRot: rot,
               rawRot: rot,
               startOpacity: sel.opacity !== undefined ? sel.opacity : 1,
@@ -155,6 +227,25 @@ export function _startStroke(e) {
               dragInfo.anchorWorldY = pivotY + aOffX * sinR + aOffY * cosR;
               dragInfo.origSpanX = (dragInfo.hx - dragInfo.ax) * (selW * scX) * 0.5;
               dragInfo.origSpanY = (dragInfo.hy - dragInfo.ay) * (selH * scY) * 0.5;
+          } else if (hit.zone === 'skew') {
+              const cosN = Math.cos(-rot);
+              const sinN = Math.sin(-rot);
+              const dxP = hit.wx - pivotX;
+              const dyP = hit.wy - pivotY;
+              dragInfo.skewCos = cosN;
+              dragInfo.skewSin = sinN;
+              dragInfo.startUx = dxP * cosN - dyP * sinN;
+              dragInfo.startUy = dxP * sinN + dyP * cosN;
+              dragInfo.hw = (selW * scX) * 0.5;
+              dragInfo.hh = (selH * scY) * 0.5;
+              dragInfo.mirrorXSign = sel.mirrorX ? -1 : 1;
+              dragInfo.mirrorYSign = sel.mirrorY ? -1 : 1;
+              dragInfo.startCornerOffsets = cloneCornerOffsets(sel.cornerOffsets) || {
+                  tl: { x: 0, y: 0 },
+                  tr: { x: 0, y: 0 },
+                  bl: { x: 0, y: 0 },
+                  br: { x: 0, y: 0 }
+              };
           }
 
           this._gizmoDrag = dragInfo;
@@ -166,28 +257,50 @@ export function _startStroke(e) {
       }
   }
 
-  // Clear Selection on new Lasso click if we aren't moving a transform and we aren't holding shift/alt
+  // Global Ctrl/Meta+Drag Selection Move regardless of active tool
+  if (!this.floatingSelection && this.activeSelectionPath && (this.keys['control'] || this.keys['meta'] || e.ctrlKey || e.metaKey)) {
+      if (this.onDrawStart) this.onDrawStart();
+      this.isDrawing = true;
+      this._isMovingSelection = true;
+      this._selectionBeforeStroke = cloneSelectionPath(this.activeSelectionPath);
+      const m0 = this._getMousePos(e);
+      this._moveSelectionStartWorld = { x: m0.wx, y: m0.wy };
+      this._moveSelectionPrevWorld = { x: m0.wx, y: m0.wy };
+      this.lastPos = { x: m0.x, y: m0.y };
+      this.lastWorldPos = { x: m0.wx, y: m0.wy };
+      this.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(this);
+      this._status('MOVING SELECTION');
+      return;
+  }
+
+  // Handle Ctrl+Drag Move Selection, Shape/Wand/Color subtools, or Lasso start
   if (this.brush.type === TOOLS.LASSO) {
-      const isAdditive = (this.keys['shift'] || e.shiftKey);
-      const isSubtractive = (this.keys['alt'] || e.altKey);
-      
-      // Lock the lasso stroke mode at the start of the stroke
-      if (isAdditive) {
-          this.lassoStrokeMode = 'add';
-      } else if (isSubtractive) {
-          this.lassoStrokeMode = 'subtract';
+      const isCtrlMove = Boolean((this.keys['control'] || this.keys['meta'] || e.ctrlKey || e.metaKey) && this.activeSelectionPath);
+      const isAdditive = Boolean(this.keys['shift'] || e.shiftKey);
+      const isSubtractive = Boolean(this.keys['alt'] || e.altKey);
+
+      this._selectionBeforeStroke = cloneSelectionPath(this.activeSelectionPath);
+      this._shapeStartWorld = null;
+      this._lassoImmediateSubtool = isCtrlMove ? 'move' : (selectionSettings.subtool || 'lasso');
+
+      if (isCtrlMove) {
+          this.lassoStrokeMode = 'move-selection';
+          const m0 = this._getMousePos(e);
+          this._moveSelectionStartWorld = { x: m0.wx, y: m0.wy };
+          this._moveSelectionPrevWorld = { x: m0.wx, y: m0.wy };
       } else {
-          this.lassoStrokeMode = 'new';
-      }
+          if (isAdditive) {
+              this.lassoStrokeMode = 'add';
+          } else if (isSubtractive) {
+              this.lassoStrokeMode = 'subtract';
+          } else {
+              this.lassoStrokeMode = 'new';
+          }
 
-      // Save the selection path BEFORE we make any changes to it
-      this._selectionBeforeStroke = this.activeSelectionPath ? 
-          this.normalizeSelectionPath(this.activeSelectionPath).map(p => ({ points: [...p.points], type: p.type })) : 
-          null;
-
-      if (!isAdditive && !isSubtractive) {
-          if (this.activeSelectionPath) {
-              this.clearSelection();
+          if (!isAdditive && !isSubtractive) {
+              if (this.activeSelectionPath) {
+                  this.clearSelection();
+              }
           }
       }
   }
@@ -207,6 +320,12 @@ export function _startStroke(e) {
   const tMouse1 = si ? performance.now() : 0;
   this.lastPos = { x: m.x, y: m.y };
   this.lastWorldPos = { x: m.wx, y: m.wy };
+  if (this.brush.type === TOOLS.LASSO) {
+      this._lassoTapWorld = { x: m.wx, y: m.wy };
+      if (this._lassoImmediateSubtool === 'shape') {
+          this._shapeStartWorld = { x: m.wx, y: m.wy };
+      }
+  }
   this.lastTime = e.timeStamp || performance.now();
   this.smoothedVelocity = 0;
   
@@ -288,7 +407,11 @@ export function _startStroke(e) {
   } else if (this.brush.type === TOOLS.AIR) {
       startAirPaintStroke(this);
   } else if (this.brush.type === TOOLS.SUMI) {
-      startSumiPaintStroke(this, worldPos, e);
+      if (drySettings.enabled) {
+          startDryBrushStroke(this, worldPos, e);
+      } else {
+          startSumiPaintStroke(this, worldPos, e);
+      }
   } else if (this.brush.type === TOOLS.WIREFRAME) {
       startWireframeStroke(this, worldPos);
   } else if (this.brush.type === TOOLS.ERASER) {
@@ -320,40 +443,42 @@ export function _startStroke(e) {
           }
       }
   } else if (this.brush.type === TOOLS.BRUSH) {
-      // Pre-warm tip cache for main brush so first drag move executes with 0 lag
-      if (this.brush.tip) {
-          const bSize = Math.round(initSize);
-          const cacheSize = this._getCacheSize(bSize);
-          const airbrush = this.brush.airbrush || 0;
-          const sharpen = this.brush.brushSharpen || 0;
-          const tipVer = this.brush.tip._tipVersion || 0;
-          const cacheKey = `${airbrush}_${cacheSize}_${sharpen}_${tipVer}`;
-          if (!this._tipColorCache || this._tipColorCache.key !== cacheKey || this._tipColorCache.color !== this.brush.color || this._tipColorCache.srcTip !== this.brush.tip) {
-              const tC0 = si ? performance.now() : 0;
-              this._updateTipCache(cacheSize, airbrush, this.brush.color);
-              if (si) _tipCacheMs += performance.now() - tC0;
+      if (!startMainBrushStroke(this)) {
+          // Pre-warm tip cache for main brush CPU fallback so first drag move executes with 0 lag
+          if (this.brush.tip) {
+              const bSize = Math.round(initSize);
+              const cacheSize = this._getCacheSize(bSize);
+              const airbrush = this.brush.airbrush || 0;
+              const sharpen = this.brush.brushSharpen || 0;
+              const tipVer = this.brush.tip._tipVersion || 0;
+              const cacheKey = `${airbrush}_${cacheSize}_${sharpen}_${tipVer}`;
+              if (!this._tipColorCache || this._tipColorCache.key !== cacheKey || this._tipColorCache.color !== this.brush.color || this._tipColorCache.srcTip !== this.brush.tip) {
+                  const tC0 = si ? performance.now() : 0;
+                  this._updateTipCache(cacheSize, airbrush, this.brush.color);
+                  if (si) _tipCacheMs += performance.now() - tC0;
+              }
           }
-      }
-      // Pre-backup initial chunk under cursor during pointerdown if it overlaps static bounds (0 lag during drag!)
-      const halfSpan = (initSize || 10) * 0.75 + 15;
-      const overlapsStatic = !this.isStatic || (
-          (worldPos.x + halfSpan) >= (-this.staticWidth * 0.5) &&
-          (worldPos.x - halfSpan) <= (this.staticWidth * 0.5) &&
-          (worldPos.y + halfSpan) >= (-this.staticHeight * 0.5) &&
-          (worldPos.y - halfSpan) <= (this.staticHeight * 0.5)
-      );
-      if (overlapsStatic) {
-          const sCX = this.isStatic ? 0 : Math.floor(worldPos.x / this.chunkSize);
-          const sCY = this.isStatic ? 0 : Math.floor(worldPos.y / this.chunkSize);
-          const startChunk = this._getChunk(sCX, sCY);
-          if (startChunk) {
-              const id = `${sCX},${sCY}`;
-              const tB0 = si ? performance.now() : 0;
-              const ent = backupChunkLayer(this, startChunk, id, { layer: this.activeLayer });
-              if (si) {
-                  _backupMs += performance.now() - tB0;
-                  _chunksBackedUp++;
-                  if (ent && ent.canvas) _backupBytes += ent.canvas.width * ent.canvas.height * 4;
+          // Pre-backup initial chunk under cursor during pointerdown if it overlaps static bounds
+          const halfSpan = (initSize || 10) * 0.75 + 15;
+          const overlapsStatic = !this.isStatic || (
+              (worldPos.x + halfSpan) >= (-this.staticWidth * 0.5) &&
+              (worldPos.x - halfSpan) <= (this.staticWidth * 0.5) &&
+              (worldPos.y + halfSpan) >= (-this.staticHeight * 0.5) &&
+              (worldPos.y - halfSpan) <= (this.staticHeight * 0.5)
+          );
+          if (overlapsStatic) {
+              const sCX = this.isStatic ? 0 : Math.floor(worldPos.x / this.chunkSize);
+              const sCY = this.isStatic ? 0 : Math.floor(worldPos.y / this.chunkSize);
+              const startChunk = this._getChunk(sCX, sCY);
+              if (startChunk) {
+                  const id = `${sCX},${sCY}`;
+                  const tB0 = si ? performance.now() : 0;
+                  const ent = backupChunkLayer(this, startChunk, id, { layer: this.activeLayer });
+                  if (si) {
+                      _backupMs += performance.now() - tB0;
+                      _chunksBackedUp++;
+                      if (ent && ent.canvas) _backupBytes += ent.canvas.width * ent.canvas.height * 4;
+                  }
               }
           }
       }
@@ -432,6 +557,24 @@ export function _moveStroke(e) {
       const newZoom = this.zoom * (1 + zoomDelta);
       
       this.setZoom(newZoom, this.transformAnchor.x, this.transformAnchor.y, true);
+      this.lastMousePos = { x: e.clientX, y: e.clientY };
+      return;
+  }
+
+  if (this._isMovingSelection && this.isDrawing) {
+      const mMove = this._getMousePos(e);
+      if (this.activeSelectionPath && this._moveSelectionPrevWorld) {
+          const dx = mMove.wx - this._moveSelectionPrevWorld.x;
+          const dy = mMove.wy - this._moveSelectionPrevWorld.y;
+          if (dx !== 0 || dy !== 0) {
+              translateSelectionPath(this.activeSelectionPath, dx, dy);
+              bumpSelectionVersion(this);
+              this._moveSelectionPrevWorld = { x: mMove.wx, y: mMove.wy };
+              if (this._drawSelectionViz) this._drawSelectionViz();
+              this._status('MOVING SELECTION');
+          }
+      }
+      this.lastPos = { x: mMove.x, y: mMove.y };
       this.lastMousePos = { x: e.clientX, y: e.clientY };
       return;
   }
@@ -542,6 +685,108 @@ export function _moveStroke(e) {
           }
           const pivotScreen = this._worldToScreen(drag.pivotX, drag.pivotY);
           drag.cursorAngle = Math.atan2(sy - pivotScreen.y, sx - pivotScreen.x) + Math.PI * 0.5;
+      } else if (drag && drag.zone === 'skew') {
+          if (drag.handleKind === 'corner' && drag.handle) {
+              const dwX = wx - drag.startWx;
+              const dwY = wy - drag.startWy;
+              const dUx = dwX * drag.skewCos - dwY * drag.skewSin;
+              const dUy = dwX * drag.skewSin + dwY * drag.skewCos;
+
+              const curSkX = sel.skewX || 0;
+              const curSkY = sel.skewY || 0;
+              let detSk = 1 - curSkX * curSkY;
+              if (Math.abs(detSk) < 1e-4) detSk = detSk < 0 ? -1e-4 : 1e-4;
+              let dSx = (dUx - curSkX * dUy) / detSk;
+              let dSy = (dUy - curSkY * dUx) / detSk;
+
+              if (isShiftDown) {
+                  if (Math.abs(dSx) >= Math.abs(dSy)) dSy = 0;
+                  else dSx = 0;
+              }
+
+              const dNx = dSx / (Math.max(4, drag.hw) * (drag.mirrorXSign || 1));
+              const dNy = dSy / (Math.max(4, drag.hh) * (drag.mirrorYSign || 1));
+
+              const basePt = drag.startCornerOffsets[drag.handle] || { x: 0, y: 0 };
+              const targetPt = {
+                  x: Math.max(-6, Math.min(6, basePt.x + dNx)),
+                  y: Math.max(-6, Math.min(6, basePt.y + dNy))
+              };
+
+              const working = cloneCornerOffsets(sel.cornerOffsets) || cloneCornerOffsets(drag.startCornerOffsets);
+              const makeCorners = (pt) => {
+                  const test = {
+                      tl: working.tl,
+                      tr: working.tr,
+                      bl: working.bl,
+                      br: working.br,
+                      [drag.handle]: pt
+                  };
+                  return [
+                      { x: -1 + test.tl.x, y: -1 + test.tl.y },
+                      { x:  1 + test.tr.x, y: -1 + test.tr.y },
+                      { x:  1 + test.br.x, y:  1 + test.br.y },
+                      { x: -1 + test.bl.x, y:  1 + test.bl.y }
+                  ];
+              };
+
+              if (isQuadStrictlyConvexNorm(makeCorners(targetPt), 0.04)) {
+                  working[drag.handle] = targetPt;
+                  sel.cornerOffsets = working;
+              } else {
+                  const anchorPt = isQuadStrictlyConvexNorm(makeCorners(working[drag.handle]), 0.04)
+                      ? working[drag.handle]
+                      : basePt;
+                  let lo = 0;
+                  let hi = 1;
+                  let bestPt = { x: anchorPt.x, y: anchorPt.y };
+                  for (let it = 0; it < 16; it++) {
+                      const mid = (lo + hi) * 0.5;
+                      const candPt = {
+                          x: anchorPt.x + (targetPt.x - anchorPt.x) * mid,
+                          y: anchorPt.y + (targetPt.y - anchorPt.y) * mid
+                      };
+                      if (isQuadStrictlyConvexNorm(makeCorners(candPt), 0.04)) {
+                          bestPt = candPt;
+                          lo = mid;
+                      } else {
+                          hi = mid;
+                      }
+                  }
+                  working[drag.handle] = bestPt;
+                  sel.cornerOffsets = working;
+              }
+          } else {
+              const dxP = wx - drag.pivotX;
+              const dyP = wy - drag.pivotY;
+              const ux = dxP * drag.skewCos - dyP * drag.skewSin;
+              const uy = dxP * drag.skewSin + dyP * drag.skewCos;
+              const dUx = ux - drag.startUx;
+              const dUy = uy - drag.startUy;
+
+              let nextSkewX = drag.startSkewX;
+              let nextSkewY = drag.startSkewY;
+
+              const snapSkew = (val) => {
+                  if (!isShiftDown) return val;
+                  const deg = Math.atan(val) * (180 / Math.PI);
+                  const snappedDeg = Math.round(deg / 15) * 15;
+                  return Math.tan((Math.max(-72, Math.min(72, snappedDeg)) * Math.PI) / 180);
+              };
+
+              if (drag.hy !== 0) {
+                  const denom = drag.hy * (drag.mirrorYSign || 1) * Math.max(8, drag.hh);
+                  nextSkewX = Math.max(-3.5, Math.min(3.5, snapSkew(drag.startSkewX + dUx / denom)));
+              } else if (drag.hx !== 0) {
+                  const denom = drag.hx * (drag.mirrorXSign || 1) * Math.max(8, drag.hw);
+                  nextSkewY = Math.max(-3.5, Math.min(3.5, snapSkew(drag.startSkewY + dUy / denom)));
+              }
+
+              if (Math.abs(1 - nextSkewX * nextSkewY) >= 0.08) {
+                  sel.skewX = nextSkewX;
+                  sel.skewY = nextSkewY;
+              }
+          }
       } else if (drag && drag.zone === 'move') {
           if (this.keys['t']) {
               const dy = e.clientY - this.lastMousePos.y;
@@ -554,6 +799,7 @@ export function _moveStroke(e) {
 
       this.lastMousePos = { x: e.clientX, y: e.clientY };
       this._updateSelectionPreview();
+      if (this._drawSelectionViz) this._drawSelectionViz();
       if (drag) {
           updateGizmoHoverUI(this, e.clientX, e.clientY, isAltDown, {
               zone: drag.zone,
@@ -640,6 +886,46 @@ export function _moveStroke(e) {
   }
 
   if (this.brush.type === TOOLS.LASSO) {
+      if (this.lassoStrokeMode === 'move-selection') {
+          if (this.activeSelectionPath && this._moveSelectionPrevWorld) {
+              const dx = m.wx - this._moveSelectionPrevWorld.x;
+              const dy = m.wy - this._moveSelectionPrevWorld.y;
+              if (dx !== 0 || dy !== 0) {
+                  translateSelectionPath(this.activeSelectionPath, dx, dy);
+                  bumpSelectionVersion(this);
+                  this._moveSelectionPrevWorld = { x: m.wx, y: m.wy };
+                  if (this._drawSelectionViz) this._drawSelectionViz();
+                  this._status('MOVING SELECTION');
+              }
+          }
+          this.lastPos = currentPos;
+          return;
+      }
+
+      if (this._lassoImmediateSubtool === 'wand' || this._lassoImmediateSubtool === 'color') {
+          this._lassoTapWorld = { x: m.wx, y: m.wy };
+          this.lastPos = currentPos;
+          return;
+      }
+
+      if (this._lassoImmediateSubtool === 'shape') {
+          if (!this._shapeStartWorld) {
+              this._shapeStartWorld = { x: m.wx, y: m.wy };
+          }
+          const constrain = (this.lassoStrokeMode === 'new') && Boolean(this.keys['shift'] || e.shiftKey);
+          const poly = createShapePolygon(
+              selectionSettings.shapeType || 'rect',
+              this._shapeStartWorld,
+              { x: m.wx, y: m.wy },
+              constrain
+          );
+          this.lassoPath = [...poly, poly[0]];
+          this._status(`SHAPE: ${(selectionSettings.shapeType || 'rect').toUpperCase()}`);
+          if (this._drawSelectionViz) this._drawSelectionViz();
+          this.lastPos = currentPos;
+          return;
+      }
+
       this._drawLasso(this.lastPos, currentPos);
       this.lastPos = currentPos;
       return;
@@ -654,23 +940,24 @@ export function _moveStroke(e) {
       pressure = Math.max(0.01, Math.min(1.0, pressure));
   }
 
-  // Smoother pressure
-  this.lastPressure = (this.lastPressure || pressure) * 0.6 + pressure * 0.4;
-  this.lastPressure = Math.max(0.01, Math.min(1.0, this.lastPressure));
-
   const dx = currentPos.x - this.lastPos.x;
   const dy = currentPos.y - this.lastPos.y;
-  // dt: use a minimum of 1ms to allow high-frequency polling devices (such as modern mice and tablets) to have accurate velocity readings!
-  const dt = Math.max(1, currentTime - this.lastTime); 
+  const rawDt = currentTime - this.lastTime;
   const dist = Math.sqrt(dx * dx + dy * dy);
   
   if (!Number.isFinite(dist)) return;
   if (dist < 0.1) return;
-  
-  // Clamp high instantaneous speed before running it through the low-pass filter
-  const rawVelocity = Math.min(60, dist / Math.max(1.0, dt));
-  // Smoother velocity tracking across frame averages (smooths out Windows Ink / tablet bursts)
-  this.smoothedVelocity = this.smoothedVelocity * 0.85 + rawVelocity * 0.15;
+
+  // Time-normalized pressure & velocity smoothing (handles 60Hz-240Hz tablets & coalesced timestamp bursts)
+  const presAlpha = rawDt < 0.5 ? 0.32 : Math.min(0.72, Math.max(0.22, 1 - Math.exp(-rawDt / 16)));
+  this.lastPressure = (this.lastPressure || pressure) * (1 - presAlpha) + pressure * presAlpha;
+  this.lastPressure = Math.max(0.01, Math.min(1.0, this.lastPressure));
+
+  // Protect against coalesced events sharing identical timestamps causing 1ms velocity spikes
+  const velDt = rawDt < 0.5 ? 4.0 : Math.max(1.0, rawDt);
+  const rawVelocity = Math.min(60, dist / velDt);
+  const velAlpha = rawDt < 0.5 ? 0.10 : Math.min(0.42, Math.max(0.06, 1 - Math.exp(-velDt / 42)));
+  this.smoothedVelocity = this.smoothedVelocity * (1 - velAlpha) + rawVelocity * velAlpha;
   if (!Number.isFinite(this.smoothedVelocity)) this.smoothedVelocity = rawVelocity;
   
   // Velocity clamped
@@ -812,8 +1099,13 @@ export function _moveStroke(e) {
           this.strokePoints.push(worldPos);
       }
   } else if (this.brush.type === TOOLS.SUMI) {
-      if (this.perfMonitor) this.perfMonitor.markPhase('sumi_stamp', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
-      paintSumiMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e, vFactor);
+      if (drySettings.enabled) {
+          if (this.perfMonitor) this.perfMonitor.markPhase('dry_stamp', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
+          paintDryBrushMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e);
+      } else {
+          if (this.perfMonitor) this.perfMonitor.markPhase('sumi_stamp', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
+          paintSumiMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e, vFactor);
+      }
       this.strokePoints.push(worldPos);
   } else {
       this.strokePoints.push(worldPos);
@@ -823,14 +1115,14 @@ export function _moveStroke(e) {
           // First segment: P0 -> Mid(P0, P1)
           const p0 = this.strokePoints[0];
           
-          // Recalibrate start point's parameters to align with first move/pressure (always recalibrate so 1st stamp is perfectly speed-modulated)
+          // Recalibrate start point when initial pressure was synthetic/neutral so first stamp stays cohesive
           p0.size = dynamicSize;
           p0.opacity = opacMod;
           p0.color = color;
           p0.pressure = pressure;
           
-          const mid = { x: (p0.x + worldPos.x) / 2, y: (p0.y + worldPos.y) / 2 };
-          this._paintOnChunks(p0, mid, p0.size, p0.opacity, p0.color);
+          const mid = _lerpStrokePoint(p0, worldPos, 0.5);
+          this._paintOnChunks(p0, mid, p0.size, p0.opacity, p0.color, mid.size, mid.opacity, mid.color);
       } else if (this.strokePoints.length > 2) {
           if (this.perfMonitor) this.perfMonitor.markPhase('curve_draw', { tool: this.brush.type, strokePointsCount: this.strokePoints.length });
           // Curve from Mid(P_n-2, P_n-1) to Mid(P_n-1, P_n) with P_n-1 as control
@@ -838,10 +1130,23 @@ export function _moveStroke(e) {
           const p_n1 = this.strokePoints[this.strokePoints.length - 2];
           const p_n = this.strokePoints[this.strokePoints.length - 1];
           
-          const mid1 = { x: (p_n2.x + p_n1.x) / 2, y: (p_n2.y + p_n1.y) / 2 };
-          const mid2 = { x: (p_n1.x + p_n.x) / 2, y: (p_n1.y + p_n.y) / 2 };
+          const mid1 = _lerpStrokePoint(p_n2, p_n1, 0.5);
+          const mid2 = _lerpStrokePoint(p_n1, p_n, 0.5);
           
-          this._paintCurveOnChunks(mid1, p_n1, mid2, p_n1.size, p_n.size, p_n1.opacity, p_n.opacity, p_n.color);
+          this._paintCurveOnChunks(
+              mid1,
+              p_n1,
+              mid2,
+              mid1.size,
+              mid2.size,
+              mid1.opacity,
+              mid2.opacity,
+              mid1.color,
+              mid2.color,
+              p_n1.size,
+              p_n1.opacity,
+              p_n1.color
+          );
       }
   }
   
@@ -854,20 +1159,61 @@ export function _moveStroke(e) {
 }
 
 export function _endStroke(e = null) {
+  if (this._isMovingSelection) {
+      const movedDist = (this._moveSelectionStartWorld && this._moveSelectionPrevWorld)
+          ? Math.hypot(
+              this._moveSelectionPrevWorld.x - this._moveSelectionStartWorld.x,
+              this._moveSelectionPrevWorld.y - this._moveSelectionStartWorld.y
+          )
+          : 0;
+      if (movedDist > 0.1 && this._selectionBeforeStroke) {
+          this._clearStack(this.redoStack);
+          this._pushHistory({ type: 'selection', path: this._selectionBeforeStroke });
+      }
+      this._isMovingSelection = false;
+      this._selectionBeforeStroke = null;
+      this._moveSelectionStartWorld = null;
+      this._moveSelectionPrevWorld = null;
+      if (this.onDrawEnd && this.isDrawing) this.onDrawEnd();
+      this.isDrawing = false;
+      this._activeStrokePointerId = null;
+      this._activeStrokePointerType = null;
+      this.lastPos = null;
+      this._status('READY');
+      this._updateCursor();
+      this.refresh();
+      if (e) {
+          if (e.pointerType === 'touch') {
+              if (this.brushCursor) this.brushCursor.style.display = 'none';
+              if (this.brushCrosshair) this.brushCrosshair.style.display = 'none';
+          } else {
+              this._updateBrushCursor(e);
+          }
+      } else {
+          this._updateBrushCursor();
+      }
+      return;
+  }
+
   const _pmEnd0 = (this.perfMonitor && this.perfMonitor.enabled) ? performance.now() : 0;
   // Finish last part of smoothed curve first
   if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length > 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI) {
       const p_last = this.strokePoints[this.strokePoints.length - 1];
       const p_prev = this.strokePoints[this.strokePoints.length - 2];
-      const mid = { x: (p_last.x + p_prev.x) / 2, y: (p_last.y + p_prev.y) / 2 };
-      this._paintOnChunks(mid, p_last, p_last.size, p_last.opacity, p_last.color);
+      const mid = _lerpStrokePoint(p_prev, p_last, 0.5);
+      this._paintOnChunks(mid, p_last, mid.size, mid.opacity, mid.color, p_last.size, p_last.opacity, p_last.color);
   } else if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length === 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI) {
       const p = this.strokePoints[0];
       this._paintOnChunks(p, p, p.size, p.opacity, p.color);
   }
 
+  const endedGpuMainBrush = (this.isDrawing && this.brush.type === TOOLS.BRUSH)
+      ? endMainBrushStroke(this)
+      : false;
+
+  let endedGpuWireframe = false;
   if (this.isDrawing && this.brush.type === TOOLS.WIREFRAME) {
-      endWireframeStroke(this);
+      endedGpuWireframe = !!endWireframeStroke(this);
   }
 
   // 1. Calculate bounding box of this stroke based on actual generated/scattered stamp bounds
@@ -891,7 +1237,53 @@ export function _endStroke(e = null) {
   }
 
   if (this.brush.type === TOOLS.LASSO) {
-      if (this.lassoPath && this.lassoPath.length > 10) {
+      if (this.lassoStrokeMode === 'move-selection') {
+          const movedDist = (this._moveSelectionStartWorld && this._moveSelectionPrevWorld)
+              ? Math.hypot(
+                  this._moveSelectionPrevWorld.x - this._moveSelectionStartWorld.x,
+                  this._moveSelectionPrevWorld.y - this._moveSelectionStartWorld.y
+              )
+              : 0;
+          if (movedDist > 0.1 && this._selectionBeforeStroke) {
+              this._pushHistory({ type: 'selection', path: this._selectionBeforeStroke });
+          }
+          this.lassoPath = null;
+          this.refresh();
+      } else if (this._lassoImmediateSubtool === 'wand') {
+          const tap = this._lassoTapWorld || this.lastWorldPos;
+          this.lassoPath = null;
+          if (tap) {
+              runMagicWandSelection(this, tap.x, tap.y, e);
+          }
+      } else if (this._lassoImmediateSubtool === 'color') {
+          const tap = this._lassoTapWorld || this.lastWorldPos;
+          this.lassoPath = null;
+          if (tap) {
+              runColorKeySelection(this, tap.x, tap.y, e);
+          }
+      } else if (this._lassoImmediateSubtool === 'shape') {
+          const poly = (this.lassoPath && this.lassoPath.length >= 4)
+              ? this.lassoPath.slice(0, -1)
+              : null;
+          this.lassoPath = null;
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          if (poly) {
+              for (let i = 0; i < poly.length; i++) {
+                  if (poly[i].x < minX) minX = poly[i].x;
+                  if (poly[i].y < minY) minY = poly[i].y;
+                  if (poly[i].x > maxX) maxX = poly[i].x;
+                  if (poly[i].y > maxY) maxY = poly[i].y;
+              }
+          }
+          if (poly && (maxX - minX) >= 3 && (maxY - minY) >= 3) {
+              commitSelectionPolygon(this, poly, e);
+          } else {
+              if (this._selectionBeforeStroke) {
+                  this._pushHistory({ type: 'selection', path: this._selectionBeforeStroke });
+              }
+              this.refresh();
+          }
+      } else if (this.lassoPath && this.lassoPath.length > 10) {
           this._processLassoSelection(e);
       } else {
           // They tapped and cleared the selection, push history to allow undoing the clear
@@ -902,6 +1294,11 @@ export function _endStroke(e = null) {
           this.refresh();
       }
       this._selectionBeforeStroke = null;
+      this._shapeStartWorld = null;
+      this._moveSelectionStartWorld = null;
+      this._moveSelectionPrevWorld = null;
+      this._lassoTapWorld = null;
+      this._lassoImmediateSubtool = null;
   }
 
   if (this.brush.type === TOOLS.SMUDGE) {
@@ -918,8 +1315,13 @@ export function _endStroke(e = null) {
       clearAirParticles(this);
   }
   if (this.brush.type === TOOLS.SUMI) {
-      if (this.perfMonitor) this.perfMonitor.markPhase('sumi_end', { tool: this.brush.type });
-      endSumiPaintStroke(this);
+      if (drySettings.enabled) {
+          if (this.perfMonitor) this.perfMonitor.markPhase('dry_end', { tool: this.brush.type });
+          endDryBrushStroke(this);
+      } else {
+          if (this.perfMonitor) this.perfMonitor.markPhase('sumi_end', { tool: this.brush.type });
+          endSumiPaintStroke(this);
+      }
   }
   if (this.brush.type === TOOLS.ERASER) {
       endEraserStroke(this);
@@ -929,7 +1331,7 @@ export function _endStroke(e = null) {
   if (this.perfMonitor && this.brush.type !== TOOLS.SUMI) {
       this.perfMonitor.markPhase('stroke_end_bake', { tool: this.brush.type, chunks: this.currentStrokeDirtyChunks ? this.currentStrokeDirtyChunks.size : 0 });
   }
-  if (this.brush.type !== TOOLS.ERASER && this.brush.type !== TOOLS.SMUDGE && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI) {
+  if (this.brush.type !== TOOLS.ERASER && this.brush.type !== TOOLS.SMUDGE && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && !endedGpuMainBrush && !endedGpuWireframe) {
       this.currentStrokeDirtyChunks.forEach((data, id) => {
           const chunk = this.chunks.get(id);
           if (chunk) {
@@ -938,33 +1340,6 @@ export function _endStroke(e = null) {
               const ly = this.isStatic ? -this.staticHeight / 2 : chunk.cy * this.chunkSize;
 
               ctx.save();
-              
-              // Mask strokeCanvas to compound selection before drawing it on the layer
-              if (this.activeSelectionPath && chunk.strokeCanvas) {
-                  const maskCanvas = acquireBackupCanvas(this, chunk.width, chunk.height, false);
-                  const maskCtx = maskCanvas._cached2dCtx || maskCanvas.getContext('2d');
-                  maskCtx.save();
-                  maskCtx.setTransform(1, 0, 0, 1, 0, 0);
-                  maskCtx.clearRect(0, 0, chunk.width, chunk.height);
-                  this.drawSelectionMask(maskCtx, this.activeSelectionPath, lx, ly);
-                  maskCtx.restore();
-
-                  const sCtx = chunk.strokeCtx || chunk.strokeCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
-                  sCtx.save();
-                  sCtx.globalCompositeOperation = 'destination-in';
-                  sCtx.drawImage(maskCanvas, 0, 0);
-                  sCtx.restore();
-                  releaseBackupCanvas(this, maskCanvas);
-              }
-
-              ctx.globalAlpha = (this.brush.type === TOOLS.AIR) ? 1.0 : this.brush.opacity; // Per-stroke opacity from UI
-              
-              const layerSet = this.layerSettings[this.activeLayer];
-              if (layerSet && layerSet.alphaLock) {
-                  ctx.globalCompositeOperation = 'source-atop';
-              } else {
-                  ctx.globalCompositeOperation = 'source-over';
-              }
 
               const scale = this.isStatic ? this.dpiScale : 1;
               let chunkMinX = 0;
@@ -981,17 +1356,52 @@ export function _endStroke(e = null) {
                   chunkH = chunkMaxY - chunkMinY;
               }
 
-              if (chunkW > 0 && chunkH > 0 && chunk.strokeCanvas) {
+              const strokeW = chunk.strokeCanvas ? chunk.strokeCanvas.width : Math.round(chunk.width * scale);
+              const strokeH = chunk.strokeCanvas ? chunk.strokeCanvas.height : Math.round(chunk.height * scale);
+              const pxMinX = Math.max(0, Math.floor(chunkMinX * scale));
+              const pxMinY = Math.max(0, Math.floor(chunkMinY * scale));
+              const pxMaxX = Math.min(strokeW, Math.ceil((chunkMinX + chunkW) * scale));
+              const pxMaxY = Math.min(strokeH, Math.ceil((chunkMinY + chunkH) * scale));
+              const pxW = pxMaxX - pxMinX;
+              const pxH = pxMaxY - pxMinY;
+
+              // Mask dirty stroke region to compound selection before baking onto layer
+              if (this.activeSelectionPath && chunk.strokeCanvas && pxW > 0 && pxH > 0) {
+                  const sCtx = chunk.strokeCtx || chunk.strokeCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
+                  applySelectionMaskToCtx(
+                      this,
+                      sCtx,
+                      lx + pxMinX / scale,
+                      ly + pxMinY / scale,
+                      pxMinX,
+                      pxMinY,
+                      pxW,
+                      pxH,
+                      scale,
+                      'destination-in'
+                  );
+              }
+
+              ctx.globalAlpha = (this.brush.type === TOOLS.AIR) ? 1.0 : this.brush.opacity; // Per-stroke opacity from UI
+              
+              const layerSet = this.layerSettings[this.activeLayer];
+              if (layerSet && layerSet.alphaLock) {
+                  ctx.globalCompositeOperation = 'source-atop';
+              } else {
+                  ctx.globalCompositeOperation = 'source-over';
+              }
+
+              if (pxW > 0 && pxH > 0 && chunk.strokeCanvas) {
                   ctx.drawImage(
                       chunk.strokeCanvas,
-                      chunkMinX * scale,
-                      chunkMinY * scale,
-                      chunkW * scale,
-                      chunkH * scale,
-                      chunkMinX,
-                      chunkMinY,
-                      chunkW,
-                      chunkH
+                      pxMinX,
+                      pxMinY,
+                      pxW,
+                      pxH,
+                      pxMinX / scale,
+                      pxMinY / scale,
+                      pxW / scale,
+                      pxH / scale
                   );
               }
               ctx.restore();
@@ -1002,10 +1412,10 @@ export function _endStroke(e = null) {
               }
 
               // Synchronously clear stroke buffer so rapid tip re-engagement never races with rAF
-              if (chunkW > 0 && chunkH > 0 && chunk.strokeCtx) {
+              if (pxW > 0 && pxH > 0 && chunk.strokeCtx) {
                   chunk.strokeCtx.save();
                   chunk.strokeCtx.setTransform(1, 0, 0, 1, 0, 0);
-                  chunk.strokeCtx.clearRect(chunkMinX * scale, chunkMinY * scale, chunkW * scale, chunkH * scale);
+                  chunk.strokeCtx.clearRect(pxMinX, pxMinY, pxW, pxH);
                   chunk.strokeCtx.restore();
               }
               if (chunk.strokeCanvas) {
@@ -1019,183 +1429,6 @@ export function _endStroke(e = null) {
           }
       });
   } else {
-      // If it was smudge, liquify, fluid paint, air watercolor, or sumi under active selection
-      if ((this.brush.type === TOOLS.SMUDGE || this.brush.type === TOOLS.LIQUIFY || this.brush.type === TOOLS.FLUID || this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI) && this.activeSelectionPath) {
-          if (this.flushPendingGpuCommits) {
-              this.flushPendingGpuCommits();
-          }
-          this.currentStrokeDirtyChunks.forEach((data, id) => {
-              resolveBackupEntry(data);
-              const chunk = this.chunks.get(id);
-              if (chunk && (data.isPatchList || data.canvas || data.wasEmpty)) {
-                  const lx = this.isStatic ? -this.staticWidth / 2 : chunk.cx * this.chunkSize;
-                  const ly = this.isStatic ? -this.staticHeight / 2 : chunk.cy * this.chunkSize;
-                  const layerCtx = chunk.ctxs[this.activeLayer];
-
-                  if (data.isPatchList && data.patches) {
-                      const texW = chunk.canvases[this.activeLayer].width;
-                      const texH = chunk.canvases[this.activeLayer].height;
-                      const scaleX = texW / chunk.width;
-                      const scaleY = texH / chunk.height;
-                      data.patches.forEach((p) => {
-                          if (!p || !p.canvas || p.rw <= 0 || p.rh <= 0) return;
-                          const pWorldX = lx + p.rx / scaleX;
-                          const pWorldY = ly + p.ry / scaleY;
-
-                          const maskCanvas = acquireBackupCanvas(this, p.rw, p.rh, false);
-                          const maskCtx = maskCanvas._cached2dCtx || maskCanvas.getContext('2d');
-                          maskCtx.save();
-                          maskCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-                          maskCtx.clearRect(0, 0, p.rw / scaleX, p.rh / scaleY);
-                          this.drawSelectionMask(maskCtx, this.activeSelectionPath, pWorldX, pWorldY);
-                          maskCtx.restore();
-
-                          const tempCurrent = acquireBackupCanvas(this, p.rw, p.rh, false);
-                          const tempCurrentCtx = tempCurrent._cached2dCtx || tempCurrent.getContext('2d');
-                          tempCurrentCtx.save();
-                          tempCurrentCtx.setTransform(1, 0, 0, 1, 0, 0);
-                          tempCurrentCtx.globalCompositeOperation = 'copy';
-                          tempCurrentCtx.drawImage(chunk.canvases[this.activeLayer], p.rx, p.ry, p.rw, p.rh, 0, 0, p.rw, p.rh);
-                          tempCurrentCtx.globalCompositeOperation = 'destination-in';
-                          tempCurrentCtx.drawImage(maskCanvas, 0, 0);
-                          tempCurrentCtx.restore();
-
-                          const tempBackup = acquireBackupCanvas(this, p.rw, p.rh, false);
-                          const tempBackupCtx = tempBackup._cached2dCtx || tempBackup.getContext('2d');
-                          tempBackupCtx.save();
-                          tempBackupCtx.setTransform(1, 0, 0, 1, 0, 0);
-                          tempBackupCtx.globalCompositeOperation = 'copy';
-                          tempBackupCtx.drawImage(p.canvas, 0, 0);
-                          tempBackupCtx.globalCompositeOperation = 'destination-out';
-                          tempBackupCtx.drawImage(maskCanvas, 0, 0);
-                          tempBackupCtx.restore();
-
-                          layerCtx.save();
-                          layerCtx.setTransform(1, 0, 0, 1, 0, 0);
-                          layerCtx.clearRect(p.rx, p.ry, p.rw, p.rh);
-                          layerCtx.globalCompositeOperation = 'source-over';
-                          layerCtx.drawImage(tempBackup, p.rx, p.ry);
-                          layerCtx.drawImage(tempCurrent, p.rx, p.ry);
-                          layerCtx.restore();
-
-                          releaseBackupCanvas(this, tempCurrent);
-                          releaseBackupCanvas(this, tempBackup);
-                          releaseBackupCanvas(this, maskCanvas);
-                      });
-                  } else {
-                      const maskCanvas = acquireBackupCanvas(this, chunk.width, chunk.height, false);
-                      const maskCtx = maskCanvas._cached2dCtx || maskCanvas.getContext('2d');
-                      maskCtx.save();
-                      maskCtx.setTransform(1, 0, 0, 1, 0, 0);
-                      maskCtx.clearRect(0, 0, chunk.width, chunk.height);
-                      this.drawSelectionMask(maskCtx, this.activeSelectionPath, lx, ly);
-                      maskCtx.restore();
-
-                      if (data.wasEmpty || !data.canvas) {
-                          layerCtx.save();
-                          layerCtx.setTransform(1, 0, 0, 1, 0, 0);
-                          layerCtx.globalCompositeOperation = 'destination-in';
-                          layerCtx.drawImage(maskCanvas, 0, 0);
-                          layerCtx.restore();
-                      } else {
-                          const tempCurrent = acquireBackupCanvas(this, chunk.width, chunk.height, false);
-                          const tempCurrentCtx = tempCurrent._cached2dCtx || tempCurrent.getContext('2d');
-                          tempCurrentCtx.save();
-                          tempCurrentCtx.setTransform(1, 0, 0, 1, 0, 0);
-                          tempCurrentCtx.globalCompositeOperation = 'copy';
-                          tempCurrentCtx.drawImage(chunk.canvases[this.activeLayer], 0, 0);
-                          tempCurrentCtx.globalCompositeOperation = 'destination-in';
-                          tempCurrentCtx.drawImage(maskCanvas, 0, 0);
-                          tempCurrentCtx.restore();
-
-                          const tempBackup = acquireBackupCanvas(this, chunk.width, chunk.height, false);
-                          const tempBackupCtx = tempBackup._cached2dCtx || tempBackup.getContext('2d');
-                          tempBackupCtx.save();
-                          tempBackupCtx.setTransform(1, 0, 0, 1, 0, 0);
-                          tempBackupCtx.globalCompositeOperation = 'copy';
-                          tempBackupCtx.drawImage(data.canvas, 0, 0);
-                          tempBackupCtx.globalCompositeOperation = 'destination-out';
-                          tempBackupCtx.drawImage(maskCanvas, 0, 0);
-                          tempBackupCtx.restore();
-
-                          layerCtx.save();
-                          layerCtx.setTransform(1, 0, 0, 1, 0, 0);
-                          layerCtx.globalCompositeOperation = 'copy';
-                          layerCtx.drawImage(tempBackup, 0, 0);
-                          layerCtx.globalCompositeOperation = 'lighter';
-                          layerCtx.drawImage(tempCurrent, 0, 0);
-                          layerCtx.restore();
-
-                          releaseBackupCanvas(this, tempCurrent);
-                          releaseBackupCanvas(this, tempBackup);
-                      }
-
-                      releaseBackupCanvas(this, maskCanvas);
-                  }
-
-                  if (this.gpuRenderer) {
-                      this.gpuRenderer.markChunkLayerDirty(chunk, this.activeLayer);
-                  }
-              }
-          });
-      }
-
-      // If it was eraser under active selection, we perform our once-off selection clipping mask
-      if (this.brush.type === TOOLS.ERASER && this.activeSelectionPath) {
-          this.currentStrokeDirtyChunks.forEach((data, id) => {
-              const chunk = this.chunks.get(id);
-              if (chunk && data.canvas && !data.wasEmpty) {
-                  const lx = this.isStatic ? -this.staticWidth / 2 : chunk.cx * this.chunkSize;
-                  const ly = this.isStatic ? -this.staticHeight / 2 : chunk.cy * this.chunkSize;
-                  const layerCtx = chunk.ctxs[this.activeLayer];
-
-                  const maskCanvas = acquireBackupCanvas(this, chunk.width, chunk.height, false);
-                  const maskCtx = maskCanvas._cached2dCtx || maskCanvas.getContext('2d');
-                  maskCtx.save();
-                  maskCtx.setTransform(1, 0, 0, 1, 0, 0);
-                  maskCtx.clearRect(0, 0, chunk.width, chunk.height);
-                  this.drawSelectionMask(maskCtx, this.activeSelectionPath, lx, ly);
-                  maskCtx.restore();
-
-                  const tempCurrent = acquireBackupCanvas(this, chunk.width, chunk.height, false);
-                  const tempCurrentCtx = tempCurrent._cached2dCtx || tempCurrent.getContext('2d');
-                  tempCurrentCtx.save();
-                  tempCurrentCtx.setTransform(1, 0, 0, 1, 0, 0);
-                  tempCurrentCtx.globalCompositeOperation = 'copy';
-                  tempCurrentCtx.drawImage(chunk.canvases[this.activeLayer], 0, 0);
-                  tempCurrentCtx.globalCompositeOperation = 'destination-in';
-                  tempCurrentCtx.drawImage(maskCanvas, 0, 0);
-                  tempCurrentCtx.restore();
-
-                  const tempBackup = acquireBackupCanvas(this, chunk.width, chunk.height, false);
-                  const tempBackupCtx = tempBackup._cached2dCtx || tempBackup.getContext('2d');
-                  tempBackupCtx.save();
-                  tempBackupCtx.setTransform(1, 0, 0, 1, 0, 0);
-                  tempBackupCtx.globalCompositeOperation = 'copy';
-                  tempBackupCtx.drawImage(data.canvas, 0, 0);
-                  tempBackupCtx.globalCompositeOperation = 'destination-out';
-                  tempBackupCtx.drawImage(maskCanvas, 0, 0);
-                  tempBackupCtx.restore();
-
-                  layerCtx.save();
-                  layerCtx.setTransform(1, 0, 0, 1, 0, 0);
-                  layerCtx.globalCompositeOperation = 'copy';
-                  layerCtx.drawImage(tempBackup, 0, 0);
-                  layerCtx.globalCompositeOperation = 'lighter';
-                  layerCtx.drawImage(tempCurrent, 0, 0);
-                  layerCtx.restore();
-
-                  releaseBackupCanvas(this, maskCanvas);
-                  releaseBackupCanvas(this, tempCurrent);
-                  releaseBackupCanvas(this, tempBackup);
-
-                  if (this.gpuRenderer) {
-                      this.gpuRenderer.markChunkLayerDirty(chunk, this.activeLayer);
-                  }
-              }
-          });
-      }
-
       // Synchronously clear stroke buffers
       const scale = this.isStatic ? this.dpiScale : 1;
       this.currentStrokeDirtyChunks.forEach((data, id) => {
@@ -1216,10 +1449,19 @@ export function _endStroke(e = null) {
                   chunkW = chunkMaxX - chunkMinX;
                   chunkH = chunkMaxY - chunkMinY;
               }
-              if (chunkW > 0 && chunkH > 0 && chunk.strokeCtx) {
+              const strokeW = chunk.strokeCanvas ? chunk.strokeCanvas.width : Math.round(chunk.width * scale);
+              const strokeH = chunk.strokeCanvas ? chunk.strokeCanvas.height : Math.round(chunk.height * scale);
+              const pxMinX = Math.max(0, Math.floor(chunkMinX * scale));
+              const pxMinY = Math.max(0, Math.floor(chunkMinY * scale));
+              const pxMaxX = Math.min(strokeW, Math.ceil((chunkMinX + chunkW) * scale));
+              const pxMaxY = Math.min(strokeH, Math.ceil((chunkMinY + chunkH) * scale));
+              const pxW = pxMaxX - pxMinX;
+              const pxH = pxMaxY - pxMinY;
+
+              if (pxW > 0 && pxH > 0 && chunk.strokeCtx) {
                   chunk.strokeCtx.save();
                   chunk.strokeCtx.setTransform(1, 0, 0, 1, 0, 0);
-                  chunk.strokeCtx.clearRect(chunkMinX * scale, chunkMinY * scale, chunkW * scale, chunkH * scale);
+                  chunk.strokeCtx.clearRect(pxMinX, pxMinY, pxW, pxH);
                   chunk.strokeCtx.restore();
               }
               if (chunk.strokeCanvas) {
@@ -1247,7 +1489,7 @@ export function _endStroke(e = null) {
           zoom: this.zoom,
           pan: { ...this.pan }
       };
-      if (this.brush.type === TOOLS.SUMI && this.gpuRenderer?.sumiSolver?.attachHistoryAction) {
+      if (this.brush.type === TOOLS.SUMI && !drySettings.enabled && this.gpuRenderer?.sumiSolver?.attachHistoryAction) {
           this.gpuRenderer.sumiSolver.attachHistoryAction(this, historyAction);
       } else if (this.brush.type === TOOLS.LIQUIFY && this.gpuRenderer?.liquifySolver?.attachHistoryAction) {
           this.gpuRenderer.liquifySolver.attachHistoryAction(this, historyAction);
@@ -1310,6 +1552,7 @@ export function _endStroke(e = null) {
       const sumi = this.gpuRenderer?.sumiSolver;
       const keepSimPhase = (
           this.brush.type === TOOLS.SUMI &&
+          !drySettings.enabled &&
           sumi &&
           sumi.active &&
           (
@@ -1341,20 +1584,29 @@ export function _cancelStroke() {
   cancelFluidAfterEffect(this);
   clearAirParticles(this);
   cancelSumiStroke(this);
+  cancelDryBrushStroke(this);
   cancelEraserStroke(this);
+  cancelMainBrushStroke(this);
 
   cancelLiquifyStroke(this);
   this.liquifyChunkData = null;
 
-  if (this.brush.type === TOOLS.LASSO) {
+  if (this._isMovingSelection || this.brush.type === TOOLS.LASSO) {
       if (this._selectionBeforeStroke) {
           this.activeSelectionPath = this._selectionBeforeStroke;
-      } else {
+      } else if (this.brush.type === TOOLS.LASSO) {
           this.activeSelectionPath = null;
       }
+      bumpSelectionVersion(this);
+      this._isMovingSelection = false;
       this._selectionBeforeStroke = null;
       this.lassoPath = null;
       this.lassoStrokeMode = null;
+      this._shapeStartWorld = null;
+      this._moveSelectionStartWorld = null;
+      this._moveSelectionPrevWorld = null;
+      this._lassoTapWorld = null;
+      this._lassoImmediateSubtool = null;
   }
 
   if (this._transformStateBeforeDrag && this.floatingSelection && this.restoreFloatingSelectionState) {
@@ -1425,38 +1677,87 @@ export function _cancelStroke() {
   if (this.perfMonitor) this.perfMonitor.markPhase('idle');
 }
 
-export function _paintCurveOnChunks(p0, p1, p2, size1, size2, opac1, opac2, color) {
-  const dist = Math.sqrt((p1.x - p0.x)**2 + (p1.y - p0.y)**2) + Math.sqrt((p2.x - p1.x)**2 + (p2.y - p1.y)**2);
-  
-  if (dist < 6) {
-      this._paintOnChunks(p0, p2, size2, opac2, color);
-      return;
-  }
+export function _paintCurveOnChunks(
+  p0,
+  p1,
+  p2,
+  size1,
+  size2,
+  opac1,
+  opac2,
+  color1,
+  color2 = color1,
+  ctrlSize = null,
+  ctrlOpac = null,
+  ctrlColor = null
+) {
+  const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y) + Math.hypot(p2.x - p1.x, p2.y - p1.y);
+  const steps = dist < 4 ? 1 : Math.min(24, Math.max(2, Math.ceil(dist / 4)));
+  const useQuadScalar = (ctrlSize !== null && ctrlOpac !== null);
+  const rgb0 = _parseRgb255(color1);
+  const rgb2 = _parseRgb255(color2);
+  const rgbC = ctrlColor ? _parseRgb255(ctrlColor) : null;
 
-  // Much more aggressive simplification for speed (sacrificing quality)
-  const steps = Math.min(6, Math.max(1, Math.ceil(dist / 24)));
+  const evalSize = (t) => {
+    if (!useQuadScalar) return size1 + (size2 - size1) * t;
+    const ti = 1 - t;
+    return ti * ti * size1 + 2 * ti * t * ctrlSize + t * t * size2;
+  };
+  const evalOpac = (t) => {
+    if (!useQuadScalar) return opac1 + (opac2 - opac1) * t;
+    const ti = 1 - t;
+    return ti * ti * opac1 + 2 * ti * t * ctrlOpac + t * t * opac2;
+  };
+  const evalColor = (t) => {
+    if (!rgbC) return _lerpHexColor(color1, color2, t, rgb0, rgb2);
+    if (t <= 0.0005) return color1;
+    if (t >= 0.9995) return color2;
+    const ti = 1 - t;
+    const w0 = ti * ti;
+    const w1 = 2 * ti * t;
+    const w2 = t * t;
+    const r = Math.round(w0 * rgb0[0] + w1 * rgbC[0] + w2 * rgb2[0]) & 255;
+    const g = Math.round(w0 * rgb0[1] + w1 * rgbC[1] + w2 * rgb2[1]) & 255;
+    const b = Math.round(w0 * rgb0[2] + w1 * rgbC[2] + w2 * rgb2[2]) & 255;
+    return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
+  };
+
   const batchEraser = (this.brush.type === TOOLS.ERASER && this.useGpuEraser);
+  const batchMainBrush = (this.brush.type === TOOLS.BRUSH && this.useGpuMainBrush);
   if (batchEraser) {
       beginEraserBatch(this);
+  }
+  if (batchMainBrush) {
+      beginMainBrushBatch(this);
   }
 
   try {
       let prev = p0;
+      let prevSize = size1;
+      let prevOpac = opac1;
+      let prevColor = color1;
       for (let i = 1; i <= steps; i++) {
           const t = i / steps;
           const tInv = 1 - t;
-          const next = {
+          const next = (i === steps) ? p2 : {
               x: tInv * tInv * p0.x + 2 * tInv * t * p1.x + t * t * p2.x,
               y: tInv * tInv * p0.y + 2 * tInv * t * p1.y + t * t * p2.y
           };
-          const curSize = size1 + (size2 - size1) * t;
-          const curOpac = opac1 + (opac2 - opac1) * t;
-          this._paintOnChunks(prev, next, curSize, curOpac, color);
+          const nextSize = (i === steps) ? size2 : evalSize(t);
+          const nextOpac = (i === steps) ? opac2 : evalOpac(t);
+          const nextColor = (i === steps) ? color2 : evalColor(t);
+          this._paintOnChunks(prev, next, prevSize, prevOpac, prevColor, nextSize, nextOpac, nextColor);
           prev = next;
+          prevSize = nextSize;
+          prevOpac = nextOpac;
+          prevColor = nextColor;
       }
   } finally {
       if (batchEraser) {
           flushEraserBatch(this);
+      }
+      if (batchMainBrush) {
+          flushMainBrushBatch(this);
       }
   }
 }
@@ -1465,70 +1766,82 @@ export function _paintWireframeIncrementally(j) {
   return paintWireframeIncrementally(this, j);
 }
 
-export function _paintOnChunks(from, to, size, opacity, color) {
+export function _paintOnChunks(from, to, size, opacity, color, endSize = size, endOpacity = opacity, endColor = color) {
   if (this.activeLayer === 0) return;
   
   // 1. Prepare Brush Params
   const isSmudge = this.brush.type === TOOLS.SMUDGE;
   const isWire = this.brush.type === TOOLS.WIREFRAME;
-  const bSize = Math.max(1, size);
-  let spacing = isSmudge ? Math.max(1, bSize * 0.05) : Math.max(2, bSize * this.brush.spacing); 
-  if (!Number.isFinite(spacing) || spacing < 0.5) spacing = 2;
+  const isEraser = this.brush.type === TOOLS.ERASER;
+  const isGpuBrush = (!isSmudge && !isWire && ((this.brush.type === TOOLS.BRUSH && this.useGpuMainBrush) || (isEraser && this.useGpuEraser)));
+  const bSize = Math.max(0.5, size);
+  const bEndSize = Math.max(0.5, endSize);
+  const avgSize = (bSize + bEndSize) * 0.5;
+  const spacingRatio = this.brush.spacing !== undefined ? this.brush.spacing : 0.05;
+  const minStepPx = isSmudge ? 1.0 : (isGpuBrush ? 0.5 : 1.5);
+  let spacing = isSmudge ? Math.max(1.0, avgSize * 0.05) : Math.max(minStepPx, avgSize * spacingRatio);
+  if (!Number.isFinite(spacing) || spacing < 0.25) spacing = minStepPx;
 
   const dx = to.x - from.x;
   const dy = to.y - from.y;
-  const dist = Math.sqrt(dx*dx + dy*dy);
+  const dist = Math.sqrt(dx * dx + dy * dy);
   const flow = (this.brush.flow !== undefined) ? this.brush.flow : 0.5;
   
-  const isEraser = this.brush.type === TOOLS.ERASER;
   const tip = this.brush.tip;
   const airbrush = this.brush.airbrush || 0;
   const oil = this.brush.oiliness || 0;
   const height = this.brush.paintHeight || 0;
 
   // 2. Generate Stamp Positions
-  // Airbrush step optimization: higher airbrush = fewer stamps. We increase spacing proportionally to brush size
-  // and blur level to prevent over-concentrating millions of soft stamps at slow speed, while keeping it perfectly smooth.
   let currentSpacing = spacing;
   if (!isSmudge && !isWire && airbrush > 0) {
-      const airSpacing = Math.max(3, bSize * (this.brush.spacing + airbrush * 0.15));
+      const airSpacing = Math.max(2.0, avgSize * (spacingRatio + airbrush * 0.15));
       if (airSpacing > currentSpacing) {
           currentSpacing = airSpacing;
       }
   }
 
-  // Additional heavy stamp optimization
-  if (!isSmudge && !isWire && (oil > 0.005 || height > 0.005) && this.smoothedVelocity > 5) {
-      const speedScale = 1 + Math.min(2.0, (this.smoothedVelocity - 5) / 22.5);
-      currentSpacing *= speedScale;
+  let p = this.spacingAccumulator;
+  if (!Number.isFinite(p) || p < 0) p = 0;
+
+  // Guard against extreme synthetic pointer teleports freezing the thread with thousands of tiny stamps
+  const maxSegStamps = 384;
+  if (dist > 0 && currentSpacing > 0 && ((dist - p) / currentSpacing) > maxSegStamps) {
+      currentSpacing = (dist - p) / maxSegStamps;
   }
 
   const stamps = [];
-  let p = this.spacingAccumulator;
   const jPos = this.brush.jitterPos || 0;
   const jSize = this.brush.jitterSize || 0;
   const jAngle = this.brush.jitterAngle || 0;
   const jHue = this.brush.jitterHue || 0;
+  const sameColor = (!endColor || color === endColor);
+  const rgbStart = sameColor ? null : _parseRgb255(color);
+  const rgbEnd = sameColor ? null : _parseRgb255(endColor);
 
   while (p <= dist) {
-      const t = dist === 0 ? 0 : p / dist;
+      const t = dist === 0 ? 0 : Math.min(1, Math.max(0, p / dist));
+      const baseSize = bSize + (bEndSize - bSize) * t;
+      const baseOpacity = opacity + (endOpacity - opacity) * t;
+      const baseColor = sameColor ? color : _lerpHexColor(color, endColor, t, rgbStart, rgbEnd);
+
       let sx = from.x + dx * t;
       let sy = from.y + dy * t;
       
       // Position Jitter
       if (jPos > 0) {
-          const range = bSize * jPos * 2;
+          const range = baseSize * jPos * 2;
           sx += (Math.random() - 0.5) * range;
           sy += (Math.random() - 0.5) * range;
       }
 
-      const stamp = { x: sx, y: sy, opacity };
+      const stamp = { x: sx, y: sy, opacity: baseOpacity };
 
       // Size Jitter
       if (jSize > 0) {
-          stamp.size = Math.max(1, bSize * (1 + (Math.random() - 0.5) * jSize));
+          stamp.size = Math.max(1, baseSize * (1 + (Math.random() - 0.5) * jSize));
       } else {
-          stamp.size = bSize;
+          stamp.size = baseSize;
       }
 
       // Angle Jitter
@@ -1541,13 +1854,13 @@ export function _paintOnChunks(from, to, size, opacity, color) {
       // Hue Jitter
       if (jHue > 0) {
           this._hueJitterStampCount = (this._hueJitterStampCount || 0) + 1;
-          if (!this._currentHueJitterColor || this._hueJitterStampCount % 8 === 0 || this._lastHueJitterBaseColor !== color) {
-              this._lastHueJitterBaseColor = color;
-              this._currentHueJitterColor = this._shiftColor(color, (Math.random() - 0.5) * jHue * 360, 0);
+          if (!this._currentHueJitterColor || this._hueJitterStampCount % 4 === 0 || this._lastHueJitterBaseColor !== baseColor) {
+              this._lastHueJitterBaseColor = baseColor;
+              this._currentHueJitterColor = this._shiftColor(baseColor, (Math.random() - 0.5) * jHue * 360, 0);
           }
           stamp.color = this._currentHueJitterColor;
       } else {
-          stamp.color = color;
+          stamp.color = baseColor;
       }
 
       const pad = (stamp.size / 2) + 15;
@@ -1582,6 +1895,20 @@ export function _paintOnChunks(from, to, size, opacity, color) {
       }
   }
 
+  if (this.brush.type === TOOLS.BRUSH && this.useGpuMainBrush) {
+      if (this.perfMonitor) {
+          this.perfMonitor.markPhase('chunk_paint', {
+              tool: this.brush.type,
+              stamps: stamps.length,
+              chunks: 1,
+              gpu: true
+          });
+      }
+      if (paintMainBrushOnChunks(this, stamps, flow, dist)) {
+          return;
+      }
+  }
+
   // 3. Cache and Smudge Prep
   if (tip && !isSmudge) {
       const sharpen = this.brush.brushSharpen || 0;
@@ -1591,12 +1918,9 @@ export function _paintOnChunks(from, to, size, opacity, color) {
       if (!this._tipColorCache || this._tipColorCache.key !== cacheKey || this._tipColorCache.color !== color || this._tipColorCache.srcTip !== this.brush.tip) {
           this._updateTipCache(cacheSize, airbrush, color);
       }
-      if ((oil > 0.005 || height > 0.005) && dist < 500) {
+      if (oil > 0.005 || height > 0.005) {
           const reliefBlur = Math.max(0.2, (height * 0.1 + oil * 0.02)) * 4 * (1 - airbrush * 0.4);
-          const reliefKey = `${cacheSize}_${reliefBlur}`;
-          if (!this._reliefCache || this._reliefCache.key !== reliefKey || this._reliefCache.srcTip !== this.brush.tip) {
-              this._updateReliefCache(cacheSize, reliefBlur);
-          }
+          this._ensureReliefCache(cacheSize, reliefBlur);
       }
   }
 
@@ -1609,6 +1933,9 @@ export function _paintOnChunks(from, to, size, opacity, color) {
   }
 
   // 4. Find Affected Chunks
+  const selBounds = (!isSmudge && this.activeSelectionPath) ? getCachedSelectionBounds(this) : null;
+  if (!isSmudge && this.activeSelectionPath && !selBounds) return;
+
   const affectedChunks = new Map();
   const staticHalfW = this.isStatic ? this.staticWidth * 0.5 : 0;
   const staticHalfH = this.isStatic ? this.staticHeight * 0.5 : 0;
@@ -1620,6 +1947,13 @@ export function _paintOnChunks(from, to, size, opacity, color) {
           const boundR = sR * 1.45 + 2;
           if ((s.x + boundR) < -staticHalfW || (s.x - boundR) > staticHalfW ||
               (s.y + boundR) < -staticHalfH || (s.y - boundR) > staticHalfH) {
+              continue;
+          }
+      }
+      if (selBounds) {
+          const reach = ((s.angle || 0) !== 0 ? sR * 1.45 : sR) + 4;
+          if ((s.x + reach) <= selBounds.minX || (s.x - reach) >= selBounds.maxX ||
+              (s.y + reach) <= selBounds.minY || (s.y - reach) >= selBounds.maxY) {
               continue;
           }
       }
@@ -1651,6 +1985,8 @@ export function _paintOnChunks(from, to, size, opacity, color) {
       return;
   }
 
+  if (affectedChunks.size === 0) return;
+
   if (isEraser) {
       const layerSet = this.layerSettings[this.activeLayer];
       if (layerSet && layerSet.alphaLock) return;
@@ -1679,6 +2015,41 @@ export function _paintOnChunks(from, to, size, opacity, color) {
       const chunk = this._getChunk(group.cx, group.cy);
       if (!chunk) return;
 
+      const lx = this.isStatic ? -this.staticWidth / 2 : group.cx * this.chunkSize;
+      const ly = this.isStatic ? -this.staticHeight / 2 : group.cy * this.chunkSize;
+
+      let bMinX = Infinity, bMinY = Infinity, bMaxX = -Infinity, bMaxY = -Infinity;
+      for (const s of group.stamps) {
+          const px = Math.round(s.x - lx);
+          const py = Math.round(s.y - ly);
+          const curSize = Math.round(s.size);
+          if (curSize < 1) continue;
+          const curR = curSize * 0.5;
+          const reach = ((s.angle || 0) !== 0 ? curR * 1.45 : curR) + 4;
+          if (px - reach < bMinX) bMinX = px - reach;
+          if (py - reach < bMinY) bMinY = py - reach;
+          if (px + reach > bMaxX) bMaxX = px + reach;
+          if (py + reach > bMaxY) bMaxY = py + reach;
+      }
+
+      const px0 = Math.max(0, Math.floor(bMinX * scale));
+      const py0 = Math.max(0, Math.floor(bMinY * scale));
+      const px1 = Math.min(Math.round(chunk.width * scale), Math.ceil(bMaxX * scale));
+      const py1 = Math.min(Math.round(chunk.height * scale), Math.ceil(bMaxY * scale));
+      const pw = px1 - px0;
+      const ph = py1 - py0;
+      if (pw <= 0 || ph <= 0) return;
+
+      if (this.activeSelectionPath) {
+          const wx0 = lx + px0 / scale;
+          const wy0 = ly + py0 / scale;
+          const wx1 = lx + px1 / scale;
+          const wy1 = ly + py1 / scale;
+          if (!doesBoxIntersectSelection(this, wx0, wy0, wx1, wy1, 1)) {
+              return;
+          }
+      }
+
       if (this.isDrawing && !this.currentStrokeDirtyChunks.has(id)) {
           backupChunkLayer(this, chunk, id, {
               layer: this.activeLayer,
@@ -1686,12 +2057,23 @@ export function _paintOnChunks(from, to, size, opacity, color) {
           });
       }
 
-      const lx = this.isStatic ? -this.staticWidth / 2 : group.cx * this.chunkSize;
-      const ly = this.isStatic ? -this.staticHeight / 2 : group.cy * this.chunkSize;
-
       if (useNonStackingMask) {
           this._ensureStrokeCanvas(chunk);
           if (!chunk.strokeCanvas || !chunk.strokeCtx) return;
+
+          if (!this._stampScratchCanvas) {
+              this._stampScratchCanvas = document.createElement('canvas');
+              this._stampScratchCanvas.width = Math.max(256, pw);
+              this._stampScratchCanvas.height = Math.max(256, ph);
+              this._stampScratchCtx = this._stampScratchCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
+          } else if (this._stampScratchCanvas.width < pw || this._stampScratchCanvas.height < ph) {
+              this._stampScratchCanvas.width = Math.max(this._stampScratchCanvas.width, pw);
+              this._stampScratchCanvas.height = Math.max(this._stampScratchCanvas.height, ph);
+              if (!this._stampScratchCtx) {
+                  this._stampScratchCtx = this._stampScratchCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
+              }
+          }
+          const scCtx = this._stampScratchCtx;
 
           if (isEraser) {
               chunk.gpuStrokeActive = false;
@@ -1701,99 +2083,81 @@ export function _paintOnChunks(from, to, size, opacity, color) {
               chunk.strokeCanvas.style.opacity = this.brush.opacity;
           }
 
-          let bMinX = Infinity, bMinY = Infinity, bMaxX = -Infinity, bMaxY = -Infinity;
+          scCtx.save();
+          scCtx.setTransform(1, 0, 0, 1, 0, 0);
+          scCtx.clearRect(0, 0, pw, ph);
+          scCtx.beginPath();
+          scCtx.rect(0, 0, pw, ph);
+          scCtx.clip();
+          scCtx.setTransform(scale, 0, 0, scale, -px0, -py0);
+          scCtx.globalAlpha = 1.0;
+          scCtx.globalCompositeOperation = 'source-over';
+
           for (const s of group.stamps) {
               const px = Math.round(s.x - lx);
               const py = Math.round(s.y - ly);
               const curSize = Math.round(s.size);
               if (curSize < 1) continue;
               const curR = curSize * 0.5;
-              const reach = ((s.angle || 0) !== 0 ? curR * 1.45 : curR) + 4;
-              bMinX = Math.min(bMinX, px - reach);
-              bMinY = Math.min(bMinY, py - reach);
-              bMaxX = Math.max(bMaxX, px + reach);
-              bMaxY = Math.max(bMaxY, py + reach);
-          }
+              const stampColor = isEraser ? '#000000' : (s.color || color || '#000000');
 
-          const px0 = Math.max(0, Math.floor(bMinX * scale));
-          const py0 = Math.max(0, Math.floor(bMinY * scale));
-          const px1 = Math.min(chunk.strokeCanvas.width, Math.ceil(bMaxX * scale));
-          const py1 = Math.min(chunk.strokeCanvas.height, Math.ceil(bMaxY * scale));
-          const pw = px1 - px0;
-          const ph = py1 - py0;
-          if (pw <= 0 || ph <= 0) return;
-
-          if (!this._stampScratchCanvas) {
-              this._stampScratchCanvas = document.createElement('canvas');
-              this._stampScratchCanvas.width = Math.max(128, pw);
-              this._stampScratchCanvas.height = Math.max(128, ph);
-              this._stampScratchCtx = this._stampScratchCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
-          } else if (this._stampScratchCanvas.width < pw || this._stampScratchCanvas.height < ph) {
-              this._stampScratchCanvas.width = Math.max(this._stampScratchCanvas.width, pw);
-              this._stampScratchCanvas.height = Math.max(this._stampScratchCanvas.height, ph);
-          }
-
-          const scCtx = this._stampScratchCtx;
-          scCtx.save();
-          scCtx.setTransform(1, 0, 0, 1, 0, 0);
-          scCtx.clearRect(0, 0, pw, ph);
-          scCtx.scale(scale, scale);
-          scCtx.translate(-px0 / scale, -py0 / scale);
-          scCtx.globalAlpha = 1.0;
-          scCtx.globalCompositeOperation = 'source-over';
-
-          for (const s of group.stamps) {
-              try {
-                  const px = Math.round(s.x - lx);
-                  const py = Math.round(s.y - ly);
-                  const curSize = Math.round(s.size);
-                  if (curSize < 1) continue;
-                  const curR = curSize / 2;
-
-                  if (s.angle === 0 && !tip) {
-                      scCtx.fillStyle = isEraser ? '#000000' : (s.color || color || '#000000');
-                      scCtx.fillRect(px - curR, py - curR / 2, curSize, curSize / 2);
-                  } else {
-                      scCtx.save();
-                      scCtx.translate(px, py);
-                      if (s.angle !== 0) scCtx.rotate(s.angle);
-                      if (tip) {
-                          const useTip = (this._tipColorCache && this._tipColorCache.canvas) ? this._tipColorCache.canvas : null;
-                          if (!useTip) {
-                              scCtx.fillStyle = isEraser ? '#000000' : (s.color || color || '#000000');
-                              scCtx.beginPath();
-                              scCtx.arc(0, 0, curR, 0, Math.PI * 2);
-                              scCtx.fill();
-                          } else if (jHue > 0 && !isEraser) {
-                              if (!this.scratchCanvas) {
-                                  this.scratchCanvas = document.createElement('canvas');
-                                  this.scratchCtx = this.scratchCanvas.getContext('2d', { alpha: true });
-                              }
-                              if (this.scratchCanvas.width < curSize || this.scratchCanvas.height < curSize) {
-                                  this.scratchCanvas.width = Math.max(this.scratchCanvas.width, curSize);
-                                  this.scratchCanvas.height = Math.max(this.scratchCanvas.height, curSize);
-                              }
-                              this.scratchCtx.globalCompositeOperation = 'source-over';
-                              this.scratchCtx.clearRect(0, 0, curSize, curSize);
-                              this.scratchCtx.drawImage(useTip, 0, 0, curSize, curSize);
-                              this.scratchCtx.globalCompositeOperation = 'source-in';
-                              this.scratchCtx.fillStyle = s.color || color || '#000000';
-                              this.scratchCtx.fillRect(0, 0, curSize, curSize);
-                              scCtx.drawImage(this.scratchCanvas, 0, 0, curSize, curSize, -curR, -curR, curSize, curSize);
-                          } else {
-                              scCtx.drawImage(useTip, -curR, -curR, curSize, curSize);
+              if (s.angle === 0 && !tip) {
+                  scCtx.fillStyle = stampColor;
+                  scCtx.fillRect(px - curR, py - curR / 2, curSize, curSize / 2);
+              } else {
+                  scCtx.save();
+                  scCtx.translate(px, py);
+                  if (s.angle !== 0) scCtx.rotate(s.angle);
+                  if (tip) {
+                      const useTip = (this._tipColorCache && this._tipColorCache.canvas) ? this._tipColorCache.canvas : null;
+                      if (!useTip) {
+                          scCtx.fillStyle = stampColor;
+                          scCtx.beginPath();
+                          scCtx.arc(0, 0, curR, 0, Math.PI * 2);
+                          scCtx.fill();
+                      } else if (!isEraser && jHue > 0) {
+                          if (!this.scratchCanvas) {
+                              this.scratchCanvas = document.createElement('canvas');
+                              this.scratchCtx = this.scratchCanvas.getContext('2d', { alpha: true });
                           }
+                          if (this.scratchCanvas.width < curSize || this.scratchCanvas.height < curSize) {
+                              this.scratchCanvas.width = Math.max(this.scratchCanvas.width, curSize);
+                              this.scratchCanvas.height = Math.max(this.scratchCanvas.height, curSize);
+                          }
+                          this.scratchCtx.globalCompositeOperation = 'source-over';
+                          this.scratchCtx.clearRect(0, 0, curSize, curSize);
+                          this.scratchCtx.drawImage(useTip, 0, 0, curSize, curSize);
+                          this.scratchCtx.globalCompositeOperation = 'source-in';
+                          this.scratchCtx.fillStyle = stampColor;
+                          this.scratchCtx.fillRect(0, 0, curSize, curSize);
+                          scCtx.drawImage(this.scratchCanvas, 0, 0, curSize, curSize, -curR, -curR, curSize, curSize);
                       } else {
-                          scCtx.fillStyle = isEraser ? '#000000' : (s.color || color || '#000000');
-                          scCtx.fillRect(-curR, -curR / 2, curSize, curSize / 2);
+                          scCtx.drawImage(useTip, -curR, -curR, curSize, curSize);
                       }
-                      scCtx.restore();
+                  } else {
+                      scCtx.fillStyle = stampColor;
+                      scCtx.fillRect(-curR, -curR / 2, curSize, curSize / 2);
                   }
-              } catch (err) {
-                  console.error("Stamp mask draw error:", err);
+                  scCtx.restore();
               }
           }
           scCtx.restore();
+
+          if (this.activeSelectionPath) {
+              const anyInside = applySelectionMaskToCtx(
+                  this,
+                  scCtx,
+                  lx + px0 / scale,
+                  ly + py0 / scale,
+                  0,
+                  0,
+                  pw,
+                  ph,
+                  scale,
+                  'destination-in'
+              );
+              if (!anyInside) return;
+          }
 
           // Merge without coin stacking onto chunk.strokeCtx in native pixel space
           const sCtx = chunk.strokeCtx;
@@ -1850,7 +2214,7 @@ export function _paintOnChunks(from, to, size, opacity, color) {
                   this.gpuRenderer.markChunkLayerDirty(chunk, this.activeLayer);
               }
           } else if (this.gpuRenderer) {
-              this.gpuRenderer.markChunkStrokeDirty(chunk, true);
+              this.gpuRenderer.markChunkStrokeDirty(chunk, true, { x: px0, y: py0, w: pw, h: ph });
           }
           return;
       }
@@ -1921,7 +2285,7 @@ export function _paintOnChunks(from, to, size, opacity, color) {
                               ctx.arc(0, 0, curR, 0, Math.PI * 2);
                               ctx.fill();
                           } else {
-                              if ((oil > 0.005 || height > 0.005) && dist < 500 && !isEraser) {
+                              if ((oil > 0.005 || height > 0.005) && !isEraser) {
                                   if (jHue > 0) {
                                       if (!this.scratchCanvas) {
                                           this.scratchCanvas = document.createElement('canvas');
@@ -1945,7 +2309,7 @@ export function _paintOnChunks(from, to, size, opacity, color) {
                                   const origAlpha = ctx.globalAlpha;
                                   const origGCO = ctx.globalCompositeOperation;
 
-                                  if (height > 0.005 && !(this.smoothedVelocity > 35) && this._reliefCache) {
+                                  if (height > 0.005 && this._reliefCache) {
                                       ctx.globalCompositeOperation = 'multiply';
                                       ctx.globalAlpha = origAlpha * height * 0.22;
                                       ctx.drawImage(this._reliefCache.shadow, -curR, -curR, curSize, curSize);
@@ -1953,8 +2317,7 @@ export function _paintOnChunks(from, to, size, opacity, color) {
 
                                   const baseHighlightOpacity = height * 0.15;
                                   const oilOpacity = oil * 0.35;
-                                  const skipBaseHighlight = (this.smoothedVelocity > 15);
-                                  if (baseHighlightOpacity > 0.005 && (!skipBaseHighlight || oilOpacity <= 0.005) && this._reliefCache) {
+                                  if (baseHighlightOpacity > 0.005 && this._reliefCache) {
                                       ctx.globalCompositeOperation = 'screen';
                                       ctx.globalAlpha = origAlpha * Math.min(1.0, baseHighlightOpacity);
                                       ctx.drawImage(this._reliefCache.highlight, -curR, -curR, curSize, curSize);
@@ -2003,11 +2366,25 @@ export function _paintOnChunks(from, to, size, opacity, color) {
           }
       }
       ctx.restore();
+      if (!isEraser && this.activeSelectionPath && chunk.strokeCanvas && chunk.strokeCtx) {
+          applySelectionMaskToCtx(
+              this,
+              chunk.strokeCtx,
+              lx + px0 / scale,
+              ly + py0 / scale,
+              px0,
+              py0,
+              pw,
+              ph,
+              scale,
+              'destination-in'
+          );
+      }
       if (this.gpuRenderer) {
           if (isEraser) {
               this.gpuRenderer.markChunkLayerDirty(chunk, this.activeLayer);
           } else {
-              this.gpuRenderer.markChunkStrokeDirty(chunk, true);
+              this.gpuRenderer.markChunkStrokeDirty(chunk, true, { x: px0, y: py0, w: pw, h: ph });
           }
       }
   });

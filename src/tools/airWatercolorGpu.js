@@ -14,6 +14,7 @@
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { GLSL_SURFACE_BIOME_SAMPLER } from '../engine/canvasSurfaceGpu.js';
+import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
 
 const TILE_SIZE = 256;
 const WORK_SIZE = 1024;
@@ -187,6 +188,9 @@ uniform float u_surfResist;
 uniform float u_surfChannel;
 uniform float u_surfRelief;
 uniform float u_pressure;
+uniform sampler2D u_selMask;
+uniform int u_hasSelMask;
+uniform vec4 u_selMaskRect;
 
 layout(location = 0) out vec4 outPigment;
 layout(location = 1) out vec4 outVel;
@@ -194,6 +198,13 @@ layout(location = 1) out vec4 outVel;
 ${WATERCOLOR_GLSL_COMMON}
 ${GLSL_RYB_MIX}
 ${GLSL_SURFACE_BIOME_SAMPLER}
+
+bool inSelWorld(vec2 wp) {
+  if (u_hasSelMask == 0) return true;
+  vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
+  return texture(u_selMask, mUv).a >= 0.5;
+}
 
 void main() {
   vec4 pig = texture(u_pigment, v_uv);
@@ -204,6 +215,11 @@ void main() {
   float prevCov = vTex.w;
 
   vec2 worldPos = u_simOrigin + gl_FragCoord.xy;
+  if (!inSelWorld(worldPos)) {
+    outPigment = pig;
+    outVel = vTex;
+    return;
+  }
   vec2 seg = u_to - u_from;
   float segL2 = dot(seg, seg);
   float tSeg = segL2 > 0.0001 ? clamp(dot(worldPos - u_from, seg) / segL2, 0.0, 1.0) : 0.0;
@@ -241,10 +257,10 @@ void main() {
       vec2 uvR = vec2(min(u_uvClamp.z, v_uv.x + u_texel.x), v_uv.y);
       vec2 uvT = vec2(v_uv.x, max(u_uvClamp.y, v_uv.y - u_texel.y));
       vec2 uvB = vec2(v_uv.x, min(u_uvClamp.w, v_uv.y + u_texel.y));
-      vec4 pL = texture(u_pigment, uvL);
-      vec4 pR = texture(u_pigment, uvR);
-      vec4 pT = texture(u_pigment, uvT);
-      vec4 pB = texture(u_pigment, uvB);
+      vec4 pL = inSelWorld(u_simOrigin + uvL * 1024.0) ? texture(u_pigment, uvL) : pig;
+      vec4 pR = inSelWorld(u_simOrigin + uvR * 1024.0) ? texture(u_pigment, uvR) : pig;
+      vec4 pT = inSelWorld(u_simOrigin + uvT * 1024.0) ? texture(u_pigment, uvT) : pig;
+      vec4 pB = inSelWorld(u_simOrigin + uvB * 1024.0) ? texture(u_pigment, uvB) : pig;
       float hL = pL.a * (0.35 + 0.65 * dot(pL.a > 0.002 ? (pL.rgb / pL.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
       float hR = pR.a * (0.35 + 0.65 * dot(pR.a > 0.002 ? (pR.rgb / pR.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
       float hT = pT.a * (0.35 + 0.65 * dot(pT.a > 0.002 ? (pT.rgb / pT.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
@@ -574,6 +590,9 @@ uniform float u_surfResist;
 uniform float u_surfChannel;
 uniform float u_surfRelief;
 uniform float u_surfAbsorb;
+uniform sampler2D u_selMask;
+uniform int u_hasSelMask;
+uniform vec4 u_selMaskRect;
 
 layout(location = 0) out vec4 outPigment;
 layout(location = 1) out vec4 outVel;
@@ -582,8 +601,23 @@ ${WATERCOLOR_GLSL_COMMON}
 ${GLSL_RYB_MIX}
 ${GLSL_SURFACE_BIOME_SAMPLER}
 
+bool inSelWorld(vec2 wp) {
+  if (u_hasSelMask == 0) return true;
+  vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
+  return texture(u_selMask, mUv).a >= 0.5;
+}
+
 void main() {
+  vec2 worldPos = u_simOrigin + gl_FragCoord.xy;
+  vec4 pigC = texture(u_pigment, v_uv);
   vec4 cV = texture(u_vel, v_uv);
+  if (!inSelWorld(worldPos)) {
+    outPigment = pigC;
+    outVel = cV;
+    return;
+  }
+
   vec2 vel = decodeVel(cV, u_isFloat, u_maxVel);
   float water = cV.z;
   float strokeCov = cV.w;
@@ -593,11 +627,17 @@ void main() {
   vec2 uvT = vec2(v_uv.x, max(u_uvClamp.y, v_uv.y - u_texel.y));
   vec2 uvB = vec2(v_uv.x, min(u_uvClamp.w, v_uv.y + u_texel.y));
 
+  bool inL = inSelWorld(u_simOrigin + uvL * 1024.0);
+  bool inR = inSelWorld(u_simOrigin + uvR * 1024.0);
+  bool inT = inSelWorld(u_simOrigin + uvT * 1024.0);
+  bool inB = inSelWorld(u_simOrigin + uvB * 1024.0);
+
   float zeroPt = 127.0 / 255.0;
-  float pL = texture(u_press, uvL).x;
-  float pR = texture(u_press, uvR).x;
-  float pT = texture(u_press, uvT).x;
-  float pB = texture(u_press, uvB).x;
+  float pC_raw = texture(u_press, v_uv).x;
+  float pL = inL ? texture(u_press, uvL).x : pC_raw;
+  float pR = inR ? texture(u_press, uvR).x : pC_raw;
+  float pT = inT ? texture(u_press, uvT).x : pC_raw;
+  float pB = inB ? texture(u_press, uvB).x : pC_raw;
   if (u_isFloat == 0) {
     pL = (pL - zeroPt) * (2.0 * u_maxVel);
     pR = (pR - zeroPt) * (2.0 * u_maxVel);
@@ -610,14 +650,13 @@ void main() {
   float surfDampBias = (u_hasSurface == 1) ? ((u_surfSlip - 0.5) * 0.09 - u_surfAbsorb * 0.03) : 0.0;
   float damp = clamp(0.78 + 0.16 * u_wetness + surfDampBias, 0.62, 0.985);
   vec2 advVelUv = clamp(v_uv - vel * u_texel * 0.65 * u_dt, u_uvClamp.xy, u_uvClamp.zw);
-  vec2 velNext = decodeVel(texture(u_vel, advVelUv), u_isFloat, u_maxVel) * damp;
+  bool inAdvVel = inSelWorld(u_simOrigin + advVelUv * 1024.0);
+  vec2 velNext = (inAdvVel ? decodeVel(texture(u_vel, advVelUv), u_isFloat, u_maxVel) : vel) * damp;
 
-  vec4 pigC = texture(u_pigment, v_uv);
-
-  float wL = texture(u_vel, uvL).z;
-  float wR = texture(u_vel, uvR).z;
-  float wT = texture(u_vel, uvT).z;
-  float wB = texture(u_vel, uvB).z;
+  float wL = inL ? texture(u_vel, uvL).z : 0.0;
+  float wR = inR ? texture(u_vel, uvR).z : 0.0;
+  float wT = inT ? texture(u_vel, uvT).z : 0.0;
+  float wB = inB ? texture(u_vel, uvB).z : 0.0;
   float maxNbW = max(water, max(max(wL, wR), max(wT, wB)));
 
   if (maxNbW <= 0.015) {
@@ -626,7 +665,6 @@ void main() {
     return;
   }
 
-  vec2 worldPos = u_simOrigin + gl_FragCoord.xy;
   float tooth = samplePaperTooth(worldPos);
   vec2 surfSlope = vec2(0.0);
   float surfCavity = 0.0;
@@ -645,10 +683,10 @@ void main() {
       surfSlope = (surf.gb - 0.5) * 2.0;
       surfCavity = clamp(mix(surfCavity, surf.a, 0.50), 0.0, 1.0);
     } else if (u_heightSource == 1) {
-      vec4 pL_s = texture(u_pigment, uvL);
-      vec4 pR_s = texture(u_pigment, uvR);
-      vec4 pT_s = texture(u_pigment, uvT);
-      vec4 pB_s = texture(u_pigment, uvB);
+      vec4 pL_s = inL ? texture(u_pigment, uvL) : pigC;
+      vec4 pR_s = inR ? texture(u_pigment, uvR) : pigC;
+      vec4 pT_s = inT ? texture(u_pigment, uvT) : pigC;
+      vec4 pB_s = inB ? texture(u_pigment, uvB) : pigC;
       float hL = pL_s.a * (0.35 + 0.65 * dot(pL_s.a > 0.002 ? (pL_s.rgb / pL_s.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
       float hR = pR_s.a * (0.35 + 0.65 * dot(pR_s.a > 0.002 ? (pR_s.rgb / pR_s.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
       float hT = pT_s.a * (0.35 + 0.65 * dot(pT_s.a > 0.002 ? (pT_s.rgb / pT_s.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
@@ -671,24 +709,25 @@ void main() {
   float spd = length(vel);
   float advScale = min(3.5, (0.35 + 0.95 * u_streamFlow) * mob * u_dt);
   vec2 backUv = clamp(v_uv - vel * u_texel * advScale, u_uvClamp.xy, u_uvClamp.zw);
-  vec4 pigAdv = texture(u_pigment, backUv);
-  float waterAdv = texture(u_vel, backUv).z;
+  bool inBack = inSelWorld(u_simOrigin + backUv * 1024.0);
+  vec4 pigAdv = inBack ? texture(u_pigment, backUv) : pigC;
+  float waterAdv = inBack ? texture(u_vel, backUv).z : water;
 
   float streamMix = clamp(spd * 0.34 * advScale, 0.0, 0.42);
   vec4 pigOut = mixPremulPaint(pigC, pigAdv, streamMix, u_physicalMix);
   float waterOut = mix(water, waterAdv, streamMix);
 
-  vec4 pL_c = texture(u_pigment, uvL);
-  vec4 pR_c = texture(u_pigment, uvR);
-  vec4 pT_c = texture(u_pigment, uvT);
-  vec4 pB_c = texture(u_pigment, uvB);
+  vec4 pL_c = inL ? texture(u_pigment, uvL) : pigOut;
+  vec4 pR_c = inR ? texture(u_pigment, uvR) : pigOut;
+  vec4 pT_c = inT ? texture(u_pigment, uvT) : pigOut;
+  vec4 pB_c = inB ? texture(u_pigment, uvB) : pigOut;
 
   float bestW = water;
   vec4 bestPig = pigOut;
-  if (wL > bestW) { bestW = wL; bestPig = pL_c; }
-  if (wR > bestW) { bestW = wR; bestPig = pR_c; }
-  if (wT > bestW) { bestW = wT; bestPig = pT_c; }
-  if (wB > bestW) { bestW = wB; bestPig = pB_c; }
+  if (inL && wL > bestW) { bestW = wL; bestPig = pL_c; }
+  if (inR && wR > bestW) { bestW = wR; bestPig = pR_c; }
+  if (inT && wT > bestW) { bestW = wT; bestPig = pT_c; }
+  if (inB && wB > bestW) { bestW = wB; bestPig = pB_c; }
 
   float poreOpen = (u_hasSurface == 1) ? mix(0.55, 1.25, u_surfAbsorb) * (0.75 + 0.65 * surfCavity + 0.35 * u_surfChannel) : 1.0;
   float channelOpen = smoothstep(0.22, 0.88, tooth + u_bloom * 0.32 - 0.15) * clamp(poreOpen, 0.25, 1.35);
@@ -699,7 +738,11 @@ void main() {
     waterOut = mix(waterOut, bestW, wickAmt * 0.85);
   }
 
-  float gradW = length(vec2(wR - wL, wB - wT));
+  float wL_edge = inL ? wL : water;
+  float wR_edge = inR ? wR : water;
+  float wT_edge = inT ? wT : water;
+  float wB_edge = inB ? wB : water;
+  float gradW = length(vec2(wR_edge - wL_edge, wB_edge - wT_edge));
   if (u_edge > 0.02 && gradW > 0.08 && pigOut.a > 0.02) {
     float rimStr = clamp(gradW * 0.12 * u_edge * mob * u_dt, 0.0, 0.024);
     float newA = clamp(pigOut.a + rimStr * 0.22 * (1.0 - pigOut.a), 0.0, 1.0);
@@ -734,20 +777,31 @@ precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_pigment;
 uniform sampler2D u_vel;
+uniform vec2 u_simOrigin;
 uniform vec2 u_texel;
 uniform vec4 u_uvClamp;
 uniform float u_edge;
 uniform float u_wetness;
+uniform sampler2D u_selMask;
+uniform int u_hasSelMask;
+uniform vec4 u_selMaskRect;
 
 layout(location = 0) out vec4 outPigment;
 layout(location = 1) out vec4 outVel;
+
+bool inSelWorld(vec2 wp) {
+  if (u_hasSelMask == 0) return true;
+  vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
+  return texture(u_selMask, mUv).a >= 0.5;
+}
 
 void main() {
   vec4 c = texture(u_pigment, v_uv);
   vec4 vTex = texture(u_vel, v_uv);
   float water = vTex.z;
 
-  if (water <= 0.015 || c.a <= 0.004) {
+  if (!inSelWorld(u_simOrigin + gl_FragCoord.xy) || water <= 0.015 || c.a <= 0.004) {
     outPigment = c;
     outVel = vTex;
     return;
@@ -758,10 +812,10 @@ void main() {
   vec2 uvT = vec2(v_uv.x, max(u_uvClamp.y, v_uv.y - u_texel.y));
   vec2 uvB = vec2(v_uv.x, min(u_uvClamp.w, v_uv.y + u_texel.y));
 
-  vec4 pL = texture(u_pigment, uvL);
-  vec4 pR = texture(u_pigment, uvR);
-  vec4 pT = texture(u_pigment, uvT);
-  vec4 pB = texture(u_pigment, uvB);
+  vec4 pL = inSelWorld(u_simOrigin + uvL * 1024.0) ? texture(u_pigment, uvL) : c;
+  vec4 pR = inSelWorld(u_simOrigin + uvR * 1024.0) ? texture(u_pigment, uvR) : c;
+  vec4 pT = inSelWorld(u_simOrigin + uvT * 1024.0) ? texture(u_pigment, uvT) : c;
+  vec4 pB = inSelWorld(u_simOrigin + uvB * 1024.0) ? texture(u_pigment, uvB) : c;
 
   vec3 cStraight = c.rgb / max(0.001, c.a);
   vec3 avgStraight = (
@@ -810,6 +864,8 @@ export class GpuWatercolorSolver {
     this.curWorkIdx = 0;
 
     this.batchActive = false;
+    this.batchAbortedOutside = false;
+    this.batchSelInfo = null;
     this.batchWorkX = 0;
     this.batchWorkY = 0;
     this.batchBoxW = 0;
@@ -989,7 +1045,8 @@ export class GpuWatercolorSolver {
       'u_hasTip', 'u_isDab', 'u_rotCos', 'u_rotSin', 'u_tipPour', 'u_physicalMix',
       'u_surfaceMap', 'u_poreMap', 'u_hasSurface', 'u_useHeightmap', 'u_heightSource',
       'u_texel', 'u_uvClamp', 'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread',
-      'u_surfSlip', 'u_surfResist', 'u_surfChannel', 'u_surfRelief', 'u_pressure'
+      'u_surfSlip', 'u_surfResist', 'u_surfChannel', 'u_surfRelief', 'u_pressure',
+      'u_selMask', 'u_hasSelMask', 'u_selMaskRect'
     ]);
     this.vortLocs = this._cacheLocs(this.progVort, ['u_vel', 'u_texel', 'u_uvClamp', 'u_maxVel', 'u_isFloat']);
     this.confDivLocs = this._cacheLocs(this.progConfDiv, [
@@ -1004,10 +1061,12 @@ export class GpuWatercolorSolver {
       'u_maxVel', 'u_dt', 'u_isFloat', 'u_alphaLock', 'u_physicalMix',
       'u_surfaceMap', 'u_poreMap', 'u_hasSurface', 'u_useHeightmap', 'u_heightSource',
       'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread',
-      'u_surfSlip', 'u_surfResist', 'u_surfChannel', 'u_surfRelief', 'u_surfAbsorb'
+      'u_surfSlip', 'u_surfResist', 'u_surfChannel', 'u_surfRelief', 'u_surfAbsorb',
+      'u_selMask', 'u_hasSelMask', 'u_selMaskRect'
     ]);
     this.drySharpenLocs = this._cacheLocs(this.progDrySharpen, [
-      'u_pigment', 'u_vel', 'u_texel', 'u_uvClamp', 'u_edge', 'u_wetness'
+      'u_pigment', 'u_vel', 'u_simOrigin', 'u_texel', 'u_uvClamp', 'u_edge', 'u_wetness',
+      'u_selMask', 'u_hasSelMask', 'u_selMaskRect'
     ]);
     this.unpremultLocs = this._cacheLocs(this.progUnpremult, ['u_tex']);
 
@@ -1140,6 +1199,11 @@ export class GpuWatercolorSolver {
     gl.uniform1f(this.injectLocs.u_surfChannel, 0.0);
     gl.uniform1f(this.injectLocs.u_surfRelief, 0.0);
     gl.uniform1f(this.injectLocs.u_pressure, 1.0);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+    gl.uniform1i(this.injectLocs.u_selMask, 5);
+    gl.uniform1i(this.injectLocs.u_hasSelMask, 0);
+    gl.uniform4f(this.injectLocs.u_selMaskRect, 0, 0, 1, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     // 5. progVort: workVelB -> workCurl
@@ -1228,6 +1292,11 @@ export class GpuWatercolorSolver {
     gl.uniform1f(this.flowEdgeLocs.u_surfChannel, 0.0);
     gl.uniform1f(this.flowEdgeLocs.u_surfRelief, 0.0);
     gl.uniform1f(this.flowEdgeLocs.u_surfAbsorb, 0.5);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+    gl.uniform1i(this.flowEdgeLocs.u_selMask, 5);
+    gl.uniform1i(this.flowEdgeLocs.u_hasSelMask, 0);
+    gl.uniform4f(this.flowEdgeLocs.u_selMaskRect, 0, 0, 1, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     // 9. progDrySharpen (MRT): workPigA + workVelA -> mrtWorkB
@@ -1239,10 +1308,16 @@ export class GpuWatercolorSolver {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.workVelA.tex);
     gl.uniform1i(this.drySharpenLocs.u_vel, 1);
+    gl.uniform2f(this.drySharpenLocs.u_simOrigin, 0, 0);
     gl.uniform2f(this.drySharpenLocs.u_texel, texel, texel);
     gl.uniform4f(this.drySharpenLocs.u_uvClamp, 0.001, 0.001, 0.999, 0.999);
     gl.uniform1f(this.drySharpenLocs.u_edge, 0.3);
     gl.uniform1f(this.drySharpenLocs.u_wetness, 0.5);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+    gl.uniform1i(this.drySharpenLocs.u_selMask, 2);
+    gl.uniform1i(this.drySharpenLocs.u_hasSelMask, 0);
+    gl.uniform4f(this.drySharpenLocs.u_selMaskRect, 0, 0, 1, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     // 10. progUnpremult: workPigB -> workPigA
@@ -1652,6 +1727,17 @@ export class GpuWatercolorSolver {
         const chunk = engine._getChunk(cx, cy);
         if (!chunk) continue;
 
+        const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
+        const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
+        const ox = Math.max(innerX, lx);
+        const oy = Math.max(innerY, ly);
+        const ox2 = Math.min(innerX + innerW, lx + chunk.width);
+        const oy2 = Math.min(innerY + innerH, ly + chunk.height);
+        const ow = ox2 - ox;
+        const oh = oy2 - oy;
+        if (ow <= 0 || oh <= 0) continue;
+        if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+
         if (!chunk.gpuTextures) chunk.gpuTextures = new Array(engine.layerSettings.length).fill(null);
         if (!chunk.gpuDirty) chunk.gpuDirty = new Array(engine.layerSettings.length).fill(true);
         if (!chunk.gpuTextures[layer] || chunk.gpuDirty[layer]) {
@@ -1662,16 +1748,6 @@ export class GpuWatercolorSolver {
           );
           chunk.gpuDirty[layer] = false;
         }
-
-        const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
-        const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
-        const ox = Math.max(innerX, lx);
-        const oy = Math.max(innerY, ly);
-        const ox2 = Math.min(innerX + innerW, lx + chunk.width);
-        const oy2 = Math.min(innerY + innerH, ly + chunk.height);
-        const ow = ox2 - ox;
-        const oh = oy2 - oy;
-        if (ow <= 0 || oh <= 0) continue;
 
         const texW = chunk.canvases[layer].width;
         const texH = chunk.canvases[layer].height;
@@ -1725,6 +1801,8 @@ export class GpuWatercolorSolver {
     this.strokeStartTime = performance.now();
     this.dryHorizon = 3.0 + wetnessNorm * 18.0;
     this.batchActive = false;
+    this.batchAbortedOutside = false;
+    this.batchSelInfo = null;
     this.batchTiles = [];
     this.curWorkIdx = 0;
     this.active = true;
@@ -1746,6 +1824,16 @@ export class GpuWatercolorSolver {
     const workX = spanX > WORK_SIZE ? Math.floor((rawMinX + rawMaxX - boxW) * 0.5) : rawMinX;
     const workY = spanY > WORK_SIZE ? Math.floor((rawMinY + rawMaxY - boxH) * 0.5) : rawMinY;
 
+    const selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
+    this.batchSelInfo = selInfo;
+    if (selInfo.mode === 'allOutside') {
+      this.batchAbortedOutside = true;
+      this.batchActive = false;
+      this.batchTiles = [];
+      return;
+    }
+    this.batchAbortedOutside = false;
+
     this.batchWorkX = workX;
     this.batchWorkY = workY;
     this.batchBoxW = boxW;
@@ -1757,6 +1845,7 @@ export class GpuWatercolorSolver {
 
   injectSegment(engine, from, to, radius, colorRgb, opacity, flow, params, timeSec, tipInfo = null) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost()) return;
+    if (this.batchAbortedOutside) return;
 
     const tipPour = tipInfo ? tipInfo.tipPour : (params.tipPour ?? 1.0);
     const pad = Math.ceil(radius * (1.10 + params.bloom * 0.35 + tipPour * 0.22)) + 16;
@@ -1768,6 +1857,7 @@ export class GpuWatercolorSolver {
     let boxH = this.batchBoxH;
     let apron = this.batchApron;
     let tiles = this.batchTiles;
+    let selInfo = this.batchSelInfo;
 
     if (!this.batchActive) {
       standalone = true;
@@ -1782,9 +1872,15 @@ export class GpuWatercolorSolver {
       boxH = Math.min(WORK_SIZE, Math.max(16, spanY));
       workX = spanX > WORK_SIZE ? Math.floor((rawMinX + rawMaxX - boxW) * 0.5) : rawMinX;
       workY = spanY > WORK_SIZE ? Math.floor((rawMinY + rawMaxY - boxH) * 0.5) : rawMinY;
+      selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
+      if (selInfo.mode === 'allOutside') return;
       tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH);
       if (tiles.length === 0) return;
     }
+
+    const hasSelMask = (selInfo && selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
+    const selTex = hasSelMask ? selInfo.tex : this.tipTex;
+    const selRect = (selInfo && selInfo.rect) ? selInfo.rect : [0, 0, 1, 1];
 
     const gl = this.gl;
     const segLen = Math.hypot(to.x - from.x, to.y - from.y);
@@ -1873,8 +1969,14 @@ export class GpuWatercolorSolver {
     gl.uniform1f(this.injectLocs.u_surfChannel, surfU ? surfU.channel : 0.0);
     gl.uniform1f(this.injectLocs.u_surfRelief, surfU ? surfU.relief : 0.0);
     gl.uniform1f(this.injectLocs.u_pressure, (tipInfo && tipInfo.pressure !== undefined) ? tipInfo.pressure : (params.pressure ?? 1.0));
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, selTex);
+    gl.uniform1i(this.injectLocs.u_selMask, 5);
+    gl.uniform1i(this.injectLocs.u_hasSelMask, hasSelMask);
+    gl.uniform4f(this.injectLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.activeTexture(gl.TEXTURE0);
     this._swapWork();
 
     if (standalone) {
@@ -1885,6 +1987,13 @@ export class GpuWatercolorSolver {
 
   solveAndFlowStep(engine, minX, minY, maxX, maxY, params, dt = 1.0) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost()) return;
+    if (this.batchAbortedOutside) {
+      this.batchAbortedOutside = false;
+      this.batchActive = false;
+      this.batchTiles = [];
+      this.batchSelInfo = null;
+      return;
+    }
 
     let workX = this.batchWorkX;
     let workY = this.batchWorkY;
@@ -1892,6 +2001,7 @@ export class GpuWatercolorSolver {
     let boxH = this.batchBoxH;
     let apron = this.batchApron;
     let tiles = this.batchTiles;
+    let selInfo = this.batchSelInfo;
 
     if (!this.batchActive) {
       apron = 8;
@@ -1905,12 +2015,20 @@ export class GpuWatercolorSolver {
       boxH = Math.min(WORK_SIZE, Math.max(16, spanY));
       workX = spanX > WORK_SIZE ? Math.floor((rawMinX + rawMaxX - boxW) * 0.5) : rawMinX;
       workY = spanY > WORK_SIZE ? Math.floor((rawMinY + rawMaxY - boxH) * 0.5) : rawMinY;
+      selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
+      if (selInfo.mode === 'allOutside') return;
       tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH);
     }
 
     this.batchActive = false;
+    this.batchAbortedOutside = false;
     this.batchTiles = [];
+    this.batchSelInfo = null;
     if (!tiles || tiles.length === 0) return;
+
+    const hasSelMask = (selInfo && selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
+    const selTex = hasSelMask ? selInfo.tex : this.tipTex;
+    const selRect = (selInfo && selInfo.rect) ? selInfo.rect : [0, 0, 1, 1];
 
     const gl = this.gl;
     const texel = 1.0 / WORK_SIZE;
@@ -2037,8 +2155,14 @@ export class GpuWatercolorSolver {
       gl.uniform1f(this.flowEdgeLocs.u_surfChannel, surfU ? surfU.channel : 0.0);
       gl.uniform1f(this.flowEdgeLocs.u_surfRelief, surfU ? surfU.relief : 0.0);
       gl.uniform1f(this.flowEdgeLocs.u_surfAbsorb, surfU ? surfU.absorb : 0.5);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, selTex);
+      gl.uniform1i(this.flowEdgeLocs.u_selMask, 5);
+      gl.uniform1i(this.flowEdgeLocs.u_hasSelMask, hasSelMask);
+      gl.uniform4f(this.flowEdgeLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.activeTexture(gl.TEXTURE0);
       this._swapWork();
     }
 
@@ -2086,6 +2210,12 @@ export class GpuWatercolorSolver {
       const workY = t.wy + ry0 - 1;
       const boxW = rw + 2;
       const boxH = rh + 2;
+
+      const selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
+      if (selInfo.mode === 'allOutside') continue;
+      const hasSelMask = (selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
+      const selTex = hasSelMask ? selInfo.tex : this.tipTex;
+      const selRect = selInfo.rect || [0, 0, 1, 1];
 
       const tx0 = Math.floor(workX / TILE_SIZE);
       const tx1 = Math.floor((workX + boxW - 1) / TILE_SIZE);
@@ -2138,11 +2268,18 @@ export class GpuWatercolorSolver {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.workVelA.tex);
       gl.uniform1i(this.drySharpenLocs.u_vel, 1);
+      gl.uniform2f(this.drySharpenLocs.u_simOrigin, workX, workY);
       gl.uniform2f(this.drySharpenLocs.u_texel, texel, texel);
       gl.uniform4f(this.drySharpenLocs.u_uvClamp, 0.5 * texel, 0.5 * texel, (boxW - 0.5) * texel, (boxH - 0.5) * texel);
       gl.uniform1f(this.drySharpenLocs.u_edge, params ? params.edge : 0.30);
       gl.uniform1f(this.drySharpenLocs.u_wetness, params ? params.wetness : 1.0);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, selTex);
+      gl.uniform1i(this.drySharpenLocs.u_selMask, 2);
+      gl.uniform1i(this.drySharpenLocs.u_hasSelMask, hasSelMask);
+      gl.uniform4f(this.drySharpenLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.activeTexture(gl.TEXTURE0);
 
       // Update tile.vel from workVelB and snapshot into wetCache for next stroke's wet-on-wet!
       gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
@@ -2177,6 +2314,11 @@ export class GpuWatercolorSolver {
 
       const worldMinX = t.wx + rx0;
       const worldMinY = t.wy + ry0;
+      if (engine.activeSelectionPath) {
+        const hasInside = applySelectionMaskToCtx(engine, this._commitCtx, worldMinX, worldMinY, 0, 0, rw, rh, 1, 'destination-in');
+        if (!hasInside) continue;
+      }
+
       engine.strokeMinX = Math.min(engine.strokeMinX ?? Infinity, worldMinX);
       engine.strokeMaxX = Math.max(engine.strokeMaxX ?? -Infinity, worldMinX + rw);
       engine.strokeMinY = Math.min(engine.strokeMinY ?? Infinity, worldMinY);
@@ -2187,12 +2329,12 @@ export class GpuWatercolorSolver {
       const eCX = engine.isStatic ? 0 : Math.floor((worldMinX + rw - 1) / engine.chunkSize);
       const sCY = engine.isStatic ? 0 : Math.floor(worldMinY / engine.chunkSize);
       const eCY = engine.isStatic ? 0 : Math.floor((worldMinY + rh - 1) / engine.chunkSize);
+      const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
 
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
           const chunk = engine._getChunk(cx, cy);
           if (!chunk) continue;
-          this._ensureBackedUp(engine, chunk, cx, cy);
 
           const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
           const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
@@ -2203,6 +2345,18 @@ export class GpuWatercolorSolver {
           const ow = ox2 - ox;
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
+          if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+
+          const ctx = chunk.ctxs[layer];
+          const pxMinX = Math.max(0, Math.floor((ox - lx) * scale));
+          const pxMinY = Math.max(0, Math.floor((oy - ly) * scale));
+          const pxMaxX = Math.min(chunk.canvases[layer].width, Math.ceil((ox2 - lx) * scale));
+          const pxMaxY = Math.min(chunk.canvases[layer].height, Math.ceil((oy2 - ly) * scale));
+          const pxW = pxMaxX - pxMinX;
+          const pxH = pxMaxY - pxMinY;
+          if (pxW <= 0 || pxH <= 0) continue;
+
+          this._ensureBackedUp(engine, chunk, cx, cy);
 
           // Sync live GPU chunk texture with sharpened edge finish
           if (chunk.gpuTextures && chunk.gpuTextures[layer]) {
@@ -2238,7 +2392,6 @@ export class GpuWatercolorSolver {
             }
           }
 
-          const ctx = chunk.ctxs[layer];
           ctx.save();
           ctx.beginPath();
           ctx.rect(0, 0, chunk.width, chunk.height);
@@ -2246,7 +2399,11 @@ export class GpuWatercolorSolver {
           if (alphaLock) {
             ctx.globalCompositeOperation = 'source-atop';
           } else {
-            ctx.clearRect(ox - lx, oy - ly, ow, oh);
+            if (engine.activeSelectionPath) {
+              applySelectionMaskToCtx(engine, ctx, lx + pxMinX / scale, ly + pxMinY / scale, pxMinX, pxMinY, pxW, pxH, scale, 'destination-out');
+            } else {
+              ctx.clearRect(ox - lx, oy - ly, ow, oh);
+            }
             ctx.globalCompositeOperation = 'source-over';
           }
           ctx.drawImage(this._commitCanvas, ox - worldMinX, oy - worldMinY, ow, oh, ox - lx, oy - ly, ow, oh);
@@ -2275,6 +2432,8 @@ export class GpuWatercolorSolver {
 
     this.active = false;
     this.batchActive = false;
+    this.batchAbortedOutside = false;
+    this.batchSelInfo = null;
     this.batchTiles = [];
     this.gpuRenderer.airOverlay = null;
     this.gpuRenderer.requestRender();
@@ -2294,6 +2453,8 @@ export class GpuWatercolorSolver {
     this.touchedChunks.clear();
     this.active = false;
     this.batchActive = false;
+    this.batchAbortedOutside = false;
+    this.batchSelInfo = null;
     this.batchTiles = [];
     if (this.gl) {
       this.gl.disable(this.gl.SCISSOR_TEST);

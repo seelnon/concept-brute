@@ -5,6 +5,7 @@ import {
   paintSmudgeOnChunks as paintBruteSmudgeChunks,
   startSmudgeStroke as startBruteSmudgeStroke
 } from './bruteSmudge.js';
+import { getCachedSelectionBounds, doesBoxIntersectSelection, fillSelectionMaskForRect } from './selection.js';
 
 const TILE_SIZE = 256;
 const SMUDGE_RES = 64;
@@ -83,7 +84,9 @@ let _scratchH = 0;
 let _patchOrig = new Uint8ClampedArray(0);
 let _patchSim = new Float32Array(0);
 let _patchCov = new Float32Array(0);
+let _patchSelMask = new Uint8Array(0);
 const _tmpSample = new Float32Array(SMUDGE_RES * SMUDGE_RES * 4);
+const _tmpSampleMask = new Uint8Array(SMUDGE_RES * SMUDGE_RES);
 
 function ensureEngineSmudgeCanvas(engine) {
   if (!engine.smudgeCanvas) {
@@ -162,6 +165,7 @@ function ensureScratch(w, h) {
     _patchOrig = new Uint8ClampedArray(len * 4);
     _patchSim = new Float32Array(len * 4);
     _patchCov = new Float32Array(len);
+    _patchSelMask = new Uint8Array(len);
   } else if (!_outCtx) {
     _outCtx = _outCanvas.getContext('2d', isMobileDevice ? undefined : { willReadFrequently: true });
     _outImageData = _outCtx.createImageData(_scratchW, _scratchH);
@@ -594,10 +598,10 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
       engine.perfMonitor.markPhase('smudge_step', { stamps: stamps.length, chunks: affectedChunks ? affectedChunks.size : 1, brute: true });
     }
     ensureEngineSmudgeCanvas(engine);
-    paintBruteSmudgeChunks(engine, stamps, affectedChunks, flow, opacity, effectiveTip);
     if (engine.gpuRenderer?.sumiSolver?.stepPassiveSmudge) {
       engine.gpuRenderer.sumiSolver.stepPassiveSmudge(engine, stamps, depositBase, pickupBase, effOpacity);
     }
+    paintBruteSmudgeChunks(engine, stamps, affectedChunks, flow, opacity, effectiveTip);
     return;
   }
 
@@ -619,21 +623,39 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
     }
   }
 
+  const hasSel = !!(engine && engine.activeSelectionPath);
+  const selBounds = hasSel ? getCachedSelectionBounds(engine) : null;
+  if (hasSel && !selBounds) return;
+
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const s of stamps) {
     const sR = Math.max(2, s.size * 0.5);
-    minX = Math.min(minX, s.x - sR);
-    minY = Math.min(minY, s.y - sR);
-    maxX = Math.max(maxX, s.x + sR);
-    maxY = Math.max(maxY, s.y + sR);
+    const sx0 = s.x - sR;
+    const sy0 = s.y - sR;
+    const sx1 = s.x + sR;
+    const sy1 = s.y + sR;
+    if (selBounds && (sx1 <= selBounds.minX || sx0 >= selBounds.maxX || sy1 <= selBounds.minY || sy0 >= selBounds.maxY)) {
+      continue;
+    }
+    minX = Math.min(minX, sx0);
+    minY = Math.min(minY, sy0);
+    maxX = Math.max(maxX, sx1);
+    maxY = Math.max(maxY, sy1);
   }
+  if (!Number.isFinite(minX)) return;
+
   const boxX = Math.floor(minX - 2);
   const boxY = Math.floor(minY - 2);
   const boxW = Math.ceil(maxX + 2) - boxX;
   const boxH = Math.ceil(maxY + 2) - boxY;
   if (boxW <= 0 || boxH <= 0) return;
+  if (hasSel && !doesBoxIntersectSelection(engine, boxX, boxY, boxX + boxW, boxY + boxH, 1)) return;
 
   ensureScratch(boxW, boxH);
+  if (hasSel) {
+    const anyInside = fillSelectionMaskForRect(engine, boxX, boxY, boxW, boxH, _patchSelMask);
+    if (!anyInside) return;
+  }
   readPatch(engine, boxX, boxY, boxW, boxH);
 
   const layerSet = engine.layerSettings ? engine.layerSettings[engine.activeLayer] : null;
@@ -643,6 +665,9 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
 
   for (const s of stamps) {
     const sR = Math.max(2.0, s.size * 0.5);
+    if (selBounds && (s.x + sR <= selBounds.minX || s.x - sR >= selBounds.maxX || s.y + sR <= selBounds.minY || s.y - sR >= selBounds.maxY)) {
+      continue;
+    }
     const invR = 1.0 / sR;
     const locX = s.x - boxX;
     const locY = s.y - boxY;
@@ -654,6 +679,7 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
 
     // 1. Sample pre-deposit patch pixels across the 64x64 brush buffer (fixed O(4096) cost)
     const halfGrid = SMUDGE_MAX * 0.5;
+    let anySampleInSel = !hasSel;
     for (let gy = 0; gy < SMUDGE_RES; gy++) {
       const ny = (gy - halfGrid) / halfGrid;
       const ly = ny * sR;
@@ -662,7 +688,23 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
         const lx = nx * sR;
         const wx = locX + (lx * cosFwd - ly * sinFwd);
         const wy = locY + (lx * sinFwd + ly * cosFwd);
-        samplePatchSimBilinear(boxW, boxH, wx - 0.5, wy - 0.5, (gy * SMUDGE_RES + gx) * 4);
+        const sampleIdx = gy * SMUDGE_RES + gx;
+        const i4 = sampleIdx * 4;
+        if (hasSel) {
+          const ix = Math.round(wx - 0.5);
+          const iy = Math.round(wy - 0.5);
+          const inMask = (ix >= 0 && iy >= 0 && ix < boxW && iy < boxH && _patchSelMask[iy * boxW + ix] === 1) ? 1 : 0;
+          _tmpSampleMask[sampleIdx] = inMask;
+          if (!inMask) {
+            _tmpSample[i4] = 0;
+            _tmpSample[i4 + 1] = 0;
+            _tmpSample[i4 + 2] = 0;
+            _tmpSample[i4 + 3] = 0;
+            continue;
+          }
+          anySampleInSel = true;
+        }
+        samplePatchSimBilinear(boxW, boxH, wx - 0.5, wy - 0.5, i4);
       }
     }
 
@@ -678,6 +720,9 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
         const dy = py + 0.5 - locY;
         const rowOff = py * boxW;
         for (let px = x0; px <= x1; px++) {
+          const si = rowOff + px;
+          if (hasSel && _patchSelMask[si] === 0) continue;
+
           const dx = px + 0.5 - locX;
           const lx = dx * cosInv - dy * sinInv;
           const ly = dx * sinInv + dy * cosInv;
@@ -711,7 +756,6 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
           const bPB = buf[b00 + 2] * bw00 + buf[b10 + 2] * bw10 + buf[b01 + 2] * bw01 + buf[b11 + 2] * bw11;
           const bA = buf[b00 + 3] * bw00 + buf[b10 + 3] * bw10 + buf[b01 + 3] * bw01 + buf[b11 + 3] * bw11;
 
-          const si = rowOff + px;
           const si4 = si * 4;
           const w = depositBase * mask;
           const invW = 1.0 - w;
@@ -766,11 +810,40 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
 
     // 3. Pick up pre-deposit canvas color into carried smudge buffer
     if (!engine.smudgeDirty) {
-      buf.set(_tmpSample);
-      engine.smudgeDirty = true;
-    } else if (pickupBase > 0.001) {
+      if (anySampleInSel) {
+        if (hasSel) {
+          const cix = Math.round(locX - 0.5);
+          const ciy = Math.round(locY - 0.5);
+          const centerIn = (cix >= 0 && ciy >= 0 && cix < boxW && ciy < boxH && _patchSelMask[ciy * boxW + cix] === 1);
+          if (centerIn) {
+            const cOff = (ciy * boxW + cix) * 4;
+            const cr = _patchSim[cOff], cg = _patchSim[cOff + 1], cb = _patchSim[cOff + 2], ca = _patchSim[cOff + 3];
+            for (let i = 0; i < SMUDGE_RES * SMUDGE_RES; i++) {
+              const i4 = i * 4;
+              if (_tmpSampleMask[i]) {
+                buf[i4] = _tmpSample[i4];
+                buf[i4 + 1] = _tmpSample[i4 + 1];
+                buf[i4 + 2] = _tmpSample[i4 + 2];
+                buf[i4 + 3] = _tmpSample[i4 + 3];
+              } else {
+                buf[i4] = cr;
+                buf[i4 + 1] = cg;
+                buf[i4 + 2] = cb;
+                buf[i4 + 3] = ca;
+              }
+            }
+          } else {
+            buf.set(_tmpSample);
+          }
+        } else {
+          buf.set(_tmpSample);
+        }
+        engine.smudgeDirty = true;
+      }
+    } else if (pickupBase > 0.001 && anySampleInSel) {
       const physMix = (engine.physicalColorMix !== false);
       for (let i = 0; i < SMUDGE_RES * SMUDGE_RES; i++) {
+        if (hasSel && _tmpSampleMask[i] === 0) continue;
         const mask = _tipMask[i];
         if (mask <= 0.002) continue;
         const p = pickupBase * (0.25 + 0.75 * mask);
@@ -811,10 +884,10 @@ export function startSmudgeStroke(engine, worldPos) {
     ensureEngineSmudgeCanvas(engine);
     engine.smudgeDirty = false;
     engine.useGpuSmudge = false;
-    startBruteSmudgeStroke(engine, worldPos, effectiveTip);
     if (engine.gpuRenderer?.sumiSolver?.beginPassiveSmudge) {
       engine.gpuRenderer.sumiSolver.beginPassiveSmudge(engine, worldPos, _tipMask, _smudgeTipVersionCounter);
     }
+    startBruteSmudgeStroke(engine, worldPos, effectiveTip);
     return;
   }
 
@@ -847,25 +920,66 @@ export function startSmudgeStroke(engine, worldPos) {
   const boxH = Math.ceil(worldPos.y + sR + 2) - boxY;
   if (boxW <= 0 || boxH <= 0) return;
 
+  const hasSel = !!(engine && engine.activeSelectionPath);
+  if (hasSel && !doesBoxIntersectSelection(engine, boxX, boxY, boxX + boxW, boxY + boxH, 1)) return;
+
   ensureScratch(boxW, boxH);
+  if (hasSel) {
+    const anyInside = fillSelectionMaskForRect(engine, boxX, boxY, boxW, boxH, _patchSelMask);
+    if (!anyInside) return;
+  }
   readPatch(engine, boxX, boxY, boxW, boxH);
 
   const locX = worldPos.x - boxX;
   const locY = worldPos.y - boxY;
   const halfGrid = SMUDGE_MAX * 0.5;
   const buf = engine.smudgeBuf;
+  let anyInsideSample = !hasSel;
   for (let gy = 0; gy < SMUDGE_RES; gy++) {
     const ny = (gy - halfGrid) / halfGrid;
     const wy = locY + ny * sR - 0.5;
     for (let gx = 0; gx < SMUDGE_RES; gx++) {
       const nx = (gx - halfGrid) / halfGrid;
       const wx = locX + nx * sR - 0.5;
-      const i4 = (gy * SMUDGE_RES + gx) * 4;
+      const idx = gy * SMUDGE_RES + gx;
+      const i4 = idx * 4;
+      if (hasSel) {
+        const ix = Math.round(wx);
+        const iy = Math.round(wy);
+        const inMask = (ix >= 0 && iy >= 0 && ix < boxW && iy < boxH && _patchSelMask[iy * boxW + ix] === 1) ? 1 : 0;
+        _tmpSampleMask[idx] = inMask;
+        if (!inMask) {
+          buf[i4] = 0;
+          buf[i4 + 1] = 0;
+          buf[i4 + 2] = 0;
+          buf[i4 + 3] = 0;
+          continue;
+        }
+        anyInsideSample = true;
+      }
       samplePatchSimBilinear(boxW, boxH, wx, wy, i4);
       buf[i4] = _tmpSample[i4];
       buf[i4 + 1] = _tmpSample[i4 + 1];
       buf[i4 + 2] = _tmpSample[i4 + 2];
       buf[i4 + 3] = _tmpSample[i4 + 3];
+    }
+  }
+  if (!anyInsideSample) return;
+  if (hasSel) {
+    const cix = Math.round(locX - 0.5);
+    const ciy = Math.round(locY - 0.5);
+    if (cix >= 0 && ciy >= 0 && cix < boxW && ciy < boxH && _patchSelMask[ciy * boxW + cix] === 1) {
+      const cOff = (ciy * boxW + cix) * 4;
+      const cr = _patchSim[cOff], cg = _patchSim[cOff + 1], cb = _patchSim[cOff + 2], ca = _patchSim[cOff + 3];
+      for (let i = 0; i < SMUDGE_RES * SMUDGE_RES; i++) {
+        if (!_tmpSampleMask[i]) {
+          const i4 = i * 4;
+          buf[i4] = cr;
+          buf[i4 + 1] = cg;
+          buf[i4 + 2] = cb;
+          buf[i4 + 3] = ca;
+        }
+      }
     }
   }
   engine.smudgeDirty = true;
@@ -934,5 +1048,6 @@ export function flushSmudgeCaches(engine = null) {
   _patchOrig = new Uint8ClampedArray(0);
   _patchSim = new Float32Array(0);
   _patchCov = new Float32Array(0);
+  _patchSelMask = new Uint8Array(0);
 }
 

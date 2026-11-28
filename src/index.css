@@ -91,6 +91,7 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
 .inset-0 { top: 0; left: 0; right: 0; bottom: 0; }
 .pointer-events-none { pointer-events: none; }
 .z-100 { z-index: 100 !important; }
+.selection-ui-layer { z-index: 25; }
 
 #top-bar, #top-bar-ref {
     height: 48px;
@@ -2299,6 +2300,18 @@ textarea::-moz-selection,
     position: absolute;
     inset: 0;
     pointer-events: none;
+    overflow: visible;
+    z-index: 26;
+}
+
+.gizmo-skew-cage {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: visible;
+    z-index: 25;
 }
 
 .selection-overlay-gpu.gizmo-rotate-hover {
@@ -2310,9 +2323,9 @@ textarea::-moz-selection,
     background: #ffffff;
     border: 2px solid #000000;
     box-shadow: 0 0 0 1px #ffffff;
-    transform: translate(-50%, -50%);
+    transform: translate(-50%, -50%) rotate(var(--gizmo-rot, 0deg)) scale(var(--gizmo-scale, 1));
     pointer-events: none;
-    z-index: 118;
+    z-index: 27;
 }
 
 .gizmo-handle-corner {
@@ -2332,12 +2345,69 @@ textarea::-moz-selection,
 
 .gizmo-handle.active-handle {
     background: #ffff00;
-    transform: translate(-50%, -50%) scale(1.2);
+    --gizmo-scale: 1.2;
 }
 
 .gizmo-handle.alt-handle {
     background: #00ffff;
-    transform: translate(-50%, -50%) scale(1.2);
+    --gizmo-scale: 1.2;
+}
+
+.gizmo-handle.skew-handle {
+    border-color: #000000;
+    background: #ffffff;
+}
+
+.gizmo-handle.skew-handle.alt-handle {
+    background: #00ffff;
+    --gizmo-scale: 1.2;
+}
+
+.lasso-mod-badge {
+    position: absolute;
+    left: 100%;
+    top: -6px;
+    margin-left: 5px;
+    padding: 1px 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 9px;
+    font-weight: 900;
+    line-height: 1.1;
+    color: #000000;
+    background: #ffffff;
+    border: 1.5px solid #000000;
+    box-shadow: 1.5px 1.5px 0 0 #000000;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+.lasso-mod-badge.lasso-mod-add {
+    background: #10b981;
+    color: #000000;
+    font-size: 11px;
+    padding: 0 4px;
+}
+
+.lasso-mod-badge.lasso-mod-sub {
+    background: #ef4444;
+    color: #ffffff;
+    font-size: 11px;
+    padding: 0 4px;
+}
+
+.lasso-mod-badge.lasso-mod-move {
+    background: #ffff00;
+    color: #000000;
+}
+
+.lasso-mod-badge.lasso-mod-wand {
+    background: #3b82f6;
+    color: #ffffff;
+}
+
+.lasso-mod-badge.lasso-mod-color {
+    background: #a855f7;
+    color: #ffffff;
 }
 
 .gizmo-pivot {

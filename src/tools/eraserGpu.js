@@ -12,6 +12,7 @@
  */
 
 import { backupChunkLayer } from '../engine/backupPool.js';
+import { getCachedSelectionBounds } from './selection.js';
 
 const TILE_SIZE = 256;
 const WORK_SIZE = 1024;
@@ -65,6 +66,7 @@ layout(location = 2) in vec4 a_inst1; // [cosA, sinA, gain, unused]
 uniform vec4 u_dstRect; // [workX, workY, WORK_SIZE, WORK_SIZE]
 
 out vec2 v_uv;
+out vec2 v_worldPos;
 out float v_gain;
 
 void main() {
@@ -78,6 +80,7 @@ void main() {
     local.x * cosA - local.y * sinA,
     local.x * sinA + local.y * cosA
   );
+  v_worldPos = worldPos;
   vec2 norm = (worldPos - u_dstRect.xy) / u_dstRect.zw;
   gl_Position = vec4(norm * 2.0 - 1.0, 0.0, 1.0);
 }
@@ -86,14 +89,23 @@ void main() {
 const STAMP_FS = `#version 300 es
 precision highp float;
 in vec2 v_uv;
+in vec2 v_worldPos;
 in float v_gain;
 
 uniform sampler2D u_tip;
 uniform int u_hasTip;
+uniform int u_hasSelMask;
+uniform sampler2D u_selMask;
+uniform vec4 u_selMaskRect;
 
 out vec4 outMask;
 
 void main() {
+  if (u_hasSelMask == 1) {
+    vec2 mUv = (v_worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
+    if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0) discard;
+    if (texture(u_selMask, mUv).a < 0.5) discard;
+  }
   float tipA = (u_hasTip == 1) ? texture(u_tip, v_uv).a : 1.0;
   float targetA = clamp(tipA * v_gain, 0.0, 1.0);
   if (targetA <= 0.001) discard;
@@ -297,7 +309,10 @@ export class GpuEraserSolver {
     this.stampLocs = {
       u_dstRect: gl.getUniformLocation(this.progStamp, 'u_dstRect'),
       u_tip: gl.getUniformLocation(this.progStamp, 'u_tip'),
-      u_hasTip: gl.getUniformLocation(this.progStamp, 'u_hasTip')
+      u_hasTip: gl.getUniformLocation(this.progStamp, 'u_hasTip'),
+      u_hasSelMask: gl.getUniformLocation(this.progStamp, 'u_hasSelMask'),
+      u_selMask: gl.getUniformLocation(this.progStamp, 'u_selMask'),
+      u_selMaskRect: gl.getUniformLocation(this.progStamp, 'u_selMaskRect')
     };
     this.compLocs = {
       u_orig: gl.getUniformLocation(this.progComposite, 'u_orig'),
@@ -401,6 +416,12 @@ export class GpuEraserSolver {
     gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
     gl.uniform1i(this.stampLocs.u_tip, 0);
     gl.uniform1i(this.stampLocs.u_hasTip, 1);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+    gl.uniform1i(this.stampLocs.u_selMask, 1);
+    gl.uniform1i(this.stampLocs.u_hasSelMask, 0);
+    gl.uniform4f(this.stampLocs.u_selMaskRect, 0, 0, 1, 1);
+    gl.activeTexture(gl.TEXTURE0);
 
     gl.bindVertexArray(this.stampVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);
@@ -791,6 +812,11 @@ export class GpuEraserSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxX) + 2 - workX));
     const boxH = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxY) + 2 - workY));
 
+    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+      ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
+      : { mode: 'none', tex: null, rect: null };
+    if (selInfo.mode === 'allOutside') return;
+
     const tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH);
     if (!tiles) return;
 
@@ -832,6 +858,19 @@ export class GpuEraserSolver {
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
       gl.uniform1i(this.stampLocs.u_tip, 0);
       gl.uniform1i(this.stampLocs.u_hasTip, hasTip ? 1 : 0);
+      gl.activeTexture(gl.TEXTURE1);
+      if (selInfo.mode === 'mask' && selInfo.tex) {
+        gl.bindTexture(gl.TEXTURE_2D, selInfo.tex);
+        gl.uniform1i(this.stampLocs.u_selMask, 1);
+        gl.uniform1i(this.stampLocs.u_hasSelMask, 1);
+        gl.uniform4f(this.stampLocs.u_selMaskRect, selInfo.rect[0], selInfo.rect[1], selInfo.rect[2], selInfo.rect[3]);
+      } else {
+        gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+        gl.uniform1i(this.stampLocs.u_selMask, 1);
+        gl.uniform1i(this.stampLocs.u_hasSelMask, 0);
+        gl.uniform4f(this.stampLocs.u_selMaskRect, 0, 0, 1, 1);
+      }
+      gl.activeTexture(gl.TEXTURE0);
 
       gl.bindVertexArray(this.stampVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);
@@ -876,6 +915,9 @@ export class GpuEraserSolver {
   stepStamps(engine, stamps, flow, brushOpacity, tipCanvas = null, tipKey = null) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !stamps || stamps.length === 0) return;
 
+    const selBounds = engine.activeSelectionPath ? getCachedSelectionBounds(engine) : null;
+    if (engine.activeSelectionPath && !selBounds) return;
+
     this.lastBrushOpacity = Math.max(0.0, Math.min(1.0, brushOpacity));
     const hasTip = !!(tipCanvas && (tipCanvas.width || tipCanvas.naturalWidth || 0) > 0);
     if (hasTip) {
@@ -883,21 +925,42 @@ export class GpuEraserSolver {
     }
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const activeStamps = selBounds ? [] : stamps;
     for (let i = 0; i < stamps.length; i++) {
       const s = stamps[i];
       const sR = Math.max(1.0, s.size * 0.5);
       const boundR = Math.ceil(sR * (s.angle ? 1.42 : 1.02)) + 4;
-      if (s.x - boundR < minX) minX = s.x - boundR;
-      if (s.y - boundR < minY) minY = s.y - boundR;
-      if (s.x + boundR > maxX) maxX = s.x + boundR;
-      if (s.y + boundR > maxY) maxY = s.y + boundR;
+      const sx0 = s.x - boundR;
+      const sy0 = s.y - boundR;
+      const sx1 = s.x + boundR;
+      const sy1 = s.y + boundR;
+      if (selBounds) {
+        if (sx1 <= selBounds.minX || sx0 >= selBounds.maxX || sy1 <= selBounds.minY || sy0 >= selBounds.maxY) {
+          continue;
+        }
+        activeStamps.push(s);
+      }
+      if (sx0 < minX) minX = sx0;
+      if (sy0 < minY) minY = sy0;
+      if (sx1 > maxX) maxX = sx1;
+      if (sy1 > maxY) maxY = sy1;
+    }
+
+    if (activeStamps.length === 0 || minX >= maxX || minY >= maxY) return;
+
+    if (selBounds) {
+      minX = Math.max(minX, Math.floor(selBounds.minX) - 2);
+      minY = Math.max(minY, Math.floor(selBounds.minY) - 2);
+      maxX = Math.min(maxX, Math.ceil(selBounds.maxX) + 2);
+      maxY = Math.min(maxY, Math.ceil(selBounds.maxY) + 2);
+      if (minX >= maxX || minY >= maxY) return;
     }
 
     const totalW = Math.ceil(maxX) - Math.floor(minX) + 6;
     const totalH = Math.ceil(maxY) - Math.floor(minY) + 6;
 
     if (totalW <= WORK_SIZE && totalH <= WORK_SIZE) {
-      this._runBatch(engine, stamps, minX, minY, maxX, maxY, flow, this.lastBrushOpacity, hasTip);
+      this._runBatch(engine, activeStamps, minX, minY, maxX, maxY, flow, this.lastBrushOpacity, hasTip);
     } else {
       // Tile arbitrarily huge brush sizes or fast flicks into WORK_SIZE blocks cleanly
       const xStart = Math.floor(minX);
@@ -911,8 +974,8 @@ export class GpuEraserSolver {
         for (let wx = xStart; wx < xEnd; wx += stepSpan) {
           const wx2 = Math.min(xEnd, wx + stepSpan);
           const sub = [];
-          for (let i = 0; i < stamps.length; i++) {
-            const s = stamps[i];
+          for (let i = 0; i < activeStamps.length; i++) {
+            const s = activeStamps[i];
             const sR = Math.max(1.0, s.size * 0.5);
             const boundR = Math.ceil(sR * (s.angle ? 1.42 : 1.02)) + 4;
             if (s.x + boundR >= wx && s.x - boundR <= wx2 &&
@@ -935,7 +998,7 @@ export class GpuEraserSolver {
 
     const gl = this.gl;
     const layer = engine.activeLayer;
-    const keepExistingGpuTex = !engine.activeSelectionPath && (!engine.isStatic || (engine.dpiScale || 1) <= 1);
+    const keepExistingGpuTex = (!engine.isStatic || (engine.dpiScale || 1) <= 1);
 
     if (!this._commitCanvas) {
       this._commitCanvas = document.createElement('canvas');

@@ -1061,8 +1061,9 @@
                   <div class="settings-group" id="group-brush-spacing">
                      <div style="display: flex; justify-content: space-between; align-items: center;">
                          <label class="settings-label">BRUSH SPACING</label>
+                         <span id="brush-spacing-val" style="font-size: 9px; font-weight: 900;">5.0%</span>
                      </div>
-                     <input type="range" id="settings-brush-spacing" min="0.01" max="0.5" step="0.01" value="0.05" class="brutal-range" style="width: 100%;">
+                     <input type="range" id="settings-brush-spacing" min="0.002" max="0.5" step="0.002" value="0.05" class="brutal-range" style="width: 100%;">
                   </div>
                   <div class="settings-group" id="group-sumi-pressure-gate" style="display: none;">
                      <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -1416,6 +1417,47 @@
                             <input type="checkbox" id="adv-sumi-pause-paint" class="settings-input-check">
                             <span class="checkbox-custom"></span>
                          </div>
+                      </div>
+                   </div>
+                </div>
+              </div>
+
+              <!-- DRY MEDIA BRUSH CATEGORY -->
+              <div class="settings-category" id="cat-dry-media" style="display: none;">
+                <div class="category-header">DRY MEDIA // CHALK·WAX</div>
+                <div class="category-content">
+                   <div class="settings-group">
+                      <div style="display: flex; justify-content: space-between; align-items: center;">
+                          <label class="settings-label">PRESSURE GATE</label>
+                          <span id="adv-dry-pressure-gate-val" style="font-size: 9px; font-weight: 900;">22%</span>
+                      </div>
+                      <input type="range" id="adv-dry-pressure-gate" min="0" max="100" step="1" value="22" class="brutal-range" style="width: 100%;">
+                   </div>
+                   <div class="settings-group">
+                      <div class="settings-row" style="margin-bottom: 6px;">
+                         <label class="settings-label">FOLLOW STROKE ANGLE</label>
+                         <div class="checkbox-wrapper">
+                            <input type="checkbox" id="adv-dry-follow-stroke" class="settings-input-check">
+                            <span class="checkbox-custom"></span>
+                         </div>
+                      </div>
+                      <div style="display: flex; justify-content: space-between; align-items: center;">
+                          <label class="settings-label">TIP ANGLE OFFSET</label>
+                          <span id="adv-dry-tip-angle-val" style="font-size: 9px; font-weight: 900;">0°</span>
+                      </div>
+                      <input type="range" id="adv-dry-tip-angle" min="-180" max="180" step="5" value="0" class="brutal-range" style="width: 100%;">
+                   </div>
+                   <div class="settings-group">
+                      <div class="settings-row" style="margin-bottom: 6px;">
+                         <label class="settings-label" title="Collide dry media with geometric surface heightmap or underlying paint height">HEIGHTMAP COLLISION</label>
+                         <div class="checkbox-wrapper">
+                            <input type="checkbox" id="adv-dry-use-heightmap" class="settings-input-check">
+                            <span class="checkbox-custom"></span>
+                         </div>
+                      </div>
+                      <div class="settings-row">
+                         <label class="settings-label">HEIGHT SOURCE</label>
+                         <button id="adv-dry-height-source" class="brutal-btn" style="font-size: 8px; height: 20px; padding: 0 8px;">SURFACE</button>
                       </div>
                    </div>
                 </div>
@@ -2216,8 +2258,8 @@
         <button id="btn-sumi-collapse" class="panel-toggle" style="background: none; border: none; color: white; cursor: pointer; font-weight: bold;">_</button>
       </div>
       <div id="sumi-content" class="panel-content" style="padding: 8px; display: flex; flex-direction: column; gap: 6px;">
-        <!-- SUBTOOL MODES -->
-        <div style="display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;">
+        <!-- SUBTOOL MODES (WET SUMI-E) -->
+        <div id="sumi-wet-subtools" style="display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;">
           <button id="btn-sumi-mode-draw" class="brutal-btn active-btn" title="DRAW INK (Shift+1)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0;">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"><path d="M18 3l3 3-9.5 9.5-3.5.5.5-3.5L18 3z"/><path d="M7.5 16.5c-2 .5-3.5 2-4 4 2-.5 3.5-1.5 4.5-3.5"/></svg>
           </button>
@@ -2235,7 +2277,26 @@
           </button>
         </div>
 
-        <!-- LIVE BRISTLE TUFT CROSS-SECTION + DIP/DRY CONTROLS -->
+        <!-- SUBTOOL MODES (DRY MEDIA: CHARCOAL, GRAPHITE, WAX, DRY SMUDGE, DRY ERASER) -->
+        <div id="sumi-dry-subtools" style="display: none; grid-template-columns: repeat(5, 1fr); gap: 4px;">
+          <button id="btn-dry-mode-charcoal" class="brutal-btn active-btn" title="CHARCOAL DRAW (Shift+1)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter"><path d="M15.5 3.5l5 5-10.5 10.5-6 1.5 1.5-6L15.5 3.5z"/><path d="M13 6l5 5"/><path d="M5 17.5l1.5 1.5"/></svg>
+          </button>
+          <button id="btn-dry-mode-graphite" class="brutal-btn" title="GRAPHITE PENCIL DRAW (Shift+2)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="miter"><path d="M17.5 3.5l3 3-11 11-5 1.5 1.5-5 11.5-10.5z"/><path d="M15 6l3 3"/><path d="M4.5 19l2-2"/><circle cx="12" cy="12" r="0.8" fill="currentColor"/></svg>
+          </button>
+          <button id="btn-dry-mode-wax" class="brutal-btn" title="WAX CRAYON DRAW (Shift+3)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter"><path d="M14 4l6 6-9.5 9.5L4 20l.5-6.5L14 4z"/><path d="M11.5 6.5l6 6"/><path d="M8.5 9.5l6 6"/><path d="M6.5 15.5l2 2"/></svg>
+          </button>
+          <button id="btn-dry-mode-smudge" class="brutal-btn" title="DRY SMUDGE STUMP (Shift+4)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4l4 4-9.5 9.5-5.5 1.5 1.5-5.5L16 4z"/><path d="M4 20c3.5 0 5.5-1.2 8-1.2s4.2 1.2 7.5 1.2"/></svg>
+          </button>
+          <button id="btn-dry-mode-eraser" class="brutal-btn" title="DRY ERASER (Shift+5)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"><path d="m7 20-4-4 9.5-9.5a2 2 0 0 1 2.8 0l4.2 4.2a2 2 0 0 1 0 2.8L12.5 20H7z"/><path d="M21 20H7"/><path d="m8.5 11.5 5 5"/></svg>
+          </button>
+        </div>
+
+        <!-- LIVE BRISTLE TUFT CROSS-SECTION + DIP/DRY TOGGLE -->
         <div style="display: flex; gap: 6px; align-items: stretch; border: 1px solid black; padding: 4px; background: white;">
           <canvas id="sumi-bristle-preview" width="80" height="80" style="width: 64px; height: 64px; border: 1px solid black; flex-shrink: 0; background: #f8f7f2;"></canvas>
           <div style="flex: 1; display: flex; flex-direction: column; justify-content: space-between; gap: 3px; min-width: 0;">
@@ -2243,84 +2304,240 @@
             <button id="btn-sumi-auto-redip" class="brutal-btn active-btn" style="font-size: 7px; height: 18px; padding: 0 4px;">AUTO DIP</button>
             <div style="display: flex; gap: 3px;">
               <button id="btn-sumi-redip" class="brutal-btn" style="flex: 1; font-size: 7px; height: 18px; padding: 0 2px;">RE-DIP</button>
-              <button id="btn-sumi-dry-now" class="brutal-btn" style="flex: 1; font-size: 7px; height: 18px; padding: 0 2px;">DRY</button>
+              <button id="btn-sumi-dry-now" class="brutal-btn" title="Flip tool between Wet Sumi-e Ink and Dry Media (Shift+D)" style="flex: 1; font-size: 7px; height: 18px; padding: 0 2px;">DRY</button>
             </div>
           </div>
         </div>
 
-        <!-- INK CONCENTRATION -->
-        <div class="slider-container">
-          <div class="slider-header">
-            <label id="label-sumi-ink" class="slider-label" style="font-size: 8px;">INK CONCENTRATION</label>
-            <span id="val-sumi-ink" class="slider-value" style="font-size: 8px; font-weight: bold;">78%</span>
+        <!-- DRY MEDIA CONTROLS (SHOWN WHEN DRY TOGGLE IS ON) -->
+        <div id="sumi-dry-controls" style="display: none; flex-direction: column; gap: 6px;">
+          <!-- ANGULAR TUFT CROSS-SECTION SHAPE -->
+          <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;">
+            <button id="btn-dry-shape-square" class="brutal-btn" title="Square / Chisel Fragment Cross-Section" style="font-size: 7px; height: 18px; padding: 0 2px;">SQUARE</button>
+            <button id="btn-dry-shape-triangle" class="brutal-btn" title="Triangular / Wedge Edge Cross-Section" style="font-size: 7px; height: 18px; padding: 0 2px;">TRIANGLE</button>
+            <button id="btn-dry-shape-mix" class="brutal-btn active-btn" title="Mixed Square &amp; Triangle Fragments" style="font-size: 7px; height: 18px; padding: 0 2px;">MIX</button>
           </div>
-          <input type="range" id="slider-sumi-ink" min="0" max="100" value="78" class="brutal-range">
+
+          <!-- SOFTNESS (8H <-> 8B) -->
+          <div class="slider-container" title="Hardness / Softness: low = hard (8H: thin liny marks, hard to break, light), high = soft (8B: breaks easily, dark rich marks)">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">SOFTNESS (8H ↔ 8B)</label>
+              <span id="val-dry-load" class="slider-value" style="font-size: 8px; font-weight: bold;">82%</span>
+            </div>
+            <input type="range" id="slider-dry-load" min="0" max="100" value="82" class="brutal-range">
+          </div>
+
+          <!-- CHARCOAL <-> WAX -->
+          <div class="slider-container" title="0% = Dry Charcoal/Chalk (deep carbon tooth &amp; dusty), 45% = Graphite/Pastel, 100% = Wax Crayon (pressure valley-crushing)">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">CHARCOAL ↔ WAX</label>
+              <span id="val-dry-wax" class="slider-value" style="font-size: 8px; font-weight: bold;">6%</span>
+            </div>
+            <input type="range" id="slider-dry-wax" min="0" max="100" value="6" class="brutal-range">
+          </div>
+
+          <!-- TOOTH THRESHOLD -->
+          <div class="slider-container" title="Paper peak-catching range (0% = light crisp catch, 100% = full heavy catch; probabilistic with paper grain)">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">TOOTH CATCH</label>
+              <span id="val-dry-tooth" class="slider-value" style="font-size: 8px; font-weight: bold;">14%</span>
+            </div>
+            <input type="range" id="slider-dry-tooth" min="0" max="100" value="14" class="brutal-range">
+          </div>
+
+          <!-- TIP WEAR -->
+          <div class="slider-container" title="Rate at which sharp angular edges flatten &amp; widen from abrasion">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">TIP WEAR</label>
+              <span id="val-dry-wear" class="slider-value" style="font-size: 8px; font-weight: bold;">44%</span>
+            </div>
+            <input type="range" id="slider-dry-wear" min="0" max="100" value="44" class="brutal-range">
+          </div>
+
+          <!-- DUST CHIPPING -->
+          <div class="slider-container" title="Brittle charcoal &amp; chalk dust shards chipped into neighboring valleys (scales with tooth catch &amp; softness)">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">DUST CHIPPING</label>
+              <span id="val-dry-chip" class="slider-value" style="font-size: 8px; font-weight: bold;">64%</span>
+            </div>
+            <input type="range" id="slider-dry-chip" min="0" max="100" value="64" class="brutal-range">
+          </div>
+
+          <!-- KNOCK-AWAY DISPLACEMENT -->
+          <div class="slider-container" title="Knocks fractured dust outward &amp; off paper peaks (scales up with faster stroke speed)">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">KNOCK-AWAY</label>
+              <span id="val-dry-knock" class="slider-value" style="font-size: 8px; font-weight: bold;">32%</span>
+            </div>
+            <input type="range" id="slider-dry-knock" min="0" max="100" value="32" class="brutal-range">
+          </div>
+
+          <!-- DRY SMUDGE / BURNISH -->
+          <div class="slider-container" title="Smears caught pigment &amp; dust cleanly along stroke direction into valleys">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">DRY SMUDGE</label>
+              <span id="val-dry-smudge" class="slider-value" style="font-size: 8px; font-weight: bold;">38%</span>
+            </div>
+            <input type="range" id="slider-dry-smudge" min="0" max="100" value="38" class="brutal-range">
+          </div>
         </div>
 
-        <!-- WATER CHARGE -->
-        <div class="slider-container">
-          <div class="slider-header">
-            <label id="label-sumi-water" class="slider-label" style="font-size: 8px;">WATER CHARGE</label>
-            <span id="val-sumi-water" class="slider-value" style="font-size: 8px; font-weight: bold;">65%</span>
+        <!-- WET SUMI-E INK CONTROLS -->
+        <div id="sumi-wet-controls" style="display: flex; flex-direction: column; gap: 6px;">
+          <!-- INK CONCENTRATION -->
+          <div class="slider-container">
+            <div class="slider-header">
+              <label id="label-sumi-ink" class="slider-label" style="font-size: 8px;">INK CONCENTRATION</label>
+              <span id="val-sumi-ink" class="slider-value" style="font-size: 8px; font-weight: bold;">78%</span>
+            </div>
+            <input type="range" id="slider-sumi-ink" min="0" max="100" value="78" class="brutal-range">
           </div>
-          <input type="range" id="slider-sumi-water" min="0" max="100" value="65" class="brutal-range">
+
+          <!-- WATER CHARGE -->
+          <div class="slider-container">
+            <div class="slider-header">
+              <label id="label-sumi-water" class="slider-label" style="font-size: 8px;">WATER CHARGE</label>
+              <span id="val-sumi-water" class="slider-value" style="font-size: 8px; font-weight: bold;">65%</span>
+            </div>
+            <input type="range" id="slider-sumi-water" min="0" max="100" value="65" class="brutal-range">
+          </div>
+
+          <!-- PAPER BLEED -->
+          <div class="slider-container" title="0% = full paper resistance &amp; friction, 50% = natural canvas properties, 100% = ~2x bleed bypassing canvas sizing">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">PAPER BLEED</label>
+              <span id="val-sumi-bleed" class="slider-value" style="font-size: 8px; font-weight: bold;">50%</span>
+            </div>
+            <input type="range" id="slider-sumi-bleed" min="0" max="100" value="50" class="brutal-range">
+          </div>
         </div>
 
-        <!-- PAPER BLEED -->
-        <div class="slider-container" title="0% = full paper resistance &amp; friction, 50% = natural canvas properties, 100% = ~2x bleed bypassing canvas sizing">
-          <div class="slider-header">
-            <label class="slider-label" style="font-size: 8px;">PAPER BLEED</label>
-            <span id="val-sumi-bleed" class="slider-value" style="font-size: 8px; font-weight: bold;">50%</span>
-          </div>
-          <input type="range" id="slider-sumi-bleed" min="0" max="100" value="50" class="brutal-range">
-        </div>
-
-        <!-- SURFACE HEIGHTMAP COLLISION & SOURCE -->
+        <!-- SHARED SURFACE HEIGHTMAP COLLISION & SOURCE -->
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
-          <label for="chk-sumi-use-heightmap" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Collide sumi ink with geometric heightmap (fibers &amp; pores stay always on)">HEIGHTMAP</label>
+          <label for="chk-sumi-use-heightmap" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Collide ink or dry media with geometric heightmap">HEIGHTMAP</label>
           <div style="display: flex; align-items: center; gap: 4px;">
             <button id="btn-sumi-height-source" class="brutal-btn" style="font-size: 7px; height: 17px; padding: 0 5px;" title="Toggle heightmap source: Surface texture vs Active layer paint">SURFACE</button>
             <input type="checkbox" id="chk-sumi-use-heightmap" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
           </div>
         </div>
 
-        <!-- PHYSICAL PIGMENT MIXING CHECKBOX -->
+        <!-- SHARED PHYSICAL PIGMENT MIXING CHECKBOX -->
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
           <label for="chk-sumi-physical-mix" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;">PHYSICAL PIGMENT (Y+B=G)</label>
           <input type="checkbox" id="chk-sumi-physical-mix" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
         </div>
 
-        <!-- SOLVER RESOLUTION & PRECISION PRESETS -->
-        <div style="display: flex; flex-direction: column; gap: 3px; border: 1px solid black; padding: 4px 6px; background: white;">
-          <div style="display: flex; justify-content: space-between; align-items: center;">
-            <span style="font-size: 7px; font-weight: 900; letter-spacing: 0.03em;">SOLVER RES</span>
-            <span id="val-sumi-quality" style="font-size: 7px; font-weight: 900;">FULL 1:1</span>
+        <!-- WET SOLVER SETTINGS (HIDDEN IN DRY MODE) -->
+        <div id="sumi-wet-solver-box" style="display: flex; flex-direction: column; gap: 6px;">
+          <!-- SOLVER RESOLUTION & PRECISION PRESETS -->
+          <div style="display: flex; flex-direction: column; gap: 3px; border: 1px solid black; padding: 4px 6px; background: white;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+              <span style="font-size: 7px; font-weight: 900; letter-spacing: 0.03em;">SOLVER RES</span>
+              <span id="val-sumi-quality" style="font-size: 7px; font-weight: 900;">FULL 1:1</span>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;">
+              <button id="btn-sumi-q-1" class="brutal-btn" title="FAST: 1/2x texel resolution, 4 Jacobi passes (best for wide 30% zoom)" style="font-size: 7px; height: 18px; padding: 0 2px;">FAST 1/2</button>
+              <button id="btn-sumi-q-2" class="brutal-btn" title="CRISP: 3/4x texel resolution, 6 Jacobi passes (fast &amp; sharp)" style="font-size: 7px; height: 18px; padding: 0 2px;">CRISP 3/4</button>
+              <button id="btn-sumi-q-3" class="brutal-btn active-btn" title="FULL: 1:1 native texel resolution, 8 Jacobi passes" style="font-size: 7px; height: 18px; padding: 0 2px;">FULL 1:1</button>
+            </div>
           </div>
+
+          <!-- PAUSE SIMULATION WHILE PAINTING -->
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
+            <label for="chk-sumi-pause-paint" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Pause fluid simulation while dragging so strokes feel like a fast brush, then settle after pen lift">PAUSE SIM ON STROKE</label>
+            <input type="checkbox" id="chk-sumi-pause-paint" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+          </div>
+
+          <!-- ACTIVE SOLVERS STATUS & WATER STOP HINT -->
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 4px 6px; background: #f4f4f4; font-size: 7px; font-weight: 900; letter-spacing: 0.03em;">
+            <span>ACTIVE SOLVERS: <span id="val-sumi-active-solvers">0</span></span>
+            <span style="opacity: 0.72;">SHIFT+S: STOP WATER</span>
+          </div>
+
+          <!-- PERFORMANCE KILL SWITCHES -->
+          <div style="display: flex; flex-direction: column; gap: 4px; border-top: 2px solid black; padding-top: 6px; margin-top: 2px;">
+            <div style="display: flex; gap: 4px;">
+              <button id="btn-sumi-stop" class="brutal-btn" title="Full-dry all wet ink and halt water simulation immediately (Shift+S)" style="flex: 1; font-size: 8px; font-weight: 900; height: 22px; background: black; color: white; padding: 0 4px;">STOP</button>
+              <button id="btn-sumi-clear-pores" class="brutal-btn" title="Flush visible ink, full-dry, and purge all background fiber/albedo/pore layers from memory" style="flex: 1; font-size: 8px; font-weight: 900; height: 22px; padding: 0 4px;">CLEAR PORES</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SELECTION / TRAFARET FLOATING PANEL -->
+    <div id="panel-selection" class="ui-panel hidden" style="width: 212px; left: 20px; top: 120px; z-index: 10002;">
+      <div id="handle-selection" class="panel-handle" style="cursor: move; display: flex; justify-content: space-between; align-items: center; background: black; color: white; padding: 4px 8px;">
+        <span class="panel-title" style="font-size: 10px; font-weight: 900;">SELECTION / STENCIL</span>
+        <button id="btn-selection-collapse" class="panel-toggle" style="background: none; border: none; color: white; cursor: pointer; font-weight: bold;">_</button>
+      </div>
+      <div id="selection-content" class="panel-content" style="padding: 8px; display: flex; flex-direction: column; gap: 6px;">
+        <!-- SUBTOOL MODES -->
+        <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px;">
+          <button id="btn-sel-sub-lasso" class="brutal-btn active-btn" title="Freehand Lasso (Shift: +Add, Alt: -Sub, Ctrl+Drag: Move)" style="font-size: 7.5px; height: 22px; padding: 0 2px;">LASSO</button>
+          <button id="btn-sel-sub-shape" class="brutal-btn" title="Geometric Shape Selection" style="font-size: 7.5px; height: 22px; padding: 0 2px;">SHAPE</button>
+          <button id="btn-sel-sub-wand" class="brutal-btn" title="Magic Wand Flood Selection" style="font-size: 7.5px; height: 22px; padding: 0 2px;">WAND</button>
+          <button id="btn-sel-sub-color" class="brutal-btn" title="Select by Color Range" style="font-size: 7.5px; height: 22px; padding: 0 2px;">COLOR</button>
+        </div>
+
+        <!-- SHAPE SUB-OPTIONS -->
+        <div id="sel-group-shape" style="display: none; flex-direction: column; gap: 4px; border: 1px solid black; padding: 5px; background: white;">
+          <div style="font-size: 7.5px; font-weight: 900; letter-spacing: 0.04em;">GEOMETRY (SHIFT: 1:1)</div>
           <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;">
-            <button id="btn-sumi-q-1" class="brutal-btn" title="FAST: 1/2x texel resolution, 4 Jacobi passes (best for wide 30% zoom)" style="font-size: 7px; height: 18px; padding: 0 2px;">FAST 1/2</button>
-            <button id="btn-sumi-q-2" class="brutal-btn" title="CRISP: 3/4x texel resolution, 6 Jacobi passes (fast &amp; sharp)" style="font-size: 7px; height: 18px; padding: 0 2px;">CRISP 3/4</button>
-            <button id="btn-sumi-q-3" class="brutal-btn active-btn" title="FULL: 1:1 native texel resolution, 8 Jacobi passes" style="font-size: 7px; height: 18px; padding: 0 2px;">FULL 1:1</button>
+            <button id="btn-sel-shape-rect" class="brutal-btn active-btn" style="font-size: 7.5px; height: 20px; padding: 0 2px;">RECT</button>
+            <button id="btn-sel-shape-ellipse" class="brutal-btn" style="font-size: 7.5px; height: 20px; padding: 0 2px;">ELLIPSE</button>
+            <button id="btn-sel-shape-tri" class="brutal-btn" style="font-size: 7.5px; height: 20px; padding: 0 2px;">TRI</button>
           </div>
         </div>
 
-        <!-- PAUSE SIMULATION WHILE PAINTING -->
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
-          <label for="chk-sumi-pause-paint" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Pause fluid simulation while dragging so strokes feel like a fast brush, then settle after pen lift">PAUSE SIM ON STROKE</label>
-          <input type="checkbox" id="chk-sumi-pause-paint" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
-        </div>
-
-        <!-- ACTIVE SOLVERS STATUS & WATER STOP HINT -->
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 4px 6px; background: #f4f4f4; font-size: 7px; font-weight: 900; letter-spacing: 0.03em;">
-          <span>ACTIVE SOLVERS: <span id="val-sumi-active-solvers">0</span></span>
-          <span style="opacity: 0.72;">SHIFT+S: STOP WATER</span>
-        </div>
-
-        <!-- PERFORMANCE KILL SWITCHES -->
-        <div style="display: flex; flex-direction: column; gap: 4px; border-top: 2px solid black; padding-top: 6px; margin-top: 2px;">
-          <div style="display: flex; gap: 4px;">
-            <button id="btn-sumi-stop" class="brutal-btn" title="Full-dry all wet ink and halt water simulation immediately (Shift+S)" style="flex: 1; font-size: 8px; font-weight: 900; height: 22px; background: black; color: white; padding: 0 4px;">STOP</button>
-            <button id="btn-sumi-clear-pores" class="brutal-btn" title="Flush visible ink, full-dry, and purge all background fiber/albedo/pore layers from memory" style="flex: 1; font-size: 8px; font-weight: 900; height: 22px; padding: 0 4px;">CLEAR PORES</button>
+        <!-- WAND / COLOR KEY TOLERANCE & FINITE BOUNDS -->
+        <div id="sel-group-tolerance" style="display: none; flex-direction: column; gap: 5px; border: 1px solid black; padding: 6px; background: white;">
+          <div class="slider-container">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">TOLERANCE</label>
+              <span id="val-sel-tolerance" class="slider-value" style="font-size: 8px; font-weight: bold;">24%</span>
+            </div>
+            <input type="range" id="slider-sel-tolerance" min="0" max="100" value="24" class="brutal-range">
           </div>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
+            <span style="font-size: 7.5px; font-weight: 900;">BOUNDS</span>
+            <button id="btn-sel-bounds-mode" class="brutal-btn" style="font-size: 7px; height: 17px; padding: 0 6px;" title="Toggle finite sampling bounds for infinite canvas: Max Radius vs Current Viewport">RADIUS</button>
+          </div>
+
+          <div class="slider-container">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">MAX RADIUS</label>
+              <span id="val-sel-radius" class="slider-value" style="font-size: 8px; font-weight: bold;">1200px</span>
+            </div>
+            <input type="range" id="slider-sel-radius" min="256" max="3072" step="64" value="1200" class="brutal-range">
+          </div>
+
+          <div id="sel-row-contiguous" style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
+            <label for="chk-sel-contiguous" style="font-size: 8px; font-weight: bold; cursor: pointer;">CONTIGUOUS</label>
+            <input type="checkbox" id="chk-sel-contiguous" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+          </div>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
+            <label for="chk-sel-merged" style="font-size: 8px; font-weight: bold; cursor: pointer;">SAMPLE MERGED</label>
+            <input type="checkbox" id="chk-sel-merged" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+          </div>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;" title="Keep selection outline active as a mask after pressing Apply">
+          <label for="chk-sel-keep-apply" style="font-size: 8px; font-weight: bold; cursor: pointer;">KEEP AFTER APPLY</label>
+          <input type="checkbox" id="chk-sel-keep-apply" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+        </div>
+
+        <!-- SELECTION ACTIONS -->
+        <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;">
+          <button id="btn-sel-transform" class="brutal-btn" title="Transform Selection (T)" style="font-size: 7.5px; height: 22px; padding: 0 2px; background: black; color: white;">XFORM</button>
+          <button id="btn-sel-invert" class="brutal-btn" title="Invert Selection" style="font-size: 7.5px; height: 22px; padding: 0 2px;">INVERT</button>
+          <button id="btn-sel-deselect" class="brutal-btn" title="Deselect / Apply (Ctrl+D)" style="font-size: 7.5px; height: 22px; padding: 0 2px;">CLEAR</button>
+        </div>
+
+        <div style="font-size: 7px; font-weight: 700; opacity: 0.72; line-height: 1.3; border-top: 1px dotted #999; padding-top: 4px;">
+          SHIFT: +ADD | ALT: -SUB | CTRL+DRAG: MOVE
         </div>
       </div>
     </div>

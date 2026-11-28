@@ -2,6 +2,7 @@ import { TOOLS } from '../constants.js';
 import { hexToRgb, rgbToHsl, hslToRgb, rgb255ToRyb01, ryb01ToRgb255, mixRgb255Ryb } from '../colorUtils.js';
 import { GpuFluidSolver } from './fluidPaintGpu.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
+import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx } from './selection.js';
 
 const _rybPatchTmp = new Float32Array(6);
 
@@ -80,6 +81,7 @@ let _patchAdvRGB = new Uint8ClampedArray(0);
 let _patchAdvH = new Float32Array(0);
 let _patchAdvDist = new Float32Array(0);
 let _patchAdvCover = new Float32Array(0);
+let _patchSelMask = new Uint8Array(0);
 
 // Pre-allocated tip bump buffers (64x64 fits cleanly in L1 cache)
 const _tipRaw = new Float32Array(TIP_RES * TIP_RES);
@@ -116,6 +118,7 @@ function ensureScratchBuffers(w, h) {
     _patchAdvH = new Float32Array(len);
     _patchAdvDist = new Float32Array(len);
     _patchAdvCover = new Float32Array(len);
+    _patchSelMask = new Uint8Array(len);
   } else if (!_litCtx) {
     _litCtx = _litCanvas.getContext('2d', { willReadFrequently: true });
     _litImageData = _litCtx.createImageData(_scratchW, _scratchH);
@@ -442,7 +445,9 @@ function ensureTile(engine, fb, tx, ty) {
       const ow = ox2 - ox;
       const oh = oy2 - oy;
       if (ow > 0 && oh > 0) {
-        ensureChunkBackup(engine, chunk, 0, 0);
+        if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
+          ensureChunkBackup(engine, chunk, 0, 0);
+        }
         if (!chunk.isEmpty || !chunk.isEmpty[layer]) {
           _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
           hasAnyPixels = true;
@@ -458,8 +463,6 @@ function ensureTile(engine, fb, tx, ty) {
       for (let cy = sCY; cy <= eCY; cy++) {
         const chunk = engine._getChunk(cx, cy);
         if (!chunk) continue;
-        ensureChunkBackup(engine, chunk, cx, cy);
-        if (chunk.isEmpty && chunk.isEmpty[layer]) continue;
         const lx = cx * engine.chunkSize;
         const ly = cy * engine.chunkSize;
         const ox = Math.max(wx, lx);
@@ -469,8 +472,13 @@ function ensureTile(engine, fb, tx, ty) {
         const ow = ox2 - ox;
         const oh = oy2 - oy;
         if (ow > 0 && oh > 0) {
-          _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
-          hasAnyPixels = true;
+          if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
+            ensureChunkBackup(engine, chunk, cx, cy);
+          }
+          if (!chunk.isEmpty || !chunk.isEmpty[layer]) {
+            _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
+            hasAnyPixels = true;
+          }
         }
       }
     }
@@ -685,6 +693,11 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
 
   const commitX = boxX + apron;
   const commitY = boxY + apron;
+  if (engine.activeSelectionPath) {
+    const hasInside = applySelectionMaskToCtx(engine, _litCtx, commitX, commitY, apron, apron, innerW, innerH, 1, 'destination-in');
+    if (!hasInside) return;
+  }
+
   const layer = engine.activeLayer;
   const layerSet = engine.layerSettings ? engine.layerSettings[layer] : null;
   const alphaLock = !!(layerSet && layerSet.alphaLock);
@@ -693,6 +706,7 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
   const eCX = engine.isStatic ? 0 : Math.floor((commitX + innerW - 1) / engine.chunkSize);
   const sCY = engine.isStatic ? 0 : Math.floor(commitY / engine.chunkSize);
   const eCY = engine.isStatic ? 0 : Math.floor((commitY + innerH - 1) / engine.chunkSize);
+  const scale = engine.isStatic ? (engine.dpiScale || 1.0) : 1.0;
 
   for (let cx = sCX; cx <= eCX; cx++) {
     for (let cy = sCY; cy <= eCY; cy++) {
@@ -709,11 +723,17 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
       const ow = ox2 - ox;
       const oh = oy2 - oy;
       if (ow <= 0 || oh <= 0) continue;
+      if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
       const srcX = ox - boxX;
       const srcY = oy - boxY;
       const dstX = ox - lx;
       const dstY = oy - ly;
+      const pxX = Math.max(0, Math.floor(dstX * scale));
+      const pxY = Math.max(0, Math.floor(dstY * scale));
+      const pxW = Math.min(chunk.canvases[layer].width - pxX, Math.ceil((ox2 - lx) * scale) - pxX);
+      const pxH = Math.min(chunk.canvases[layer].height - pxY, Math.ceil((oy2 - ly) * scale) - pxY);
+      if (pxW <= 0 || pxH <= 0) continue;
 
       const ctx = chunk.ctxs[layer];
       ctx.save();
@@ -724,7 +744,11 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
       if (alphaLock) {
         ctx.globalCompositeOperation = 'source-atop';
       } else {
-        ctx.clearRect(dstX, dstY, ow, oh);
+        if (engine.activeSelectionPath) {
+          applySelectionMaskToCtx(engine, ctx, lx + pxX / scale, ly + pxY / scale, pxX, pxY, pxW, pxH, scale, 'destination-out');
+        } else {
+          ctx.clearRect(dstX, dstY, ow, oh);
+        }
         ctx.globalCompositeOperation = 'source-over';
       }
       ctx.drawImage(_litCanvas, srcX, srcY, ow, oh, dstX, dstY, ow, oh);
@@ -734,18 +758,9 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
       const id = `${cx},${cy}`;
       engine._markDirty(id, layer, false);
       if (engine.gpuRenderer) {
-        const scale = engine.isStatic ? (engine.dpiScale || 1.0) : 1.0;
-        const pxX = Math.max(0, Math.floor(dstX * scale));
-        const pxY = Math.max(0, Math.floor(dstY * scale));
-        const pxW = Math.min(chunk.canvases[layer].width - pxX, Math.ceil(ow * scale));
-        const pxH = Math.min(chunk.canvases[layer].height - pxY, Math.ceil(oh * scale));
-        if (pxW > 0 && pxH > 0) {
-          const subImg = ctx.getImageData(pxX, pxY, pxW, pxH);
-          engine.gpuRenderer.updateChunkTextureSubRegion(chunk, layer, pxX, pxY, pxW, pxH, subImg);
-          engine.gpuRenderer.requestRender();
-        } else {
-          engine.gpuRenderer.markChunkLayerDirty(chunk, layer);
-        }
+        const subImg = ctx.getImageData(pxX, pxY, pxW, pxH);
+        engine.gpuRenderer.updateChunkTextureSubRegion(chunk, layer, pxX, pxY, pxW, pxH, subImg);
+        engine.gpuRenderer.requestRender();
       }
     }
   }
@@ -808,7 +823,7 @@ function spawnFluidStreamer(fb, x, y, dirX, dirY, radius, speed, baseColor, rotA
   }
 }
 
-function drawStreamerSegToPatch(boxX, boxY, boxW, boxH, x0, y0, x1, y1, r, g, b, alpha, width, hAdd) {
+function drawStreamerSegToPatch(boxX, boxY, boxW, boxH, x0, y0, x1, y1, r, g, b, alpha, width, hAdd, hasSel = false) {
   const lx0 = x0 - boxX;
   const ly0 = y0 - boxY;
   const lx1 = x1 - boxX;
@@ -840,11 +855,13 @@ function drawStreamerSegToPatch(boxX, boxY, boxW, boxH, x0, y0, x1, y1, r, g, b,
         const d2 = pdx * pdx + pdy * pdy;
         if (d2 >= dotR2) continue;
 
+        const idx = row + px;
+        if (hasSel && !_patchSelMask[idx]) continue;
+
         const falloff = 1.0 - Math.sqrt(d2) / dotR;
         const sa = stepAlpha * falloff;
         if (sa <= 0.008) continue;
 
-        const idx = row + px;
         const p4 = idx * 4;
         const daByte = _patchPixels[p4 + 3];
         if (daByte === 0) {
@@ -937,7 +954,11 @@ export function startFluidPaintStroke(engine, worldPos) {
     const cy = engine.isStatic ? 0 : Math.floor(worldPos.y / engine.chunkSize);
     const chunk = engine._getChunk(cx, cy);
     if (chunk) {
-      ensureChunkBackup(engine, chunk, cx, cy);
+      const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
+      const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
+      if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, lx, ly, lx + chunk.width, ly + chunk.height)) {
+        ensureChunkBackup(engine, chunk, cx, cy);
+      }
     }
   }
 }
@@ -1125,6 +1146,14 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
   const boxW = Math.max(8, boxX2 - boxX);
   const boxH = Math.max(8, boxY2 - boxY);
 
+  const hasSel = !!(engine && engine.activeSelectionPath);
+  if (hasSel && !doesBoxIntersectSelection(engine, boxX, boxY, boxX2, boxY2)) {
+    if (!isTailFlush) {
+      fb.prevDir = { x: dirX, y: dirY };
+    }
+    return;
+  }
+
   // GPU Fast Path (1:1 pixel resolution on WebGL2 GPU — zero CPU tile readback or stalls!)
   if (fb.useGpu) {
     const solver = getGpuFluidSolver(engine);
@@ -1196,6 +1225,15 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
   }
 
   ensureScratchBuffers(boxW, boxH);
+  if (hasSel) {
+    const anyInside = fillSelectionMaskForRect(engine, boxX, boxY, boxW, boxH, _patchSelMask);
+    if (!anyInside) {
+      if (!isTailFlush) {
+        fb.prevDir = { x: dirX, y: dirY };
+      }
+      return;
+    }
+  }
   readPatchFromTiles(engine, fb, boxX, boxY, boxW, boxH);
 
   const physMix = (engine.physicalColorMix !== false);
@@ -1215,6 +1253,7 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
         const px = cxLocal + ox;
         if (px < 0 || px >= boxW) continue;
         const pIdx = py * boxW + px;
+        if (hasSel && !_patchSelMask[pIdx]) continue;
         if (prevDistTotal - _patchDist[pIdx] < coverWindow * 0.65) continue;
 
         const p4 = pIdx * 4;
@@ -1378,6 +1417,21 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
           curSinP2 = nextSin2;
         }
 
+        const dstIdx = row + x;
+        const dst4 = dstIdx * 4;
+        if (hasSel && !_patchSelMask[dstIdx]) {
+          if (simStep === 1) {
+            _patchAdvRGB[dst4] = _patchPixels[dst4];
+            _patchAdvRGB[dst4 + 1] = _patchPixels[dst4 + 1];
+            _patchAdvRGB[dst4 + 2] = _patchPixels[dst4 + 2];
+            _patchAdvRGB[dst4 + 3] = _patchPixels[dst4 + 3];
+            _patchAdvH[dstIdx] = _patchH[dstIdx];
+            _patchAdvDist[dstIdx] = _patchDist[dstIdx];
+            _patchAdvCover[dstIdx] = _patchCover[dstIdx];
+          }
+          continue;
+        }
+
         const proj = apx * dirX + apy * dirY;
         let tSeg = proj / safeDist;
         if (tSeg < 0) tSeg = 0;
@@ -1430,8 +1484,6 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
           fyT += stepFy;
         }
 
-        const dstIdx = row + x;
-        const dst4 = dstIdx * 4;
         const curA = _patchPixels[dst4 + 3];
 
         if (maxTipA <= 0.008 && curA === 0) {
@@ -1496,26 +1548,35 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
             const w01 = (1.0 - fx) * fy;
             const w11 = fx * fy;
 
-            const i00 = (y0 * boxW + x0) * 4;
+            const hIdx = y0 * boxW + x0;
+            const i00 = hIdx * 4;
             const i10 = i00 + 4;
             const i01 = i00 + boxW * 4;
             const i11 = i01 + 4;
 
-            const a00 = _patchPixels[i00 + 3];
-            const a10 = _patchPixels[i10 + 3];
-            const a01 = _patchPixels[i01 + 3];
-            const a11 = _patchPixels[i11 + 3];
+            const k00 = (!hasSel || _patchSelMask[hIdx]) ? i00 : dst4;
+            const k10 = (!hasSel || _patchSelMask[hIdx + 1]) ? i10 : dst4;
+            const k01 = (!hasSel || _patchSelMask[hIdx + boxW]) ? i01 : dst4;
+            const k11 = (!hasSel || _patchSelMask[hIdx + boxW + 1]) ? i11 : dst4;
+
+            const a00 = _patchPixels[k00 + 3];
+            const a10 = _patchPixels[k10 + 3];
+            const a01 = _patchPixels[k01 + 3];
+            const a11 = _patchPixels[k11 + 3];
             const ta = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
 
             if (ta > 0.1) {
-              sumPR += (_patchPixels[i00] * a00 * w00 + _patchPixels[i10] * a10 * w10 + _patchPixels[i01] * a01 * w01 + _patchPixels[i11] * a11 * w11) * wt;
-              sumPG += (_patchPixels[i00 + 1] * a00 * w00 + _patchPixels[i10 + 1] * a10 * w10 + _patchPixels[i01 + 1] * a01 * w01 + _patchPixels[i11 + 1] * a11 * w11) * wt;
-              sumPB += (_patchPixels[i00 + 2] * a00 * w00 + _patchPixels[i10 + 2] * a10 * w10 + _patchPixels[i01 + 2] * a01 * w01 + _patchPixels[i11 + 2] * a11 * w11) * wt;
+              sumPR += (_patchPixels[k00] * a00 * w00 + _patchPixels[k10] * a10 * w10 + _patchPixels[k01] * a01 * w01 + _patchPixels[k11] * a11 * w11) * wt;
+              sumPG += (_patchPixels[k00 + 1] * a00 * w00 + _patchPixels[k10 + 1] * a10 * w10 + _patchPixels[k01 + 1] * a01 * w01 + _patchPixels[k11 + 1] * a11 * w11) * wt;
+              sumPB += (_patchPixels[k00 + 2] * a00 * w00 + _patchPixels[k10 + 2] * a10 * w10 + _patchPixels[k01 + 2] * a01 * w01 + _patchPixels[k11 + 2] * a11 * w11) * wt;
               sumA += ta * wt;
             }
 
-            const hIdx = y0 * boxW + x0;
-            sumH += (_patchH[hIdx] * w00 + _patchH[hIdx + 1] * w10 + _patchH[hIdx + boxW] * w01 + _patchH[hIdx + boxW + 1] * w11) * wt;
+            const hk00 = k00 === dst4 ? dstIdx : hIdx;
+            const hk10 = k10 === dst4 ? dstIdx : hIdx + 1;
+            const hk01 = k01 === dst4 ? dstIdx : hIdx + boxW;
+            const hk11 = k11 === dst4 ? dstIdx : hIdx + boxW + 1;
+            sumH += (_patchH[hk00] * w00 + _patchH[hk10] * w10 + _patchH[hk01] * w01 + _patchH[hk11] * w11) * wt;
           }
 
           wetA = curA * (1.0 - m) + sumA * m;
@@ -1656,10 +1717,16 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
           const i01 = (by + simStep) * boxW + bx;
           const i11 = (by + simStep) * boxW + (bx + simStep);
 
-          const a00 = _patchAdvRGB[i00 * 4 + 3];
-          const a10 = _patchAdvRGB[i10 * 4 + 3];
-          const a01 = _patchAdvRGB[i01 * 4 + 3];
-          const a11 = _patchAdvRGB[i11 * 4 + 3];
+          const m00 = !hasSel || _patchSelMask[i00];
+          const m10 = !hasSel || _patchSelMask[i10];
+          const m01 = !hasSel || _patchSelMask[i01];
+          const m11 = !hasSel || _patchSelMask[i11];
+          if (!m00 && !m10 && !m01 && !m11) continue;
+
+          const a00 = m00 ? _patchAdvRGB[i00 * 4 + 3] : 0;
+          const a10 = m10 ? _patchAdvRGB[i10 * 4 + 3] : 0;
+          const a01 = m01 ? _patchAdvRGB[i01 * 4 + 3] : 0;
+          const a11 = m11 ? _patchAdvRGB[i11 * 4 + 3] : 0;
           if (a00 === 0 && a10 === 0 && a01 === 0 && a11 === 0) continue;
 
           for (let py = by; py <= yEnd; py++) {
@@ -1671,14 +1738,25 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
               if (py === by + simStep && px === bx) continue;
               if (py === by + simStep && px === bx + simStep) continue;
 
+              const idx = pRow + px;
+              if (hasSel && !_patchSelMask[idx]) continue;
+
               const fx = (px - bx) * invStep;
-              const w00 = (1.0 - fx) * (1.0 - fy);
-              const w10 = fx * (1.0 - fy);
-              const w01 = (1.0 - fx) * fy;
-              const w11 = fx * fy;
+              let w00 = m00 ? (1.0 - fx) * (1.0 - fy) : 0.0;
+              let w10 = m10 ? fx * (1.0 - fy) : 0.0;
+              let w01 = m01 ? (1.0 - fx) * fy : 0.0;
+              let w11 = m11 ? fx * fy : 0.0;
+              const wSum = w00 + w10 + w01 + w11;
+              if (wSum <= 0.001) continue;
+              if (hasSel && wSum < 0.999) {
+                const invWSum = 1.0 / wSum;
+                w00 *= invWSum;
+                w10 *= invWSum;
+                w01 *= invWSum;
+                w11 *= invWSum;
+              }
 
               const outA = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
-              const idx = pRow + px;
               const p4 = idx * 4;
               if (outA < 0.5) {
                 _patchAdvRGB[p4 + 3] = 0;
@@ -1690,7 +1768,12 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
                 _patchAdvRGB[p4 + 2] = (_patchAdvRGB[i00 * 4 + 2] * a00 * w00 + _patchAdvRGB[i10 * 4 + 2] * a10 * w10 + _patchAdvRGB[i01 * 4 + 2] * a01 * w01 + _patchAdvRGB[i11 * 4 + 2] * a11 * w11) * invA;
                 _patchAdvRGB[p4 + 3] = clampByte(outA);
                 _patchAdvH[idx] = _patchAdvH[i00] * w00 + _patchAdvH[i10] * w10 + _patchAdvH[i01] * w01 + _patchAdvH[i11] * w11;
-                _patchAdvDist[idx] = Math.max(_patchAdvDist[i00], _patchAdvDist[i10], _patchAdvDist[i01], _patchAdvDist[i11]);
+                _patchAdvDist[idx] = Math.max(
+                  m00 ? _patchAdvDist[i00] : -1e9,
+                  m10 ? _patchAdvDist[i10] : -1e9,
+                  m01 ? _patchAdvDist[i01] : -1e9,
+                  m11 ? _patchAdvDist[i11] : -1e9
+                );
                 _patchAdvCover[idx] = _patchAdvCover[i00] * w00 + _patchAdvCover[i10] * w10 + _patchAdvCover[i01] * w01 + _patchAdvCover[i11] * w11;
               }
             }
@@ -1713,6 +1796,7 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
         if (rx * rx + ry * ry >= reachR2) continue;
 
         const idx = row + x;
+        if (hasSel && !_patchSelMask[idx]) continue;
         const p4 = idx * 4;
         _patchPixels[p4] = _patchAdvRGB[p4];
         _patchPixels[p4 + 1] = _patchAdvRGB[p4 + 1];
@@ -1735,7 +1819,8 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
       boxX, boxY, boxW, boxH,
       sg.x0, sg.y0, sg.x1, sg.y1,
       sg.r, sg.g, sg.b, sg.alpha, sg.width,
-      streamerHScale * sg.alpha
+      streamerHScale * sg.alpha,
+      hasSel
     );
   }
 
@@ -1920,4 +2005,5 @@ export function flushFluidCaches(engine = null) {
   _patchAdvH = new Float32Array(0);
   _patchAdvDist = new Float32Array(0);
   _patchAdvCover = new Float32Array(0);
+  _patchSelMask = new Uint8Array(0);
 }

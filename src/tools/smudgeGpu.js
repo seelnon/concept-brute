@@ -12,6 +12,7 @@
 
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
+import { getCachedSelectionBounds, doesBoxIntersectSelection } from './selection.js';
 
 const TILE_SIZE = 256;
 const WORK_SIZE = 1024;
@@ -71,6 +72,9 @@ uniform float u_sinFwd;
 uniform float u_pickupBase;
 uniform int u_isFirstPickup;
 uniform int u_physicalMix;
+uniform int u_hasSelMask;
+uniform sampler2D u_selMask;
+uniform vec4 u_selMaskRect;
 
 ${GLSL_RYB_MIX}
 
@@ -83,16 +87,32 @@ void main() {
     local.x * u_cosFwd - local.y * u_sinFwd,
     local.x * u_sinFwd + local.y * u_cosFwd
   );
+  bool inSel = true;
+  if (u_hasSelMask == 1) {
+    vec2 mUv = (worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
+    inSel = (mUv.x >= 0.0 && mUv.y >= 0.0 && mUv.x <= 1.0 && mUv.y <= 1.0 && texture(u_selMask, mUv).a >= 0.5);
+  }
+
   vec2 workUv = clamp((worldPos - u_workOrigin) / u_workSize, u_uvClamp.xy, u_uvClamp.zw);
   vec4 sampled = texture(u_sim, workUv);
 
   if (u_isFirstPickup == 1) {
+    if (!inSel) {
+      vec2 cUv = (u_stampPos - u_selMaskRect.xy) / u_selMaskRect.zw;
+      if (cUv.x >= 0.0 && cUv.y >= 0.0 && cUv.x <= 1.0 && cUv.y <= 1.0 && texture(u_selMask, cUv).a >= 0.5) {
+        vec2 centerUv = clamp((u_stampPos - u_workOrigin) / u_workSize, u_uvClamp.xy, u_uvClamp.zw);
+        outBuf = texture(u_sim, centerUv);
+      } else {
+        outBuf = vec4(0.0);
+      }
+      return;
+    }
     outBuf = sampled;
     return;
   }
 
   vec4 prevBuf = texture(u_prevBuf, v_uv);
-  if (u_pickupBase <= 0.001) {
+  if (!inSel || u_pickupBase <= 0.001) {
     outBuf = prevBuf;
     return;
   }
@@ -126,6 +146,9 @@ uniform float u_depositBase;
 uniform float u_effOpacity;
 uniform int u_alphaLock;
 uniform int u_physicalMix;
+uniform int u_hasSelMask;
+uniform sampler2D u_selMask;
+uniform vec4 u_selMaskRect;
 
 ${GLSL_RYB_MIX}
 
@@ -143,6 +166,14 @@ void main() {
   }
 
   vec2 worldPos = u_workOrigin + gl_FragCoord.xy;
+  if (u_hasSelMask == 1) {
+    vec2 mUv = (worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
+    if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0 || texture(u_selMask, mUv).a < 0.5) {
+      outSim = sim;
+      outCov = cov;
+      return;
+    }
+  }
   vec2 d = worldPos - u_stampPos;
   vec2 local = vec2(
     d.x * u_cosInv - d.y * u_sinInv,
@@ -421,7 +452,10 @@ export class GpuSmudgeSolver {
       u_sinFwd: gl.getUniformLocation(this.progPickup, 'u_sinFwd'),
       u_pickupBase: gl.getUniformLocation(this.progPickup, 'u_pickupBase'),
       u_isFirstPickup: gl.getUniformLocation(this.progPickup, 'u_isFirstPickup'),
-      u_physicalMix: gl.getUniformLocation(this.progPickup, 'u_physicalMix')
+      u_physicalMix: gl.getUniformLocation(this.progPickup, 'u_physicalMix'),
+      u_hasSelMask: gl.getUniformLocation(this.progPickup, 'u_hasSelMask'),
+      u_selMask: gl.getUniformLocation(this.progPickup, 'u_selMask'),
+      u_selMaskRect: gl.getUniformLocation(this.progPickup, 'u_selMaskRect')
     };
     this.depositLocs = {
       u_sim: gl.getUniformLocation(this.progDeposit, 'u_sim'),
@@ -436,7 +470,10 @@ export class GpuSmudgeSolver {
       u_depositBase: gl.getUniformLocation(this.progDeposit, 'u_depositBase'),
       u_effOpacity: gl.getUniformLocation(this.progDeposit, 'u_effOpacity'),
       u_alphaLock: gl.getUniformLocation(this.progDeposit, 'u_alphaLock'),
-      u_physicalMix: gl.getUniformLocation(this.progDeposit, 'u_physicalMix')
+      u_physicalMix: gl.getUniformLocation(this.progDeposit, 'u_physicalMix'),
+      u_hasSelMask: gl.getUniformLocation(this.progDeposit, 'u_hasSelMask'),
+      u_selMask: gl.getUniformLocation(this.progDeposit, 'u_selMask'),
+      u_selMaskRect: gl.getUniformLocation(this.progDeposit, 'u_selMaskRect')
     };
     this.compLocs = {
       u_orig: gl.getUniformLocation(this.progComposite, 'u_orig'),
@@ -536,6 +573,11 @@ export class GpuSmudgeSolver {
     gl.uniform1f(this.pickupLocs.u_pickupBase, 0.5);
     gl.uniform1i(this.pickupLocs.u_isFirstPickup, 1);
     gl.uniform1i(this.pickupLocs.u_physicalMix, 0);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+    gl.uniform1i(this.pickupLocs.u_selMask, 3);
+    gl.uniform1i(this.pickupLocs.u_hasSelMask, 0);
+    gl.uniform4f(this.pickupLocs.u_selMaskRect, 0, 0, 1, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     // 4. progDeposit (MRT): workSimA + workCovA + bufB + tipTex -> mrtWorkB
@@ -554,6 +596,11 @@ export class GpuSmudgeSolver {
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
     gl.uniform1i(this.depositLocs.u_tip, 3);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+    gl.uniform1i(this.depositLocs.u_selMask, 4);
+    gl.uniform1i(this.depositLocs.u_hasSelMask, 0);
+    gl.uniform4f(this.depositLocs.u_selMaskRect, 0, 0, 1, 1);
     gl.uniform2f(this.depositLocs.u_workOrigin, 0, 0);
     gl.uniform2f(this.depositLocs.u_stampPos, 2, 2);
     gl.uniform1f(this.depositLocs.u_radius, 12.0);
@@ -970,6 +1017,11 @@ export class GpuSmudgeSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxX) + 2 - workX));
     const boxH = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxY) + 2 - workY));
 
+    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+      ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
+      : { mode: 'none', tex: null, rect: null };
+    if (selInfo.mode === 'allOutside') return;
+
     const tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH);
     if (tiles.length === 0) return;
 
@@ -977,6 +1029,9 @@ export class GpuSmudgeSolver {
     const layerSet = engine.layerSettings ? engine.layerSettings[engine.activeLayer] : null;
     const alphaLock = layerSet && layerSet.alphaLock ? 1 : 0;
     const physicalMix = (engine.physicalColorMix !== false) ? 1 : 0;
+    const hasSelMask = (selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
+    const selTex = hasSelMask ? selInfo.tex : this.tipTex;
+    const selRect = selInfo.rect || [0, 0, 1, 1];
     const texel = 1.0 / WORK_SIZE;
     const uvClampMinX = 0.5 * texel;
     const uvClampMinY = 0.5 * texel;
@@ -1012,6 +1067,12 @@ export class GpuSmudgeSolver {
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
         gl.uniform1i(this.pickupLocs.u_tip, 2);
+
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, selTex);
+        gl.uniform1i(this.pickupLocs.u_selMask, 3);
+        gl.uniform1i(this.pickupLocs.u_hasSelMask, hasSelMask);
+        gl.uniform4f(this.pickupLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
 
         gl.uniform2f(this.pickupLocs.u_workOrigin, workX, workY);
         gl.uniform2f(this.pickupLocs.u_workSize, WORK_SIZE, WORK_SIZE);
@@ -1049,6 +1110,12 @@ export class GpuSmudgeSolver {
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
         gl.uniform1i(this.depositLocs.u_tip, 3);
+
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D, selTex);
+        gl.uniform1i(this.depositLocs.u_selMask, 4);
+        gl.uniform1i(this.depositLocs.u_hasSelMask, hasSelMask);
+        gl.uniform4f(this.depositLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
 
         gl.uniform2f(this.depositLocs.u_workOrigin, workX, workY);
         gl.uniform2f(this.depositLocs.u_stampPos, s.x, s.y);
@@ -1114,12 +1181,25 @@ export class GpuSmudgeSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(8, pad * 2));
     const boxH = Math.min(WORK_SIZE, Math.max(8, pad * 2));
 
+    if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, workX, workY, workX + boxW, workY + boxH, 1)) {
+      return true;
+    }
+
+    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+      ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
+      : { mode: 'none', tex: null, rect: null };
+    if (selInfo.mode === 'allOutside') return true;
+
     const initTiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH);
     if (initTiles.length === 0) return true;
 
     const gl = this.gl;
     const angle = engine.rotation || 0.0;
     const texel = 1.0 / WORK_SIZE;
+    const hasSelMask = (selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
+    const selTex = hasSelMask ? selInfo.tex : this.tipTex;
+    const selRect = selInfo.rect || [0, 0, 1, 1];
+    const physicalMix = (engine.physicalColorMix !== false) ? 1 : 0;
 
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
@@ -1137,6 +1217,11 @@ export class GpuSmudgeSolver {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
     gl.uniform1i(this.pickupLocs.u_tip, 2);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, selTex);
+    gl.uniform1i(this.pickupLocs.u_selMask, 3);
+    gl.uniform1i(this.pickupLocs.u_hasSelMask, hasSelMask);
+    gl.uniform4f(this.pickupLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
     gl.uniform2f(this.pickupLocs.u_workOrigin, workX, workY);
     gl.uniform2f(this.pickupLocs.u_workSize, WORK_SIZE, WORK_SIZE);
     gl.uniform4f(this.pickupLocs.u_uvClamp, 0.5 * texel, 0.5 * texel, (boxW - 0.5) * texel, (boxH - 0.5) * texel);
@@ -1146,9 +1231,11 @@ export class GpuSmudgeSolver {
     gl.uniform1f(this.pickupLocs.u_sinFwd, Math.sin(angle));
     gl.uniform1f(this.pickupLocs.u_pickupBase, 1.0);
     gl.uniform1i(this.pickupLocs.u_isFirstPickup, 1);
+    gl.uniform1i(this.pickupLocs.u_physicalMix, physicalMix);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.activeTexture(gl.TEXTURE0);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
@@ -1159,26 +1246,61 @@ export class GpuSmudgeSolver {
   stepStamps(engine, stamps, depositBase, pickupBase, effOpacity) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !stamps || stamps.length === 0) return;
 
+    const selBounds = engine.activeSelectionPath ? getCachedSelectionBounds(engine) : null;
+    if (engine.activeSelectionPath && !selBounds) return;
+
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const activeStamps = selBounds ? [] : stamps;
     for (let i = 0; i < stamps.length; i++) {
       const s = stamps[i];
       const sR = Math.max(2.0, s.size * 0.5);
       const boundR = Math.ceil(sR * (s.angle ? 1.42 : 1.02)) + 4;
-      if (s.x - boundR < minX) minX = s.x - boundR;
-      if (s.y - boundR < minY) minY = s.y - boundR;
-      if (s.x + boundR > maxX) maxX = s.x + boundR;
-      if (s.y + boundR > maxY) maxY = s.y + boundR;
+      const sx0 = s.x - boundR;
+      const sy0 = s.y - boundR;
+      const sx1 = s.x + boundR;
+      const sy1 = s.y + boundR;
+      if (selBounds) {
+        if (sx1 <= selBounds.minX || sx0 >= selBounds.maxX || sy1 <= selBounds.minY || sy0 >= selBounds.maxY) {
+          continue;
+        }
+        activeStamps.push(s);
+      }
+      if (sx0 < minX) minX = sx0;
+      if (sy0 < minY) minY = sy0;
+      if (sx1 > maxX) maxX = sx1;
+      if (sy1 > maxY) maxY = sy1;
+    }
+
+    if (activeStamps.length === 0) return;
+
+    if (selBounds) {
+      minX = Math.max(minX, Math.floor(selBounds.minX) - 2);
+      minY = Math.max(minY, Math.floor(selBounds.minY) - 2);
+      maxX = Math.min(maxX, Math.ceil(selBounds.maxX) + 2);
+      maxY = Math.min(maxY, Math.ceil(selBounds.maxY) + 2);
+      if (maxX <= minX || maxY <= minY) return;
     }
 
     if ((Math.ceil(maxX) - Math.floor(minX) + 6) <= WORK_SIZE &&
         (Math.ceil(maxY) - Math.floor(minY) + 6) <= WORK_SIZE) {
-      this._runBatch(engine, stamps, minX, minY, maxX, maxY, depositBase, pickupBase, effOpacity);
+      this._runBatch(engine, activeStamps, minX, minY, maxX, maxY, depositBase, pickupBase, effOpacity);
     } else {
-      for (let i = 0; i < stamps.length; i++) {
-        const s = stamps[i];
+      for (let i = 0; i < activeStamps.length; i++) {
+        const s = activeStamps[i];
         const sR = Math.max(2.0, s.size * 0.5);
         const boundR = Math.ceil(sR * (s.angle ? 1.42 : 1.02)) + 4;
-        this._runBatch(engine, [s], s.x - boundR, s.y - boundR, s.x + boundR, s.y + boundR, depositBase, pickupBase, effOpacity);
+        let bMinX = s.x - boundR;
+        let bMinY = s.y - boundR;
+        let bMaxX = s.x + boundR;
+        let bMaxY = s.y + boundR;
+        if (selBounds) {
+          bMinX = Math.max(bMinX, Math.floor(selBounds.minX) - 2);
+          bMinY = Math.max(bMinY, Math.floor(selBounds.minY) - 2);
+          bMaxX = Math.min(bMaxX, Math.ceil(selBounds.maxX) + 2);
+          bMaxY = Math.min(bMaxY, Math.ceil(selBounds.maxY) + 2);
+          if (bMaxX <= bMinX || bMaxY <= bMinY) continue;
+        }
+        this._runBatch(engine, [s], bMinX, bMinY, bMaxX, bMaxY, depositBase, pickupBase, effOpacity);
       }
     }
 
@@ -1232,6 +1354,7 @@ export class GpuSmudgeSolver {
       gl.bindTexture(gl.TEXTURE_2D, t.cov.tex);
       gl.uniform1i(this.compLocs.u_cov, 2);
       gl.uniform1i(this.compLocs.u_alphaLock, alphaLock);
+      gl.uniform1i(this.compLocs.u_physicalMix, (engine.physicalColorMix !== false) ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       // Unpremultiply for Canvas2D chunk commit

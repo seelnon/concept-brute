@@ -1,5 +1,13 @@
 import { hexToRgb } from '../colorUtils.js';
 import { GpuSumiSolver } from './sumiPaintGpu.js';
+import {
+  drySettings,
+  syncDrySettingsFromTip,
+  syncDryTip,
+  renderDryBristlePreview,
+  updateDryMediaUI,
+  flushDryBrushCaches
+} from './dryBrush.js';
 
 /**
  * Sumi-e Ink & Paper Engine
@@ -677,6 +685,10 @@ function getModeInt(mode) {
 }
 
 export function renderSumiBristlePreview(engine = null) {
+  if (drySettings.enabled) {
+    renderDryBristlePreview(engine);
+    return;
+  }
   const _sumiPerf = engine && engine.perfMonitor ? engine.perfMonitor.sumiFrameStats : null;
   const _tPrev0 = _sumiPerf ? performance.now() : 0;
   const canvas = document.getElementById('sumi-bristle-preview');
@@ -1031,13 +1043,18 @@ export function activateSumiPaint(app) {
   if (panel) panel.classList.remove('hidden');
   if (app && app.getCurrentTipSettings) {
     const ts = app.getCurrentTipSettings();
-    if (ts) syncSumiSettingsFromTip(ts);
+    if (ts) {
+      syncSumiSettingsFromTip(ts);
+      syncDrySettingsFromTip(ts);
+    }
   }
   _lastKnownTip = app?.engine?.brush?.tip || null;
   _brush.rebuildTufts(getActiveSumiBristles(sumiSettings), _lastKnownTip);
+  syncDryTip(app?.engine || null);
   updateSumiSubtoolUI(sumiSettings.mode);
+  updateDryMediaUI(app);
   updateSumiActiveSolversUI(app?.engine || null);
-  app._status('SUMI-E INK ACTIVE');
+  app._status(drySettings.enabled ? 'DRY MEDIA (CHALK·WAX) ACTIVE' : 'SUMI-E INK ACTIVE');
 }
 
 export function deactivateSumiPaint(app) {
@@ -1045,6 +1062,7 @@ export function deactivateSumiPaint(app) {
   if (panel) panel.classList.add('hidden');
   if (app && app.engine) {
     flushSumiToChunks(app.engine, false);
+    flushDryBrushCaches(app.engine);
   }
 }
 
@@ -1444,10 +1462,6 @@ export function endSumiPaintStroke(engine) {
 
   if (!engine) return;
   if (solver && solver.active) {
-    // Only sync synchronously on pointerup when an active selection mask must clip Canvas2D immediately
-    if (engine.activeSelectionPath) {
-      solver.syncTilesToCanvas2D(engine, undefined, null, false);
-    }
     if (sumiSettings.mode === 'dry') {
       solver.simActiveFrames = 0;
       if (solver.hasCpuDirtyTiles() || (solver.hasPendingSyncs && solver.hasPendingSyncs())) {
@@ -1491,6 +1505,7 @@ export function flushSumiCaches(engine) {
   if (solver) {
     solver.cancel(engine, false);
   }
+  flushDryBrushCaches(engine);
 }
 
 export function clearSumiPassiveArchive(engine, layerIndex = null) {

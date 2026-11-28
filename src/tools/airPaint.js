@@ -2,6 +2,7 @@ import { TOOLS } from '../constants.js';
 import { hexToRgb, rgbToHsl, hslToRgb, mixRgb255Ryb } from '../colorUtils.js';
 import { GpuWatercolorSolver } from './airWatercolorGpu.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
+import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx } from './selection.js';
 
 const _airMixTmp = new Float32Array(4);
 
@@ -111,6 +112,7 @@ let _patchVx = new Float32Array(0);
 let _patchVy = new Float32Array(0);
 let _patchDist = new Float32Array(0);
 let _patchCover = new Float32Array(0);
+let _patchSelMask = new Uint8Array(0);
 
 let _outBufRGBA = new Uint8ClampedArray(0);
 let _outBufWater = new Float32Array(0);
@@ -141,6 +143,7 @@ let _nsA0 = new Float32Array(0);
 let _nsDist = new Float32Array(0);
 let _nsCov = new Float32Array(0);
 let _nsNewCov = new Float32Array(0);
+let _nsSel = new Uint8Array(0);
 
 // ----------------------------------------------------
 // UI PANEL LIFECYCLE
@@ -215,6 +218,7 @@ function ensurePatchScratch(w, h) {
     _patchVy = new Float32Array(len);
     _patchDist = new Float32Array(len);
     _patchCover = new Float32Array(len);
+    _patchSelMask = new Uint8Array(len);
 
     _outBufRGBA = new Uint8ClampedArray(len * 4);
     _outBufWater = new Float32Array(len);
@@ -251,6 +255,7 @@ function ensureNsGrid(cells) {
   _nsDist = new Float32Array(_nsCap);
   _nsCov = new Float32Array(_nsCap);
   _nsNewCov = new Float32Array(_nsCap);
+  _nsSel = new Uint8Array(_nsCap);
 }
 
 // ----------------------------------------------------
@@ -360,17 +365,19 @@ function ensureAirTile(engine, ab, tx, ty) {
   if (engine.isStatic) {
     const chunk = engine._getChunk(0, 0);
     if (chunk) {
-      ensureChunkBackup(engine, chunk, 0, 0);
-      if (!chunk.isEmpty || !chunk.isEmpty[layer]) {
-        const lx = -engine.staticWidth / 2;
-        const ly = -engine.staticHeight / 2;
-        const ox = Math.max(wx, lx);
-        const oy = Math.max(wy, ly);
-        const ox2 = Math.min(wx + TILE_SIZE, lx + chunk.width);
-        const oy2 = Math.min(wy + TILE_SIZE, ly + chunk.height);
-        const ow = ox2 - ox;
-        const oh = oy2 - oy;
-        if (ow > 0 && oh > 0) {
+      const lx = -engine.staticWidth / 2;
+      const ly = -engine.staticHeight / 2;
+      const ox = Math.max(wx, lx);
+      const oy = Math.max(wy, ly);
+      const ox2 = Math.min(wx + TILE_SIZE, lx + chunk.width);
+      const oy2 = Math.min(wy + TILE_SIZE, ly + chunk.height);
+      const ow = ox2 - ox;
+      const oh = oy2 - oy;
+      if (ow > 0 && oh > 0) {
+        if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
+          ensureChunkBackup(engine, chunk, 0, 0);
+        }
+        if (!chunk.isEmpty || !chunk.isEmpty[layer]) {
           _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
           hasAnyPixels = true;
         }
@@ -385,8 +392,6 @@ function ensureAirTile(engine, ab, tx, ty) {
       for (let cy = sCY; cy <= eCY; cy++) {
         const chunk = engine._getChunk(cx, cy);
         if (!chunk) continue;
-        ensureChunkBackup(engine, chunk, cx, cy);
-        if (chunk.isEmpty && chunk.isEmpty[layer]) continue;
         const lx = cx * engine.chunkSize;
         const ly = cy * engine.chunkSize;
         const ox = Math.max(wx, lx);
@@ -395,10 +400,13 @@ function ensureAirTile(engine, ab, tx, ty) {
         const oy2 = Math.min(wy + TILE_SIZE, ly + chunk.height);
         const ow = ox2 - ox;
         const oh = oy2 - oy;
-        if (ow > 0 && oh > 0) {
-          _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
-          hasAnyPixels = true;
+        if (ow <= 0 || oh <= 0) continue;
+        if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
+          ensureChunkBackup(engine, chunk, cx, cy);
         }
+        if (chunk.isEmpty && chunk.isEmpty[layer]) continue;
+        _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
+        hasAnyPixels = true;
       }
     }
   }
@@ -537,6 +545,11 @@ function writePatchToTilesAndChunks(engine, ab, boxX, boxY, boxW, boxH) {
 
   const commitX = boxX + apron;
   const commitY = boxY + apron;
+  if (engine.activeSelectionPath) {
+    const hasInside = applySelectionMaskToCtx(engine, _outCtx, commitX, commitY, apron, apron, innerW, innerH, 1, 'destination-in');
+    if (!hasInside) return;
+  }
+
   const layer = engine.activeLayer;
   const layerSet = engine.layerSettings ? engine.layerSettings[layer] : null;
   const alphaLock = !!(layerSet && layerSet.alphaLock);
@@ -545,6 +558,7 @@ function writePatchToTilesAndChunks(engine, ab, boxX, boxY, boxW, boxH) {
   const eCX = engine.isStatic ? 0 : Math.floor((commitX + innerW - 1) / engine.chunkSize);
   const sCY = engine.isStatic ? 0 : Math.floor(commitY / engine.chunkSize);
   const eCY = engine.isStatic ? 0 : Math.floor((commitY + innerH - 1) / engine.chunkSize);
+  const scale = engine.isStatic ? (engine.dpiScale || 1.0) : 1.0;
 
   for (let cx = sCX; cx <= eCX; cx++) {
     for (let cy = sCY; cy <= eCY; cy++) {
@@ -561,11 +575,17 @@ function writePatchToTilesAndChunks(engine, ab, boxX, boxY, boxW, boxH) {
       const ow = ox2 - ox;
       const oh = oy2 - oy;
       if (ow <= 0 || oh <= 0) continue;
+      if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
       const srcX = ox - boxX;
       const srcY = oy - boxY;
       const dstX = ox - lx;
       const dstY = oy - ly;
+      const pxX = Math.max(0, Math.floor(dstX * scale));
+      const pxY = Math.max(0, Math.floor(dstY * scale));
+      const pxW = Math.min(chunk.canvases[layer].width - pxX, Math.ceil((ox2 - lx) * scale) - pxX);
+      const pxH = Math.min(chunk.canvases[layer].height - pxY, Math.ceil((oy2 - ly) * scale) - pxY);
+      if (pxW <= 0 || pxH <= 0) continue;
 
       const ctx = chunk.ctxs[layer];
       ctx.save();
@@ -576,7 +596,11 @@ function writePatchToTilesAndChunks(engine, ab, boxX, boxY, boxW, boxH) {
       if (alphaLock) {
         ctx.globalCompositeOperation = 'source-atop';
       } else {
-        ctx.clearRect(dstX, dstY, ow, oh);
+        if (engine.activeSelectionPath) {
+          applySelectionMaskToCtx(engine, ctx, lx + pxX / scale, ly + pxY / scale, pxX, pxY, pxW, pxH, scale, 'destination-out');
+        } else {
+          ctx.clearRect(dstX, dstY, ow, oh);
+        }
         ctx.globalCompositeOperation = 'source-over';
       }
       ctx.drawImage(_outCanvas, srcX, srcY, ow, oh, dstX, dstY, ow, oh);
@@ -634,7 +658,7 @@ function spawnNsStreamer(ab, x, y, dirX, dirY, radius, baseColor, opacity) {
  */
 function depositStreamerToNsGrid(
   cols, rows, gridOriginX, gridOriginY, simStep,
-  x0, y0, x1, y1, r, g, b, alpha, cellRadius
+  x0, y0, x1, y1, r, g, b, alpha, cellRadius, hasSel = false
 ) {
   if (alpha <= 0.002) return;
   const invStep = 1.0 / simStep;
@@ -671,6 +695,7 @@ function depositStreamerToNsGrid(
       if (w <= 0.002) continue;
 
       const idx = row + gx;
+      if (hasSel && !_nsSel[idx]) continue;
       const curA = _nsA[idx];
 
       // Subtle watery multiply-glaze blend inside existing pigment
@@ -928,7 +953,20 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
   const boxW = Math.max(16, (rawX1 - rawX0) + apron * 2);
   const boxH = Math.max(16, (rawY1 - rawY0) + apron * 2);
 
+  const hasSel = !!(engine && engine.activeSelectionPath);
+  if (hasSel && !doesBoxIntersectSelection(engine, boxX, boxY, boxX + boxW, boxY + boxH)) {
+    ab.prevDir = { x: dirX, y: dirY };
+    return;
+  }
+
   ensurePatchScratch(boxW, boxH);
+  if (hasSel) {
+    const anyInside = fillSelectionMaskForRect(engine, boxX, boxY, boxW, boxH, _patchSelMask);
+    if (!anyInside) {
+      ab.prevDir = { x: dirX, y: dirY };
+      return;
+    }
+  }
   readPatchFromTiles(engine, ab, boxX, boxY, boxW, boxH);
 
   // Seed _outBuf with unmodified patch state outside simulated interior
@@ -976,6 +1014,8 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       const pIdx = pRow + gx * simStep;
       const gIdx = gRow + gx;
       const p4 = pIdx * 4;
+      const inSelCell = !hasSel || _patchSelMask[pIdx] !== 0;
+      _nsSel[gIdx] = inSelCell ? 1 : 0;
 
       const a01 = _patchPixels[p4 + 3] / 255.0;
       _nsPR[gIdx] = _patchPixels[p4] * a01;
@@ -983,14 +1023,14 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       _nsPB[gIdx] = _patchPixels[p4 + 2] * a01;
       _nsA[gIdx] = a01;
 
-      let u = _patchVx[pIdx];
-      let v = _patchVy[pIdx];
-      let w = _patchWater[pIdx];
+      let u = inSelCell ? _patchVx[pIdx] : 0;
+      let v = inSelCell ? _patchVy[pIdx] : 0;
+      let w = inSelCell ? _patchWater[pIdx] : 0;
       _nsDist[gIdx] = _patchDist[pIdx];
       _nsCov[gIdx] = _patchCover[pIdx];
       _nsNewCov[gIdx] = _patchCover[pIdx];
 
-      if (!isSettleStep && gx > 0 && gx < cols - 1 && gy > 0 && gy < rows - 1) {
+      if (!isSettleStep && inSelCell && gx > 0 && gx < cols - 1 && gy > 0 && gy < rows - 1) {
         const apx = gx - fXGrid;
         let tSeg = (apx * dirX + apy * dirY) / segGridDist;
         if (tSeg < 0) tSeg = 0;
@@ -1064,7 +1104,12 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       const row = gy * cols;
       for (let gx = 1; gx < cols - 1; gx++) {
         const i = row + gx;
-        _nsOmega[i] = 0.5 * ((_nsV[i + 1] - _nsV[i - 1]) - (_nsU[i + cols] - _nsU[i - cols]));
+        if (hasSel && !_nsSel[i]) continue;
+        const uT = (!hasSel || _nsSel[i - cols]) ? _nsU[i - cols] : 0;
+        const uB = (!hasSel || _nsSel[i + cols]) ? _nsU[i + cols] : 0;
+        const vL = (!hasSel || _nsSel[i - 1]) ? _nsV[i - 1] : 0;
+        const vR = (!hasSel || _nsSel[i + 1]) ? _nsV[i + 1] : 0;
+        _nsOmega[i] = 0.5 * ((vR - vL) - (uB - uT));
       }
     }
 
@@ -1074,6 +1119,7 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       const row = gy * cols;
       for (let gx = 1; gx < cols - 1; gx++) {
         const i = row + gx;
+        if (hasSel && !_nsSel[i]) continue;
         const dwDx = 0.5 * (Math.abs(_nsOmega[i + 1]) - Math.abs(_nsOmega[i - 1]));
         const dwDy = 0.5 * (Math.abs(_nsOmega[i + cols]) - Math.abs(_nsOmega[i - cols]));
         const len = Math.hypot(dwDx, dwDy) + 1e-5;
@@ -1091,7 +1137,12 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       const row = gy * cols;
       for (let gx = 1; gx < cols - 1; gx++) {
         const i = row + gx;
-        _nsDiv[i] = -0.5 * ((_nsU[i + 1] - _nsU[i - 1]) + (_nsV[i + cols] - _nsV[i - cols]));
+        if (hasSel && !_nsSel[i]) continue;
+        const uL = (!hasSel || _nsSel[i - 1]) ? _nsU[i - 1] : 0;
+        const uR = (!hasSel || _nsSel[i + 1]) ? _nsU[i + 1] : 0;
+        const vT = (!hasSel || _nsSel[i - cols]) ? _nsV[i - cols] : 0;
+        const vB = (!hasSel || _nsSel[i + cols]) ? _nsV[i + cols] : 0;
+        _nsDiv[i] = -0.5 * ((uR - uL) + (vB - vT));
       }
     }
     for (let iter = 0; iter < 5; iter++) {
@@ -1099,7 +1150,13 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
         const row = gy * cols;
         for (let gx = 1; gx < cols - 1; gx++) {
           const i = row + gx;
-          _nsP[i] = (_nsDiv[i] + _nsP[i - 1] + _nsP[i + 1] + _nsP[i - cols] + _nsP[i + cols]) * 0.25;
+          if (hasSel && !_nsSel[i]) continue;
+          const pC = _nsP[i];
+          const pL = (!hasSel || _nsSel[i - 1]) ? _nsP[i - 1] : pC;
+          const pR = (!hasSel || _nsSel[i + 1]) ? _nsP[i + 1] : pC;
+          const pT = (!hasSel || _nsSel[i - cols]) ? _nsP[i - cols] : pC;
+          const pB = (!hasSel || _nsSel[i + cols]) ? _nsP[i + cols] : pC;
+          _nsP[i] = (_nsDiv[i] + pL + pR + pT + pB) * 0.25;
         }
       }
     }
@@ -1109,8 +1166,18 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       const row = gy * cols;
       for (let gx = 1; gx < cols - 1; gx++) {
         const i = row + gx;
-        let u = _nsU[i] - 0.5 * (_nsP[i + 1] - _nsP[i - 1]);
-        let v = _nsV[i] - 0.5 * (_nsP[i + cols] - _nsP[i - cols]);
+        if (hasSel && !_nsSel[i]) {
+          _nsU[i] = 0;
+          _nsV[i] = 0;
+          continue;
+        }
+        const pC = _nsP[i];
+        const pL = (!hasSel || _nsSel[i - 1]) ? _nsP[i - 1] : pC;
+        const pR = (!hasSel || _nsSel[i + 1]) ? _nsP[i + 1] : pC;
+        const pT = (!hasSel || _nsSel[i - cols]) ? _nsP[i - cols] : pC;
+        const pB = (!hasSel || _nsSel[i + cols]) ? _nsP[i + cols] : pC;
+        let u = _nsU[i] - 0.5 * (pR - pL);
+        let v = _nsV[i] - 0.5 * (pB - pT);
         const spd = Math.hypot(u, v);
         if (spd > maxVel) {
           const inv = maxVel / spd;
@@ -1193,7 +1260,8 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
         cols, rows, rawX0, rawY0, simStep,
         oldX, oldY, s.x, s.y,
         s.r, s.g, s.b, segAlpha,
-        s.widthCell * (0.75 + 0.55 * fade)
+        s.widthCell * (0.75 + 0.55 * fade),
+        hasSel
       );
     }
 
@@ -1222,6 +1290,11 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
     const worldY = rawY0 + gy * simStep;
     for (let gx = 1; gx < cols - 1; gx++) {
       const i = row + gx;
+      if (hasSel && !_nsSel[i]) {
+        _nsU[i] = 0;
+        _nsV[i] = 0;
+        continue;
+      }
       const u = _nsU0[i];
       const v = _nsV0[i];
       const wHere = _nsW0[i];
@@ -1244,17 +1317,21 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       _nsU[i] = (_nsU0[vi00] * vw00 + _nsU0[vi00 + 1] * vw10 + _nsU0[vi00 + cols] * vw01 + _nsU0[vi00 + cols + 1] * vw11) * velDamp;
       _nsV[i] = (_nsV0[vi00] * vw00 + _nsV0[vi00 + 1] * vw10 + _nsV0[vi00 + cols] * vw01 + _nsV0[vi00 + cols + 1] * vw11) * velDamp;
 
-      // Neighbor wetness (lets water wick capillary-style into dry paper around wet edge)
-      const wL = _nsW0[i - 1];
-      const wR = _nsW0[i + 1];
-      const wT = _nsW0[i - cols];
-      const wB = _nsW0[i + cols];
+      // Neighbor wetness (lets water wick capillary-style into dry paper around wet edge, clamped at selection boundary)
+      const inL = !hasSel || _nsSel[i - 1] !== 0;
+      const inR = !hasSel || _nsSel[i + 1] !== 0;
+      const inT = !hasSel || _nsSel[i - cols] !== 0;
+      const inB = !hasSel || _nsSel[i + cols] !== 0;
+      const wL = inL ? _nsW0[i - 1] : 0;
+      const wR = inR ? _nsW0[i + 1] : 0;
+      const wT = inT ? _nsW0[i - cols] : 0;
+      const wB = inB ? _nsW0[i + cols] : 0;
       const maxNbW = Math.max(wHere, wL, wR, wT, wB);
       if (maxNbW <= 0.008) continue;
 
       const wetMobility = Math.min(0.85, Math.max(0.0, (maxNbW - 0.008) * 2.4));
 
-      // Semi-Lagrangian backtrace of premultiplied pigment + water
+      // Semi-Lagrangian backtrace of premultiplied pigment + water (never pull from outside selection)
       let sx = gx - u * advStep * wetMobility;
       let sy = gy - v * advStep * wetMobility;
       if (sx < 0) sx = 0; else if (sx > maxGxC) sx = maxGxC;
@@ -1269,23 +1346,28 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       const w01 = (1 - fx) * fy;
       const w11 = fx * fy;
 
-      const advPR = _nsPR0[i00] * w00 + _nsPR0[i00 + 1] * w10 + _nsPR0[i00 + cols] * w01 + _nsPR0[i00 + cols + 1] * w11;
-      const advPG = _nsPG0[i00] * w00 + _nsPG0[i00 + 1] * w10 + _nsPG0[i00 + cols] * w01 + _nsPG0[i00 + cols + 1] * w11;
-      const advPB = _nsPB0[i00] * w00 + _nsPB0[i00 + 1] * w10 + _nsPB0[i00 + cols] * w01 + _nsPB0[i00 + cols + 1] * w11;
-      const advA = _nsA0[i00] * w00 + _nsA0[i00 + 1] * w10 + _nsA0[i00 + cols] * w01 + _nsA0[i00 + cols + 1] * w11;
-      const advW = _nsW0[i00] * w00 + _nsW0[i00 + 1] * w10 + _nsW0[i00 + cols] * w01 + _nsW0[i00 + cols + 1] * w11;
+      const k00 = (!hasSel || _nsSel[i00]) ? i00 : i;
+      const k10 = (!hasSel || _nsSel[i00 + 1]) ? (i00 + 1) : i;
+      const k01 = (!hasSel || _nsSel[i00 + cols]) ? (i00 + cols) : i;
+      const k11 = (!hasSel || _nsSel[i00 + cols + 1]) ? (i00 + cols + 1) : i;
+
+      const advPR = _nsPR0[k00] * w00 + _nsPR0[k10] * w10 + _nsPR0[k01] * w01 + _nsPR0[k11] * w11;
+      const advPG = _nsPG0[k00] * w00 + _nsPG0[k10] * w10 + _nsPG0[k01] * w01 + _nsPG0[k11] * w11;
+      const advPB = _nsPB0[k00] * w00 + _nsPB0[k10] * w10 + _nsPB0[k01] * w01 + _nsPB0[k11] * w11;
+      const advA = _nsA0[k00] * w00 + _nsA0[k10] * w10 + _nsA0[k01] * w01 + _nsA0[k11] * w11;
+      const advW = _nsW0[k00] * w00 + _nsW0[k10] * w10 + _nsW0[k01] * w01 + _nsW0[k11] * w11;
 
       const worldX = rawX0 + gx * simStep;
       const tooth = samplePaperTooth(worldX, worldY);
       const grainDiff = 1.0 - granRatio * 0.35 * (1.0 - tooth);
       const diffRate = Math.min(0.42, diffBase * wetMobility * grainDiff);
 
-      // 4-neighbor capillary bleed
-      const nbPR = (_nsPR0[i - 1] + _nsPR0[i + 1] + _nsPR0[i - cols] + _nsPR0[i + cols]) * 0.25;
-      const nbPG = (_nsPG0[i - 1] + _nsPG0[i + 1] + _nsPG0[i - cols] + _nsPG0[i + cols]) * 0.25;
-      const nbPB = (_nsPB0[i - 1] + _nsPB0[i + 1] + _nsPB0[i - cols] + _nsPB0[i + cols]) * 0.25;
-      const nbA = (_nsA0[i - 1] + _nsA0[i + 1] + _nsA0[i - cols] + _nsA0[i + cols]) * 0.25;
-      const nbW = (wL + wR + wT + wB) * 0.25;
+      // 4-neighbor capillary bleed (substitute center pigment/water outside selection wall)
+      const nbPR = ((inL ? _nsPR0[i - 1] : _nsPR0[i]) + (inR ? _nsPR0[i + 1] : _nsPR0[i]) + (inT ? _nsPR0[i - cols] : _nsPR0[i]) + (inB ? _nsPR0[i + cols] : _nsPR0[i])) * 0.25;
+      const nbPG = ((inL ? _nsPG0[i - 1] : _nsPG0[i]) + (inR ? _nsPG0[i + 1] : _nsPG0[i]) + (inT ? _nsPG0[i - cols] : _nsPG0[i]) + (inB ? _nsPG0[i + cols] : _nsPG0[i])) * 0.25;
+      const nbPB = ((inL ? _nsPB0[i - 1] : _nsPB0[i]) + (inR ? _nsPB0[i + 1] : _nsPB0[i]) + (inT ? _nsPB0[i - cols] : _nsPB0[i]) + (inB ? _nsPB0[i + cols] : _nsPB0[i])) * 0.25;
+      const nbA = ((inL ? _nsA0[i - 1] : _nsA0[i]) + (inR ? _nsA0[i + 1] : _nsA0[i]) + (inT ? _nsA0[i - cols] : _nsA0[i]) + (inB ? _nsA0[i + cols] : _nsA0[i])) * 0.25;
+      const nbW = ((inL ? wL : wHere) + (inR ? wR : wHere) + (inT ? wT : wHere) + (inB ? wB : wHere)) * 0.25;
 
       const advBlend = Math.min(0.45, streamRatio * 0.35 * wetMobility);
       const physMix = (engine.physicalColorMix !== false);
@@ -1352,6 +1434,7 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
 
       for (let gx = 1; gx < cols - 1; gx++) {
         const i = row + gx;
+        if (hasSel && !_nsSel[i]) continue;
         const apx = gx - fXGrid;
         let tSeg = (apx * dirX + apy * dirY) / segGridDist;
         if (tSeg < 0) tSeg = 0;
@@ -1496,7 +1579,11 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
 
         // Authentic Coffee-Ring Drying Edge (rate-limited so multi-frame strokes stay translucent & colorful)
         if (edgeStrength > 0.02 && _nsA[i] > 0.02 && _nsW[i] > 0.02) {
-          const gW = Math.hypot(_nsW[i + 1] - _nsW[i - 1], _nsW[i + cols] - _nsW[i - cols]);
+          const wL_e = (!hasSel || _nsSel[i - 1]) ? _nsW[i - 1] : _nsW[i];
+          const wR_e = (!hasSel || _nsSel[i + 1]) ? _nsW[i + 1] : _nsW[i];
+          const wT_e = (!hasSel || _nsSel[i - cols]) ? _nsW[i - cols] : _nsW[i];
+          const wB_e = (!hasSel || _nsSel[i + cols]) ? _nsW[i + cols] : _nsW[i];
+          const gW = Math.hypot(wR_e - wL_e, wB_e - wT_e);
           if (gW > 0.08) {
             const rimFactor = Math.min(0.032, gW * 0.14 * edgeStrength);
             const shade = 1.0 - rimFactor * 0.10;
@@ -1524,6 +1611,9 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
     const invFy = 1.0 - fy;
 
     for (let x = apron; x < boxW - apron; x++) {
+      const dstIdx = pRow + x;
+      if (hasSel && !_patchSelMask[dstIdx]) continue;
+
       const fxFull = (x - apron) * invStepGrid;
       const gx0 = Math.min(cols - 2, Math.max(0, fxFull | 0));
       const fx = fxFull - gx0;
@@ -1534,15 +1624,27 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       const c01 = c00 + cols;
       const c11 = c01 + 1;
 
-      const w00 = invFx * invFy;
-      const w10 = fx * invFy;
-      const w01 = invFx * fy;
-      const w11 = fx * fy;
+      let w00 = invFx * invFy;
+      let w10 = fx * invFy;
+      let w01 = invFx * fy;
+      let w11 = fx * fy;
+      if (hasSel) {
+        if (!_nsSel[c00]) w00 = 0;
+        if (!_nsSel[c10]) w10 = 0;
+        if (!_nsSel[c01]) w01 = 0;
+        if (!_nsSel[c11]) w11 = 0;
+        const wSum = w00 + w10 + w01 + w11;
+        if (wSum <= 0.001) continue;
+        const invWSum = 1.0 / wSum;
+        w00 *= invWSum;
+        w10 *= invWSum;
+        w01 *= invWSum;
+        w11 *= invWSum;
+      }
 
       const outW = _nsW[c00] * w00 + _nsW[c10] * w10 + _nsW[c01] * w01 + _nsW[c11] * w11;
       const outA = _nsA[c00] * w00 + _nsA[c10] * w10 + _nsA[c01] * w01 + _nsA[c11] * w11;
 
-      const dstIdx = pRow + x;
       const dst4 = dstIdx * 4;
 
       if (outA < 0.002 && outW < 0.005) {
@@ -2019,6 +2121,7 @@ export function flushAirCaches(engine = null, prevProjId = null) {
   _patchVy = new Float32Array(0);
   _patchDist = new Float32Array(0);
   _patchCover = new Float32Array(0);
+  _patchSelMask = new Uint8Array(0);
   _outBufRGBA = new Uint8ClampedArray(0);
   _outBufWater = new Float32Array(0);
   _outBufVx = new Float32Array(0);
@@ -2033,4 +2136,5 @@ export function flushAirCaches(engine = null, prevProjId = null) {
   _nsPR = new Float32Array(0); _nsPG = new Float32Array(0); _nsPB = new Float32Array(0); _nsA = new Float32Array(0);
   _nsPR0 = new Float32Array(0); _nsPG0 = new Float32Array(0); _nsPB0 = new Float32Array(0); _nsA0 = new Float32Array(0);
   _nsDist = new Float32Array(0); _nsCov = new Float32Array(0); _nsNewCov = new Float32Array(0);
+  _nsSel = new Uint8Array(0);
 }

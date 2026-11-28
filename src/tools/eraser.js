@@ -177,10 +177,11 @@ export function startEraserStroke(engine) {
 
 export function beginEraserBatch(engine) {
   if (!engine || !engine.useGpuEraser) return;
-  engine._eraserBatchDepth = (engine._eraserBatchDepth || 0) + 1;
+  const prevDepth = engine._eraserBatchDepth || 0;
+  engine._eraserBatchDepth = prevDepth + 1;
   if (!engine._eraserPendingStamps) {
     engine._eraserPendingStamps = [];
-  } else {
+  } else if (prevDepth === 0) {
     engine._eraserPendingStamps.length = 0;
   }
 }

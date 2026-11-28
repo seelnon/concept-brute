@@ -1,11 +1,18 @@
 import { TOOLS, LAYERS_COUNT } from '../constants.js';
 import { _paintOnChunks } from '../engine/stroke.js';
 import {
+  warmWireframeSolver,
   startWireframeStroke,
   paintWireframeMove,
   endWireframeStroke,
   cancelWireframeStroke
 } from './wireframe.js';
+import {
+  warmMainBrushSolver,
+  startMainBrushStroke,
+  endMainBrushStroke,
+  cancelMainBrushStroke
+} from './mainBrushGpu.js';
 import { normalizeSelectionPath, drawSelectionMask } from './selection.js';
 import {
   warmSmudgeSolver,
@@ -52,6 +59,12 @@ import {
   cancelSumiStroke,
   clearSumiPassiveArchive
 } from './sumiPaint.js';
+import {
+  drySettings,
+  warmDryBrushSolver,
+  syncDryTip,
+  sharpenDryTool
+} from './dryBrush.js';
 import {
   warmEraserSolver,
   startEraserStroke,
@@ -194,6 +207,12 @@ function createIsolatedGpuProxy(realGr) {
     set sumiSolver(v) { realGr.sumiSolver = v; },
     get eraserSolver() { return realGr.eraserSolver; },
     set eraserSolver(v) { realGr.eraserSolver = v; },
+    get mainBrushSolver() { return realGr.mainBrushSolver; },
+    set mainBrushSolver(v) { realGr.mainBrushSolver = v; },
+    get wireframeSolver() { return realGr.wireframeSolver; },
+    set wireframeSolver(v) { realGr.wireframeSolver = v; },
+    get dryBrushSolver() { return realGr.dryBrushSolver; },
+    set dryBrushSolver(v) { realGr.dryBrushSolver = v; },
     _compileShader(type, src) {
       return realGr._compileShader(type, src);
     },
@@ -206,10 +225,23 @@ function createIsolatedGpuProxy(realGr) {
     markChunkLayerDirty(chunk, layer) {
       if (chunk?.gpuDirty) chunk.gpuDirty[layer] = true;
     },
-    markChunkStrokeDirty(chunk, active = true) {
+    prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, workSize = 1024) {
+      return typeof realGr.prepareWorkSelectionMask === 'function'
+        ? realGr.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, workSize)
+        : { mode: 'none', tex: null, rect: null };
+    },
+    clearSelectionMaskCache() {
+      if (typeof realGr.clearSelectionMaskCache === 'function') {
+        realGr.clearSelectionMaskCache();
+      }
+    },
+    markChunkStrokeDirty(chunk, active = true, dirtyRect = null) {
       if (chunk) {
         chunk.gpuStrokeDirty = true;
         chunk.gpuStrokeActive = !!active;
+        if (!active) {
+          chunk.gpuStrokeDirtyRect = null;
+        }
       }
     },
     requestRender() {
@@ -289,7 +321,7 @@ function createScratchEngine(realEngine, app, scratchChunk, gpuProxy) {
       airHeightSource: 'surface',
       sumiUseHeightmap: false,
       sumiHeightSource: 'surface',
-      sumiQuality: 3,
+      sumiQuality: 2,
       sumiZoomProject: false,
       sumiPauseWhilePainting: false,
       wireDensity: realBrush.wireDensity ?? 24,
@@ -603,6 +635,7 @@ function cleanupScratchResources(realEngine, scratchEngine, scratchChunk, realGr
   try { cancelAirParticles(scratchEngine); } catch (_) {}
   try { cancelSumiStroke(scratchEngine); } catch (_) {}
   try { cancelEraserStroke(scratchEngine); } catch (_) {}
+  try { cancelMainBrushStroke(scratchEngine); } catch (_) {}
   try { cancelLiquifyStroke(scratchEngine); } catch (_) {}
   try { invalidateLiquifySession(realEngine); } catch (_) {}
   try {
@@ -670,6 +703,12 @@ function cleanupScratchResources(realEngine, scratchEngine, scratchChunk, realGr
     scratchEngine.scratchCanvas = null;
     scratchEngine.scratchCtx = null;
   }
+  if (scratchEngine._stampScratchCanvas) {
+    scratchEngine._stampScratchCanvas.width = 0;
+    scratchEngine._stampScratchCanvas.height = 0;
+    scratchEngine._stampScratchCanvas = null;
+    scratchEngine._stampScratchCtx = null;
+  }
   for (let i = 0; i < scratchEngine.backupCanvasPool.length; i++) {
     const b = scratchEngine.backupCanvasPool[i];
     if (b?.canvas) {
@@ -715,6 +754,7 @@ export async function runPhantomToolsPrewarm(app, {
   const snapFluid = { ...fluidSettings };
   const snapAir = { ...airSettings };
   const snapSumi = { ...sumiSettings };
+  const snapDry = { ...drySettings };
 
   const scratchChunk = createDetachedChunk(!!realEngine.gpuRenderer?.supported);
   const gpuProxy = createIsolatedGpuProxy(realEngine.gpuRenderer);
@@ -970,6 +1010,9 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.currentStrokeDirtyChunks.clear();
     scratchEngine.spacingAccumulator = 0;
 
+    warmMainBrushSolver(realEngine);
+    startMainBrushStroke(scratchEngine);
+
     const brushSegments = [];
     for (let i = 1; i < snakeBrush.length; i++) {
       brushSegments.push({ from: snakeBrush[i - 1], to: snakeBrush[i] });
@@ -987,12 +1030,15 @@ export async function runPhantomToolsPrewarm(app, {
         scratchChunk.isEmpty[1] = false;
       },
       (seg) => {
-        presenter?.present('auto');
+        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: seg.to.size }, toolTag: 'BRUSH' });
       }
     );
+    const endedGpuBrush = endMainBrushStroke(scratchEngine);
     if (!okBrush) return false;
-    if (scratchChunk.strokeCtx) {
+    if (endedGpuBrush) {
+      syncGpuToCanvasIfNeeded();
+    } else if (scratchChunk.strokeCtx) {
       scratchChunk.ctxs[1].drawImage(scratchChunk.strokeCanvas, 0, 0);
       scratchChunk.strokeCtx.clearRect(0, 0, SCRATCH_SIZE, SCRATCH_SIZE);
       scratchChunk.gpuStrokeActive = false;
@@ -1018,6 +1064,7 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.brush.wireMinDist = 0.35;
     scratchEngine.currentStrokeDirtyChunks.clear();
 
+    warmWireframeSolver(realEngine);
     const wireStart = {
       x: snakeWire[0].x,
       y: snakeWire[0].y,
@@ -1039,13 +1086,15 @@ export async function runPhantomToolsPrewarm(app, {
         paintWireframeMove(scratchEngine, wp);
       },
       (pt) => {
-        presenter?.present('auto');
+        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: pt.size }, toolTag: 'WIREFRAME' });
       }
     );
-    endWireframeStroke(scratchEngine);
+    const endedGpuWire = endWireframeStroke(scratchEngine);
     if (!okWire) return false;
-    if (scratchChunk.strokeCtx) {
+    if (endedGpuWire) {
+      syncGpuToCanvasIfNeeded();
+    } else if (scratchChunk.strokeCtx) {
       scratchChunk.ctxs[1].save();
       scratchChunk.ctxs[1].globalAlpha = scratchEngine.brush.opacity ?? 0.95;
       scratchChunk.ctxs[1].drawImage(scratchChunk.strokeCanvas, 0, 0);
@@ -1226,6 +1275,7 @@ export async function runPhantomToolsPrewarm(app, {
     });
 
     warmSumiSolver(realEngine);
+    warmDryBrushSolver(realEngine);
     const sumiP0 = { x: snakeSumi[0].x, y: snakeSumi[0].y, size: snakeSumi[0].size, opacity: 1.0, color: '#111111', pressure: snakeSumi[0].pressure };
     scratchEngine.strokePoints = [sumiP0];
     startSumiPaintStroke(scratchEngine, sumiP0);
@@ -1505,9 +1555,12 @@ export async function runPhantomToolsPrewarm(app, {
     Object.assign(fluidSettings, snapFluid);
     Object.assign(airSettings, snapAir);
     Object.assign(sumiSettings, snapSumi);
+    Object.assign(drySettings, snapDry);
     try {
       syncSumiTip(realEngine);
       reDipSumi(realEngine);
+      syncDryTip(realEngine);
+      sharpenDryTool(realEngine);
     } catch (_) {}
 
     bristleTip.width = 0;
@@ -1518,6 +1571,14 @@ export async function runPhantomToolsPrewarm(app, {
     lassoMaskCanvas.height = 0;
     cleanupScratchResources(realEngine, scratchEngine, scratchChunk, realEngine.gpuRenderer);
     app._isPrewarming = false;
+    try {
+      app._warmTipCachesForActiveBrush?.();
+      if (app.activeTool) {
+        app._warmToolSolver?.(app.activeTool);
+      } else {
+        warmMainBrushSolver(realEngine);
+      }
+    } catch (_) {}
     app.perfMonitor?.setPrewarmSuppression(false);
     if (completed) {
       app.perfMonitor?.resetTiming();

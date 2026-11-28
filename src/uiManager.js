@@ -1,7 +1,8 @@
 import { TOOLS, LAYERS_COUNT } from './constants.js';
 import { syncFluidSettingsFromTip } from './tools/fluidPaint.js';
 import { syncAirSettingsFromTip } from './tools/airPaint.js';
-import { sumiSettings, syncSumiSettingsFromTip, updateSumiSubtoolUI, syncSumiTip, reDipSumi, forceDrySumi, stopSumiSimulation, clearSumiPores } from './tools/sumiPaint.js';
+import { sumiSettings, syncSumiSettingsFromTip, updateSumiSubtoolUI, syncSumiTip, reDipSumi, flushSumiToChunks, stopSumiSimulation, clearSumiPores } from './tools/sumiPaint.js';
+import { drySettings, syncDrySettingsFromTip, syncDryTip, sharpenDryTool, applyDryMediaPreset, updateDryMediaUI, warmDryBrushSolver } from './tools/dryBrush.js';
 import { SURFACE_PRESETS } from './engine/canvasSurfaceGpu.js';
 
 export function setupUI(app) {
@@ -861,6 +862,8 @@ export function setupUI(app) {
     }
     document.getElementById('settings-brush-spacing').oninput = (e) => {
         const val = parseFloat(e.target.value);
+        const valEl = document.getElementById('brush-spacing-val');
+        if (valEl && Number.isFinite(val)) valEl.innerText = `${(val * 100).toFixed(1)}%`;
         app.updateActiveSetting('spacing', val);
     };
 
@@ -1799,10 +1802,17 @@ export function setupUI(app) {
     const syncSumiLive = (rebuildTip = false) => {
         if (app.getCurrentTipSettings) {
             const ts = app.getCurrentTipSettings();
-            if (ts) syncSumiSettingsFromTip(ts);
+            if (ts) {
+                syncSumiSettingsFromTip(ts);
+                syncDrySettingsFromTip(ts);
+            }
         }
         if (rebuildTip && app.engine) {
             syncSumiTip(app.engine);
+            syncDryTip(app.engine);
+        }
+        if (drySettings.enabled) {
+            updateDryMediaUI(app);
         }
         if (app.engine && app.engine._updateBrushCursor) {
             app.engine._updateBrushCursor();
@@ -1830,23 +1840,10 @@ export function setupUI(app) {
         };
     };
 
-    // Brush Textures sidebar Sumi sliders (eraser subtool has independent values)
-    const bindModeAwareSumiSlider = (inputId, valId, getTargetKey, suffix = '%', rebuildTip = false) => {
-        const el = document.getElementById(inputId);
-        if (!el) return;
-        el.oninput = (e) => {
-            const val = parseFloat(e.target.value);
-            const valEl = document.getElementById(valId);
-            if (valEl) valEl.innerText = `${Math.round(val)}${suffix}`;
-            const targetKey = typeof getTargetKey === 'function' ? getTargetKey() : getTargetKey;
-            app.updateActiveSetting(targetKey, val);
-            syncSumiLive(rebuildTip);
-        };
-    };
-
-    bindModeAwareSumiSlider('brush-sumi-span', 'sumi-span-val', () => (sumiSettings.mode === 'eraser' ? 'sumiEraserSpan' : 'sumiSpan'), 'px', false);
-    bindModeAwareSumiSlider('brush-sumi-bristles', 'sumi-bristles-val', () => (sumiSettings.mode === 'eraser' ? 'sumiEraserBristles' : 'sumiBristles'), '', true);
-    bindModeAwareSumiSlider('brush-sumi-split', 'sumi-split-val', () => (sumiSettings.mode === 'eraser' ? 'sumiEraserSplit' : 'sumiSplit'), '%', false);
+    // Brush Textures sidebar Sumi sliders
+    bindSumiSlider('brush-sumi-span', 'sumi-span-val', 'sumiSpan', 'px', false);
+    bindSumiSlider('brush-sumi-bristles', 'sumi-bristles-val', 'sumiBristles', '', true);
+    bindSumiSlider('brush-sumi-split', 'sumi-split-val', 'sumiSplit', '%', false);
 
     // Floating #panel-sumi sliders & subtools
     const sliderSumiInk = document.getElementById('slider-sumi-ink');
@@ -1875,11 +1872,19 @@ export function setupUI(app) {
             syncSumiLive(false);
         };
     }
-    bindModeAwareSumiSlider('slider-sumi-bleed', 'val-sumi-bleed', () => {
-        if (sumiSettings.mode === 'water') return 'sumiBleedWater';
-        if (sumiSettings.mode === 'eraser') return 'sumiBleedEraser';
-        return 'sumiBleed';
-    }, '%', false);
+    const sliderSumiBleed = document.getElementById('slider-sumi-bleed');
+    if (sliderSumiBleed) {
+        sliderSumiBleed.oninput = (e) => {
+            const val = parseFloat(e.target.value);
+            const valEl = document.getElementById('val-sumi-bleed');
+            if (valEl) valEl.innerText = `${Math.round(val)}%`;
+            let targetKey = 'sumiBleed';
+            if (sumiSettings.mode === 'water') targetKey = 'sumiBleedWater';
+            else if (sumiSettings.mode === 'eraser') targetKey = 'sumiBleedEraser';
+            app.updateActiveSetting(targetKey, val);
+            syncSumiLive(false);
+        };
+    }
 
     ['draw', 'water', 'blow', 'dry', 'eraser'].forEach(mode => {
         const btn = document.getElementById(`btn-sumi-mode-${mode}`);
@@ -1897,6 +1902,13 @@ export function setupUI(app) {
     if (btnSumiAutoReDip) {
         btnSumiAutoReDip.onclick = () => {
             const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
+            if (drySettings.enabled) {
+                const nextSharp = !(ts && ts.dryAutoSharpen);
+                app.updateActiveSetting('dryAutoSharpen', nextSharp);
+                syncSumiLive(false);
+                app._status(nextSharp ? 'DRY MEDIA: AUTO SHARPEN ON' : 'DRY MEDIA: KEEP TIP WEAR');
+                return;
+            }
             const nextVal = !(ts && ts.sumiAutoReDip !== undefined ? !!ts.sumiAutoReDip : true);
             app.updateActiveSetting('sumiAutoReDip', nextVal);
             syncSumiLive(false);
@@ -1908,6 +1920,11 @@ export function setupUI(app) {
     const btnSumiReDip = document.getElementById('btn-sumi-redip');
     if (btnSumiReDip) {
         btnSumiReDip.onclick = () => {
+            if (drySettings.enabled) {
+                if (app.engine) sharpenDryTool(app.engine);
+                app._status('DRY MEDIA TIP SHARPENED');
+                return;
+            }
             if (app.engine) reDipSumi(app.engine);
             app._status('SUMI BRUSH RE-DIPPED');
         };
@@ -1916,11 +1933,66 @@ export function setupUI(app) {
     const btnSumiDryNow = document.getElementById('btn-sumi-dry-now');
     if (btnSumiDryNow) {
         btnSumiDryNow.onclick = () => {
-            if (app.engine && forceDrySumi(app.engine)) {
-                app._status('SUMI WASH HEAT-DRIED');
+            if (app.toggleSumiDryMode) {
+                app.toggleSumiDryMode();
             }
         };
     }
+
+    // Dry Media 5-Icon Subtools (Charcoal / Graphite / Wax draw modes + Dry Smudge + Dry Eraser) & Shapes
+    ['charcoal', 'graphite', 'wax'].forEach((presetName) => {
+        const btn = document.getElementById(`btn-dry-mode-${presetName}`);
+        if (btn) {
+            btn.onclick = () => {
+                app.updateActiveSetting('drySubTool', 'draw', null, true);
+                applyDryMediaPreset(app, presetName);
+                app._status(`DRY MEDIA: ${presetName.toUpperCase()} DRAW`);
+            };
+        }
+    });
+    ['smudge', 'eraser'].forEach((subName) => {
+        const btn = document.getElementById(`btn-dry-mode-${subName}`);
+        if (btn) {
+            btn.onclick = () => {
+                app.updateActiveSetting('drySubTool', subName);
+                const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
+                if (ts) syncDrySettingsFromTip(ts);
+                if (app.engine) syncDryTip(app.engine);
+                updateDryMediaUI(app);
+                app._status(`DRY MEDIA: DRY ${subName.toUpperCase()}`);
+            };
+        }
+    });
+    ['square', 'triangle', 'mix'].forEach((shapeName) => {
+        const btn = document.getElementById(`btn-dry-shape-${shapeName}`);
+        if (btn) {
+            btn.onclick = () => {
+                app.updateActiveSetting('dryTuftShape', shapeName);
+                syncSumiLive(true);
+                app._status(`DRY SHAPE: ${shapeName.toUpperCase()}`);
+            };
+        }
+    });
+    bindSumiSlider('slider-dry-load', 'val-dry-load', 'dryPigmentLoad', '%', false);
+    bindSumiSlider('slider-dry-wax', 'val-dry-wax', 'dryWaxiness', '%', false);
+    bindSumiSlider('slider-dry-tooth', 'val-dry-tooth', 'dryToothThreshold', '%', false);
+    bindSumiSlider('slider-dry-wear', 'val-dry-wear', 'dryTipWearRate', '%', false);
+    bindSumiSlider('slider-dry-chip', 'val-dry-chip', 'dryDustChipping', '%', false);
+    bindSumiSlider('slider-dry-knock', 'val-dry-knock', 'dryKnockAway', '%', false);
+    const sliderDrySmudge = document.getElementById('slider-dry-smudge');
+    if (sliderDrySmudge) {
+        sliderDrySmudge.oninput = (e) => {
+            const val = parseFloat(e.target.value);
+            const valEl = document.getElementById('val-dry-smudge');
+            if (valEl) valEl.innerText = `${Math.round(val)}%`;
+            const targetKey = (drySettings.subTool || 'draw') === 'smudge' ? 'drySmudgeToolAmount' : 'drySmudge';
+            app.updateActiveSetting(targetKey, val);
+            syncSumiLive(false);
+        };
+    }
+    bindSumiSlider('adv-dry-pressure-gate', 'adv-dry-pressure-gate-val', 'sumiPressureGate', '%', false);
+    bindSumiSlider('adv-dry-tip-angle', 'adv-dry-tip-angle-val', 'sumiTipAngle', '°', false);
+    bindSumiCheck('adv-dry-follow-stroke', 'sumiFollowStroke');
 
     const btnSumiStop = document.getElementById('btn-sumi-stop');
     if (btnSumiStop) {
@@ -1939,7 +2011,7 @@ export function setupUI(app) {
     }
 
     const applySumiQualityUI = (val) => {
-        const q = Math.max(1, Math.min(3, parseInt(val, 10) || 3));
+        const q = Math.max(1, Math.min(3, parseInt(val, 10) || 2));
         const names = { 1: 'FAST 1/2', 2: 'CRISP 3/4', 3: 'FULL 1:1' };
         const msgs = {
             1: 'SUMI SOLVER: FAST 1/2x (MAX FPS FOR WIDE 30% ZOOM)',
@@ -2019,24 +2091,25 @@ export function setupUI(app) {
     bindSumiSlider('adv-sumi-tip-angle', 'adv-sumi-tip-angle-val', 'sumiTipAngle', '°', false);
     bindSumiSlider('adv-sumi-pressure-flow', 'adv-sumi-pressure-flow-val', 'sumiPressureFlow', '%', false);
     bindSumiSlider('adv-sumi-pressure-gate', 'sumi-pressure-gate-val', 'sumiPressureGate', '%', false);
-    bindModeAwareSumiSlider('sumi-max-water', 'max-water-val', () => (sumiSettings.mode === 'eraser' ? 'sumiEraserMaxWater' : 'sumiMaxWater'), '%', false);
+    bindSumiSlider('sumi-max-water', 'max-water-val', 'sumiMaxWater', '%', false);
 
     const syncSumiHeightUi = (useH, src) => {
         const chkPanel = document.getElementById('chk-sumi-use-heightmap');
         const chkAdv = document.getElementById('adv-sumi-use-heightmap');
+        const chkAdvDry = document.getElementById('adv-dry-use-heightmap');
         const btnPanel = document.getElementById('btn-sumi-height-source');
         const btnAdv = document.getElementById('adv-sumi-height-source');
+        const btnAdvDry = document.getElementById('adv-dry-height-source');
         const label = src === 'layer' ? 'LAYER' : 'SURFACE';
         if (chkPanel) chkPanel.checked = !!useH;
         if (chkAdv) chkAdv.checked = !!useH;
-        if (btnPanel) {
-            btnPanel.innerText = label;
-            btnPanel.style.opacity = useH ? '1' : '0.45';
-        }
-        if (btnAdv) {
-            btnAdv.innerText = label;
-            btnAdv.style.opacity = useH ? '1' : '0.45';
-        }
+        if (chkAdvDry) chkAdvDry.checked = !!useH;
+        [btnPanel, btnAdv, btnAdvDry].forEach((b) => {
+            if (b) {
+                b.innerText = label;
+                b.style.opacity = useH ? '1' : '0.45';
+            }
+        });
     };
 
     const bindSumiHeightToggle = (elId) => {
@@ -2053,6 +2126,7 @@ export function setupUI(app) {
     };
     bindSumiHeightToggle('chk-sumi-use-heightmap');
     bindSumiHeightToggle('adv-sumi-use-heightmap');
+    bindSumiHeightToggle('adv-dry-use-heightmap');
 
     const bindSumiSourceBtn = (btnId) => {
         const btn = document.getElementById(btnId);
@@ -2069,6 +2143,7 @@ export function setupUI(app) {
     };
     bindSumiSourceBtn('btn-sumi-height-source');
     bindSumiSourceBtn('adv-sumi-height-source');
+    bindSumiSourceBtn('adv-dry-height-source');
 
     // Advanced Fluid Paint Dynamics
     const bindAdvFluidSlider = (inputId, valId, settingKey, unit = '%') => {

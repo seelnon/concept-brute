@@ -1,5 +1,6 @@
 import { isMobileDevice } from '../colorUtils.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
+import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
 
 function drawChunkSliceToSmudge(smudgeCtx, srcCanvas, px, py, sSz, srcW, srcH) {
     if (!srcCanvas || srcW <= 0 || srcH <= 0 || sSz <= 0) return false;
@@ -54,7 +55,11 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
     maxY = Math.ceil(maxY + 4);
     const w = maxX - minX, h = maxY - minY;
 
+    const hasSel = !!(engine && engine.activeSelectionPath);
     if (w > 0 && h > 0) {
+        if (hasSel && !doesBoxIntersectSelection(engine, minX, minY, maxX, maxY, 1)) {
+            return;
+        }
         if (!engine.segmentCanvas) {
             engine.segmentCanvas = document.createElement('canvas');
             engine.segmentCtx = engine.segmentCanvas.getContext('2d', isMobileDevice ? undefined : { willReadFrequently: true });
@@ -79,6 +84,11 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
             }
         });
 
+        if (hasSel) {
+            const anyInside = applySelectionMaskToCtx(engine, engine.segmentCtx, minX, minY, 0, 0, w, h, 1, 'destination-in');
+            if (!anyInside) return;
+        }
+
         const sCtx = engine.segmentCtx;
         const brushOpac = (engine.brush && engine.brush.opacity !== undefined) ? engine.brush.opacity : 1.0;
 
@@ -100,6 +110,19 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
                 sCtx.globalAlpha = Math.min(1.0, flow * (engine.brush.smudgeFlowBoost ?? 10.0) * effOpac);
                 sCtx.drawImage(engine.smudgeCanvas, -sR, -sR, sSz, sSz);
                 sCtx.restore();
+
+                if (hasSel) {
+                    const padR = Math.ceil(sR * (angle !== 0 ? 1.45 : 1.05)) + 1;
+                    const sx0 = Math.max(0, Math.floor(px - padR));
+                    const sy0 = Math.max(0, Math.floor(py - padR));
+                    const sx1 = Math.min(w, Math.ceil(px + padR));
+                    const sy1 = Math.min(h, Math.ceil(py + padR));
+                    const sw = sx1 - sx0;
+                    const sh = sy1 - sy0;
+                    if (sw > 0 && sh > 0) {
+                        applySelectionMaskToCtx(engine, sCtx, minX + sx0, minY + sy0, sx0, sy0, sw, sh, 1, 'destination-in');
+                    }
+                }
             }
 
             engine.smudgeCtx.save();
@@ -137,6 +160,7 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
             engine.smudgeDirty = true;
         }
 
+        const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
         affectedChunks.forEach((group, id) => {
             const chunk = engine._getChunk(group.cx, group.cy);
             if (chunk) {
@@ -147,12 +171,29 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
                 const iMinX = Math.max(lx, minX), iMinY = Math.max(ly, minY);
                 const iMaxX = Math.min(lx + chunkW, maxX), iMaxY = Math.min(ly + chunkH, maxY);
                 if (iMaxX > iMinX && iMaxY > iMinY) {
+                    if (hasSel && !doesBoxIntersectSelection(engine, iMinX, iMinY, iMaxX, iMaxY, 1)) {
+                        return;
+                    }
                     const lCtx = chunk.ctxs[engine.activeLayer];
                     const layerSet = engine.layerSettings[engine.activeLayer];
 
                     lCtx.save();
                     if (layerSet && layerSet.alphaLock) {
                         lCtx.globalCompositeOperation = 'source-atop';
+                        lCtx.drawImage(engine.segmentCanvas, iMinX - minX, iMinY - minY, iMaxX - iMinX, iMaxY - iMinY, iMinX - lx, iMinY - ly, iMaxX - iMinX, iMaxY - iMinY);
+                    } else if (hasSel) {
+                        const cwPx = chunk.canvases[engine.activeLayer].width;
+                        const chPx = chunk.canvases[engine.activeLayer].height;
+                        const px0 = Math.max(0, Math.floor((iMinX - lx) * scale));
+                        const py0 = Math.max(0, Math.floor((iMinY - ly) * scale));
+                        const px1 = Math.min(cwPx, Math.ceil((iMaxX - lx) * scale));
+                        const py1 = Math.min(chPx, Math.ceil((iMaxY - ly) * scale));
+                        const pw = px1 - px0;
+                        const ph = py1 - py0;
+                        if (pw > 0 && ph > 0) {
+                            applySelectionMaskToCtx(engine, lCtx, lx + px0 / scale, ly + py0 / scale, px0, py0, pw, ph, scale, 'destination-out');
+                        }
+                        lCtx.globalCompositeOperation = 'source-over';
                         lCtx.drawImage(engine.segmentCanvas, iMinX - minX, iMinY - minY, iMaxX - iMinX, iMaxY - iMinY, iMinX - lx, iMinY - ly, iMaxX - iMinX, iMaxY - iMinY);
                     } else {
                         lCtx.clearRect(iMinX - lx, iMinY - ly, iMaxX - iMinX, iMaxY - iMinY);
@@ -182,6 +223,12 @@ export function startSmudgeStroke(engine, worldPos, tip = null) {
     }
     const sz = Math.max(2, worldPos.size || engine.brush.size || 50);
     const sR = sz * 0.5;
+    const hasSel = !!(engine && engine.activeSelectionPath);
+    if (hasSel && !doesBoxIntersectSelection(engine, worldPos.x - sR, worldPos.y - sR, worldPos.x + sR, worldPos.y + sR, 1)) {
+        engine.smudgeDirty = false;
+        return;
+    }
+
     const sCX = engine.isStatic ? 0 : Math.floor((worldPos.x - sR) / engine.chunkSize);
     const eCX = engine.isStatic ? 0 : Math.floor((worldPos.x + sR) / engine.chunkSize);
     const sCY = engine.isStatic ? 0 : Math.floor((worldPos.y - sR) / engine.chunkSize);
@@ -209,6 +256,18 @@ export function startSmudgeStroke(engine, worldPos, tip = null) {
                 sampledAny = true;
             }
         }
+    }
+
+    if (sampledAny && hasSel) {
+        sampledAny = applySelectionMaskToCtx(
+            engine,
+            engine.smudgeCtx,
+            worldPos.x - sR,
+            worldPos.y - sR,
+            0, 0, 128, 128,
+            128 / sz,
+            'destination-in'
+        );
     }
 
     if (sampledAny) {

@@ -5,6 +5,7 @@ import {
   resolveBackupEntry
 } from './backupPool.js';
 import { stopSumiSimLoop } from '../tools/sumiPaint.js';
+import { cloneSelectionPath, bumpSelectionVersion } from '../tools/selection.js';
 
 export function _disposeAction(action) {
   if (!action) return;
@@ -127,8 +128,10 @@ export function undo() {
       redoAction = {
           type: action.type,
           chunks: new Map(),
-          path: this.activeSelectionPath ? [...this.activeSelectionPath] : null,
-          selection: this.floatingSelection ? { ...this.floatingSelection } : null
+          path: cloneSelectionPath(this.activeSelectionPath),
+          selection: this.floatingSelection ? { ...this.floatingSelection } : null,
+          isSelectionApply: !!(action.isSelectionApply || (action.type === 'stroke' && action.selection)),
+          appliedPath: action.appliedPath ? cloneSelectionPath(action.appliedPath) : cloneSelectionPath(this.activeSelectionPath)
       };
 
       if ((action.isSumiStroke || action.sumiPassive) && sumiSolver) {
@@ -161,12 +164,21 @@ export function undo() {
 
       // Restore Selection/Transform state
       if (action.type === 'selection') {
-          this.activeSelectionPath = action.path;
+          sumiSolver?.onSelectionWillChange?.(this);
+          this.activeSelectionPath = cloneSelectionPath(action.path);
+          bumpSelectionVersion(this);
       } else if (action.type === 'transform') {
+          sumiSolver?.onSelectionWillChange?.(this);
           this.floatingSelection = null;
-          this.activeSelectionPath = action.path;
+          this.activeSelectionPath = cloneSelectionPath(action.path);
+          bumpSelectionVersion(this);
       } else if (action.type === 'stroke') {
-          if (action.selection) this.floatingSelection = action.selection;
+          if (action.selection) {
+              sumiSolver?.onSelectionWillChange?.(this);
+              this.floatingSelection = action.selection;
+              this.activeSelectionPath = null;
+              bumpSelectionVersion(this);
+          }
       }
 
       // Dispose action containing selection only after restoring it to this.floatingSelection
@@ -235,8 +247,10 @@ export function redo() {
       undoAction = {
           type: action.type,
           chunks: new Map(),
-          path: this.activeSelectionPath ? [...this.activeSelectionPath] : null,
-          selection: this.floatingSelection ? { ...this.floatingSelection } : null
+          path: cloneSelectionPath(this.activeSelectionPath),
+          selection: this.floatingSelection ? { ...this.floatingSelection } : null,
+          isSelectionApply: !!action.isSelectionApply,
+          appliedPath: action.appliedPath ? cloneSelectionPath(action.appliedPath) : null
       };
 
       if ((action.isSumiStroke || action.sumiPassive) && sumiSolver) {
@@ -264,12 +278,21 @@ export function redo() {
       }
 
       if (action.type === 'selection') {
-          this.activeSelectionPath = action.path;
+          sumiSolver?.onSelectionWillChange?.(this);
+          this.activeSelectionPath = cloneSelectionPath(action.path);
+          bumpSelectionVersion(this);
       } else if (action.type === 'transform') {
+          sumiSolver?.onSelectionWillChange?.(this);
           this.floatingSelection = action.selection;
           this.activeSelectionPath = null;
+          bumpSelectionVersion(this);
       } else if (action.type === 'stroke') {
-          if (action.selection) this.floatingSelection = null; // Re-applying stroke clears the "source" floating selection
+          if (action.selection || action.isSelectionApply) {
+              sumiSolver?.onSelectionWillChange?.(this);
+              this.floatingSelection = null; // Re-applying stroke clears the "source" floating selection
+              this.activeSelectionPath = action.appliedPath ? cloneSelectionPath(action.appliedPath) : null;
+              bumpSelectionVersion(this);
+          }
       }
 
       this._disposeAction(action);
@@ -295,6 +318,14 @@ export function captureFloatingSelectionState() {
     scale: sel.scale !== undefined ? sel.scale : 1,
     scaleX: sel.scaleX !== undefined ? sel.scaleX : (sel.scale ?? 1),
     scaleY: sel.scaleY !== undefined ? sel.scaleY : (sel.scale ?? 1),
+    skewX: sel.skewX || 0,
+    skewY: sel.skewY || 0,
+    cornerOffsets: sel.cornerOffsets ? {
+      tl: { x: sel.cornerOffsets.tl?.x || 0, y: sel.cornerOffsets.tl?.y || 0 },
+      tr: { x: sel.cornerOffsets.tr?.x || 0, y: sel.cornerOffsets.tr?.y || 0 },
+      bl: { x: sel.cornerOffsets.bl?.x || 0, y: sel.cornerOffsets.bl?.y || 0 },
+      br: { x: sel.cornerOffsets.br?.x || 0, y: sel.cornerOffsets.br?.y || 0 }
+    } : null,
     rotation: sel.rotation || 0,
     opacity: sel.opacity !== undefined ? sel.opacity : 1,
     mirrorX: !!sel.mirrorX,
@@ -311,17 +342,25 @@ export function restoreFloatingSelectionState(state) {
   sel.scale = state.scale;
   sel.scaleX = state.scaleX;
   sel.scaleY = state.scaleY;
+  sel.skewX = state.skewX || 0;
+  sel.skewY = state.skewY || 0;
+  sel.cornerOffsets = state.cornerOffsets ? {
+    tl: { x: state.cornerOffsets.tl?.x || 0, y: state.cornerOffsets.tl?.y || 0 },
+    tr: { x: state.cornerOffsets.tr?.x || 0, y: state.cornerOffsets.tr?.y || 0 },
+    bl: { x: state.cornerOffsets.bl?.x || 0, y: state.cornerOffsets.bl?.y || 0 },
+    br: { x: state.cornerOffsets.br?.x || 0, y: state.cornerOffsets.br?.y || 0 }
+  } : null;
   sel.rotation = state.rotation;
   sel.opacity = state.opacity;
   sel.mirrorX = state.mirrorX;
   sel.mirrorY = state.mirrorY;
   if (state.pins) {
-    sel.pins = state.pins.map(p => ({ ...p }));
+    sel.pins = state.pins.map(p => ({ ...p })) ;
   } else {
     sel.pins = null;
   }
   
-  if (this.warpSelectionImage) {
+  if (this.warpSelectionImage && !(this.gpuRenderer && this.gpuRenderer.supported)) {
       this.warpSelectionImage(this);
   }
   this._updateSelectionPreview();
@@ -483,9 +522,14 @@ async function serializeHistoryState(historyArray, options = {}) {
     if (background && !(await yieldBackgroundSlice(shouldAbort))) {
       return { aborted: true };
     }
+    let safePath = null;
+    if (Array.isArray(action.path)) {
+      const vecSubs = action.path.filter(s => s && s.kind !== 'mask');
+      safePath = vecSubs.length > 0 ? JSON.parse(JSON.stringify(vecSubs)) : null;
+    }
     const act = {
       type: action.type,
-      path: action.path ? JSON.parse(JSON.stringify(action.path)) : null,
+      path: safePath,
       zoom: action.zoom,
       pan: action.pan ? { ...action.pan } : null,
     };
@@ -607,6 +651,14 @@ async function serializeHistoryState(historyArray, options = {}) {
         scale: action.selection.scale,
         scaleX: action.selection.scaleX,
         scaleY: action.selection.scaleY,
+        skewX: action.selection.skewX || 0,
+        skewY: action.selection.skewY || 0,
+        cornerOffsets: action.selection.cornerOffsets ? {
+          tl: { x: action.selection.cornerOffsets.tl?.x || 0, y: action.selection.cornerOffsets.tl?.y || 0 },
+          tr: { x: action.selection.cornerOffsets.tr?.x || 0, y: action.selection.cornerOffsets.tr?.y || 0 },
+          bl: { x: action.selection.cornerOffsets.bl?.x || 0, y: action.selection.cornerOffsets.bl?.y || 0 },
+          br: { x: action.selection.cornerOffsets.br?.x || 0, y: action.selection.cornerOffsets.br?.y || 0 }
+        } : null,
         rotation: action.selection.rotation,
         opacity: action.selection.opacity,
         mirrorX: action.selection.mirrorX,
