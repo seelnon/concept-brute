@@ -13,6 +13,12 @@
 
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { getCachedSelectionBounds } from './selection.js';
+import {
+  compileSpecsAsync,
+  ensureSpecsSync,
+  cleanupPendingProgs,
+  yieldBrowserSlice
+} from '../engine/shaderCompiler.js';
 
 const TILE_SIZE = 256;
 const WORK_SIZE = 1024;
@@ -152,11 +158,13 @@ void main() {
 `;
 
 export class GpuEraserSolver {
-  constructor(gpuRenderer) {
+  constructor(gpuRenderer, opts = {}) {
     this.gpuRenderer = gpuRenderer;
     this.gl = gpuRenderer.gl;
     this.ready = false;
+    this._resourcesReady = false;
     this._pipelinesWarmed = false;
+    this._pendingProgs = new Map();
 
     this.active = false;
     this.lastBrushOpacity = 1.0;
@@ -169,26 +177,48 @@ export class GpuEraserSolver {
     this.instanceCap = INITIAL_STAMP_CAP;
     this.instanceData = new Float32Array(this.instanceCap * FLOATS_PER_STAMP);
 
-    this._init();
+    if (!opts.deferCompile) {
+      this.ensureReadySync();
+    }
   }
 
-  _createProgram(vsSrc, fsSrc) {
-    const gl = this.gl;
-    const vs = this.gpuRenderer._compileShader(gl.VERTEX_SHADER, vsSrc);
-    const fs = this.gpuRenderer._compileShader(gl.FRAGMENT_SHADER, fsSrc);
-    if (!vs || !fs) return null;
-    const prog = gl.createProgram();
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      console.error('EraserGpu Program Link Error:', gl.getProgramInfoLog(prog));
-      gl.deleteProgram(prog);
-      return null;
-    }
-    return prog;
+  _getProgramSpecs() {
+    if (this._programSpecs) return this._programSpecs;
+    this._programSpecs = [
+      {
+        prop: 'progRectMap',
+        locsProp: 'rectLocs',
+        vs: RECT_MAP_VS,
+        fs: BLIT_FS,
+        label: 'Eraser:rectMap',
+        uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex']
+      },
+      {
+        prop: 'progStamp',
+        locsProp: 'stampLocs',
+        vs: STAMP_VS,
+        fs: STAMP_FS,
+        label: 'Eraser:stamp',
+        uniforms: ['u_dstRect', 'u_tip', 'u_hasTip', 'u_hasSelMask', 'u_selMask', 'u_selMaskRect']
+      },
+      {
+        prop: 'progComposite',
+        locsProp: 'compLocs',
+        vs: QUAD_UNIT_VS,
+        fs: COMPOSITE_FS,
+        label: 'Eraser:composite',
+        uniforms: ['u_orig', 'u_mask', 'u_brushOpacity']
+      },
+      {
+        prop: 'progCommitMask',
+        locsProp: 'commitLocs',
+        vs: QUAD_UNIT_VS,
+        fs: COMMIT_MASK_FS,
+        label: 'Eraser:commitMask',
+        uniforms: ['u_mask', 'u_brushOpacity']
+      }
+    ];
+    return this._programSpecs;
   }
 
   _makeTexFBO(w, h, linear = true) {
@@ -216,19 +246,10 @@ export class GpuEraserSolver {
     return { tex, fbo };
   }
 
-  _init() {
+  _initResources() {
+    if (this._resourcesReady) return true;
     const gl = this.gl;
-    if (!gl) return;
-
-    this.progRectMap = this._createProgram(RECT_MAP_VS, BLIT_FS);
-    this.progStamp = this._createProgram(STAMP_VS, STAMP_FS);
-    this.progComposite = this._createProgram(QUAD_UNIT_VS, COMPOSITE_FS);
-    this.progCommitMask = this._createProgram(QUAD_UNIT_VS, COMMIT_MASK_FS);
-
-    if (!this.progRectMap || !this.progStamp || !this.progComposite || !this.progCommitMask) {
-      this.dispose();
-      return;
-    }
+    if (!gl || gl.isContextLost()) return false;
 
     this.workOrig = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true);
     this.workMask = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false);
@@ -238,7 +259,7 @@ export class GpuEraserSolver {
 
     if (!this.workOrig || !this.workMask || !this.workOut || !this.tileCommitMask || !this.chunkBlitFbo) {
       this.dispose();
-      return;
+      return false;
     }
 
     // Instanced VAO for batched stamp quads
@@ -299,33 +320,37 @@ export class GpuEraserSolver {
       if (t) this.tilePool.push(t);
     }
 
-    // Cache uniform locations
-    this.rectLocs = {
-      u_srcRect: gl.getUniformLocation(this.progRectMap, 'u_srcRect'),
-      u_dstRect: gl.getUniformLocation(this.progRectMap, 'u_dstRect'),
-      u_uvSubRect: gl.getUniformLocation(this.progRectMap, 'u_uvSubRect'),
-      u_tex: gl.getUniformLocation(this.progRectMap, 'u_tex')
-    };
-    this.stampLocs = {
-      u_dstRect: gl.getUniformLocation(this.progStamp, 'u_dstRect'),
-      u_tip: gl.getUniformLocation(this.progStamp, 'u_tip'),
-      u_hasTip: gl.getUniformLocation(this.progStamp, 'u_hasTip'),
-      u_hasSelMask: gl.getUniformLocation(this.progStamp, 'u_hasSelMask'),
-      u_selMask: gl.getUniformLocation(this.progStamp, 'u_selMask'),
-      u_selMaskRect: gl.getUniformLocation(this.progStamp, 'u_selMaskRect')
-    };
-    this.compLocs = {
-      u_orig: gl.getUniformLocation(this.progComposite, 'u_orig'),
-      u_mask: gl.getUniformLocation(this.progComposite, 'u_mask'),
-      u_brushOpacity: gl.getUniformLocation(this.progComposite, 'u_brushOpacity')
-    };
-    this.commitLocs = {
-      u_mask: gl.getUniformLocation(this.progCommitMask, 'u_mask'),
-      u_brushOpacity: gl.getUniformLocation(this.progCommitMask, 'u_brushOpacity')
-    };
-
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this._resourcesReady = true;
+    return true;
+  }
+
+  ensureReadySync() {
+    if (this.ready) return true;
+    if (!this._initResources()) return false;
+    const ok = ensureSpecsSync(this.gl, this, this._getProgramSpecs(), 'core');
+    if (!ok) {
+      this.dispose();
+      return false;
+    }
+    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
     this.ready = true;
+    return true;
+  }
+
+  async ensureReadyAsync(opts = {}) {
+    if (this.ready) return true;
+    if (!this._initResources()) return false;
+    const ok = await compileSpecsAsync(this.gl, this, this._getProgramSpecs(), {
+      tier: 'core',
+      ...opts
+    });
+    if (!ok || !this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) {
+      return false;
+    }
+    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+    this.ready = true;
+    return true;
   }
 
   _ensureInstanceCapacity(count) {
@@ -354,10 +379,7 @@ export class GpuEraserSolver {
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  prewarmPipelines(tipCanvas = null, tipKey = null) {
-    const gl = this.gl;
-    if (!this.ready || !gl || gl.isContextLost() || !this.gpuRenderer?.vao) return;
-
+  _preparePrewarmState(tipCanvas, tipKey) {
     if (!this._commitCanvas) {
       this._commitCanvas = document.createElement('canvas');
       this._commitCanvas.width = TILE_SIZE;
@@ -365,101 +387,146 @@ export class GpuEraserSolver {
       this._commitCtx = this._commitCanvas.getContext('2d');
       this._readBuf = new Uint8Array(TILE_SIZE * TILE_SIZE * 4);
     }
-
     if (tipCanvas && tipKey !== null) {
       this.uploadTipCanvas(tipCanvas, tipKey);
     }
+  }
 
+  _runPrewarmClear(gl) {
+    gl.disable(gl.BLEND);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0, 0, 4, 4);
+    gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+    gl.clearColor(0, 0, 0, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workOrig.fbo);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workMask.fbo);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  _runPrewarmStep(gl, stepIdx) {
+    gl.disable(gl.BLEND);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0, 0, 4, 4);
+    gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+
+    if (stepIdx === 0) {
+      gl.bindVertexArray(this.gpuRenderer.vao);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.workOut.fbo);
+      gl.useProgram(this.progRectMap);
+      gl.uniform4f(this.rectLocs.u_srcRect, 0, 0, TILE_SIZE, TILE_SIZE);
+      gl.uniform4f(this.rectLocs.u_dstRect, 0, 0, WORK_SIZE, WORK_SIZE);
+      gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.workOrig.tex);
+      gl.uniform1i(this.rectLocs.u_tex, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else if (stepIdx === 1) {
+      this.instanceData[0] = 2;
+      this.instanceData[1] = 2;
+      this.instanceData[2] = 4;
+      this.instanceData[3] = 4;
+      this.instanceData[4] = 1;
+      this.instanceData[5] = 0;
+      this.instanceData[6] = 1;
+      this.instanceData[7] = 0;
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.workMask.fbo);
+      gl.useProgram(this.progStamp);
+      gl.uniform4f(this.stampLocs.u_dstRect, 0, 0, WORK_SIZE, WORK_SIZE);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.uniform1i(this.stampLocs.u_tip, 0);
+      gl.uniform1i(this.stampLocs.u_hasTip, 1);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.uniform1i(this.stampLocs.u_selMask, 1);
+      gl.uniform1i(this.stampLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.stampLocs.u_selMaskRect, 0, 0, 1, 1);
+      gl.activeTexture(gl.TEXTURE0);
+
+      gl.bindVertexArray(this.stampVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instanceData.subarray(0, FLOATS_PER_STAMP));
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.MAX);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.disable(gl.BLEND);
+    } else if (stepIdx === 2) {
+      gl.bindVertexArray(this.gpuRenderer.vao);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.workOut.fbo);
+      gl.useProgram(this.progComposite);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.workOrig.tex);
+      gl.uniform1i(this.compLocs.u_orig, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.workMask.tex);
+      gl.uniform1i(this.compLocs.u_mask, 1);
+      gl.uniform1f(this.compLocs.u_brushOpacity, 1.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else if (stepIdx === 3) {
+      gl.bindVertexArray(this.gpuRenderer.vao);
+      gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.tileCommitMask.fbo);
+      gl.useProgram(this.progCommitMask);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.workMask.tex);
+      gl.uniform1i(this.commitLocs.u_mask, 0);
+      gl.uniform1f(this.commitLocs.u_brushOpacity, 1.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+  }
+
+  prewarmPipelines(tipCanvas = null, tipKey = null) {
+    const gl = this.gl;
+    if (!this.ready && !this.ensureReadySync()) return;
+    if (!gl || gl.isContextLost() || !this.gpuRenderer?.vao) return;
+
+    this._preparePrewarmState(tipCanvas, tipKey);
     if (this._pipelinesWarmed) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.activeTexture(gl.TEXTURE0);
       return;
     }
 
-    gl.disable(gl.BLEND);
-    gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(0, 0, 4, 4);
-    gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
-    gl.clearColor(0, 0, 0, 0);
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workOrig.fbo);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workMask.fbo);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-
-    // 1. progRectMap
-    gl.bindVertexArray(this.gpuRenderer.vao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workOut.fbo);
-    gl.useProgram(this.progRectMap);
-    gl.uniform4f(this.rectLocs.u_srcRect, 0, 0, TILE_SIZE, TILE_SIZE);
-    gl.uniform4f(this.rectLocs.u_dstRect, 0, 0, WORK_SIZE, WORK_SIZE);
-    gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.workOrig.tex);
-    gl.uniform1i(this.rectLocs.u_tex, 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-    // 2. progStamp (instanced + gl.MAX)
-    this.instanceData[0] = 2;
-    this.instanceData[1] = 2;
-    this.instanceData[2] = 4;
-    this.instanceData[3] = 4;
-    this.instanceData[4] = 1;
-    this.instanceData[5] = 0;
-    this.instanceData[6] = 1;
-    this.instanceData[7] = 0;
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workMask.fbo);
-    gl.useProgram(this.progStamp);
-    gl.uniform4f(this.stampLocs.u_dstRect, 0, 0, WORK_SIZE, WORK_SIZE);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
-    gl.uniform1i(this.stampLocs.u_tip, 0);
-    gl.uniform1i(this.stampLocs.u_hasTip, 1);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
-    gl.uniform1i(this.stampLocs.u_selMask, 1);
-    gl.uniform1i(this.stampLocs.u_hasSelMask, 0);
-    gl.uniform4f(this.stampLocs.u_selMaskRect, 0, 0, 1, 1);
-    gl.activeTexture(gl.TEXTURE0);
-
-    gl.bindVertexArray(this.stampVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instanceData.subarray(0, FLOATS_PER_STAMP));
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
-
-    gl.enable(gl.BLEND);
-    gl.blendEquation(gl.MAX);
-    gl.blendFunc(gl.ONE, gl.ONE);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
-    gl.blendEquation(gl.FUNC_ADD);
-    gl.disable(gl.BLEND);
-
-    // 3. progComposite
-    gl.bindVertexArray(this.gpuRenderer.vao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workOut.fbo);
-    gl.useProgram(this.progComposite);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.workOrig.tex);
-    gl.uniform1i(this.compLocs.u_orig, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.workMask.tex);
-    gl.uniform1i(this.compLocs.u_mask, 1);
-    gl.uniform1f(this.compLocs.u_brushOpacity, 1.0);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-    // 4. progCommitMask
-    gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.tileCommitMask.fbo);
-    gl.useProgram(this.progCommitMask);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.workMask.tex);
-    gl.uniform1i(this.commitLocs.u_mask, 0);
-    gl.uniform1f(this.commitLocs.u_brushOpacity, 1.0);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-
+    this._runPrewarmClear(gl);
+    for (let s = 0; s < 4; s++) {
+      this._runPrewarmStep(gl, s);
+    }
     this._restoreDefaultGlState();
     this._pipelinesWarmed = true;
+  }
+
+  async prewarmPipelinesAsync(tipCanvas = null, tipKey = null, opts = {}) {
+    const gl = this.gl;
+    if (!this.ready && !(await this.ensureReadyAsync(opts))) return false;
+    if (!gl || gl.isContextLost() || !this.gpuRenderer?.vao || opts.shouldAbort?.()) return false;
+
+    this._preparePrewarmState(tipCanvas, tipKey);
+    if (this._pipelinesWarmed) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.activeTexture(gl.TEXTURE0);
+      return true;
+    }
+
+    const yieldMs = opts.yieldMs !== undefined ? opts.yieldMs : 10;
+    const preferRaf = !!opts.preferRaf;
+    this._runPrewarmClear(gl);
+    this._restoreDefaultGlState();
+
+    for (let s = 0; s < 4; s++) {
+      await yieldBrowserSlice(yieldMs, preferRaf);
+      if (!this.ready || gl.isContextLost() || opts.shouldAbort?.()) return false;
+      this._runPrewarmStep(gl, s);
+      this._restoreDefaultGlState();
+      opts.onPipelineProgress?.(s + 1, 4);
+    }
+    this._pipelinesWarmed = true;
+    return true;
   }
 
   _allocTileGpu() {
@@ -1132,6 +1199,7 @@ export class GpuEraserSolver {
   dispose() {
     const gl = this.gl;
     if (!gl) return;
+    cleanupPendingProgs(gl, this);
     this._releaseAllTiles();
     for (const t of this.tilePool) {
       this._destroyTileGpu(t);
@@ -1152,10 +1220,15 @@ export class GpuEraserSolver {
     [this.progRectMap, this.progStamp, this.progComposite, this.progCommitMask].forEach((p) => {
       if (p) gl.deleteProgram(p);
     });
+    this.progRectMap = null;
+    this.progStamp = null;
+    this.progComposite = null;
+    this.progCommitMask = null;
     this._commitCanvas = null;
     this._commitCtx = null;
     this._readBuf = null;
     this.ready = false;
+    this._resourcesReady = false;
     this.active = false;
     this._pipelinesWarmed = false;
     this._uploadedTipKey = null;

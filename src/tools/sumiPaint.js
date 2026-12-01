@@ -1,9 +1,8 @@
 import { hexToRgb } from '../colorUtils.js';
+import { TOOLS } from '../constants.js';
 import { GpuSumiSolver } from './sumiPaintGpu.js';
 import {
   drySettings,
-  syncDrySettingsFromTip,
-  syncDryTip,
   renderDryBristlePreview,
   updateDryMediaUI,
   flushDryBrushCaches
@@ -910,33 +909,60 @@ export function reDipSumi(engine) {
   renderSumiBristlePreview(engine);
 }
 
-export function warmSumiSolver(engine) {
+export function getGpuSumiSolver(engine, opts = {}) {
   const gr = engine?.gpuRenderer;
   if (!gr || !gr.supported || gr._contextLost) return null;
   if (!gr.sumiSolver) {
-    gr.sumiSolver = new GpuSumiSolver(gr);
+    gr.sumiSolver = new GpuSumiSolver(gr, opts);
+  } else if (!opts.deferCompile && !gr.sumiSolver.ready && gr.sumiSolver.ensureReadySync) {
+    gr.sumiSolver.ensureReadySync();
   }
+  return gr.sumiSolver;
+}
+
+function _applyPendingSumiState(engine, solver, skipPrewarm = false) {
+  const gr = engine?.gpuRenderer;
   const curPid = engine.currentProjectId || 'default';
   if (
+    gr &&
     curPid !== '__prewarm_scratch__' &&
     gr._pendingSumiPores &&
     gr._pendingSumiPores.projId === curPid &&
-    gr.sumiSolver.importPassiveArchiveFromStorage
+    solver.importPassiveArchiveFromStorage
   ) {
     const pending = gr._pendingSumiPores;
     gr._pendingSumiPores = null;
-    gr.sumiSolver.importPassiveArchiveFromStorage(engine, curPid, pending.payload);
+    solver.importPassiveArchiveFromStorage(engine, curPid, pending.payload);
   }
-  if (gr.sumiSolver.setSolverQuality) {
-    gr.sumiSolver.setSolverQuality(sumiSettings.solverQuality ?? 3, engine);
+  if (solver.setSolverQuality) {
+    solver.setSolverQuality(sumiSettings.solverQuality ?? 3, engine, skipPrewarm);
   }
-  if (gr.sumiSolver.updateZoomProjection) {
-    gr.sumiSolver.updateZoomProjection(engine, !!sumiSettings.zoomProject);
+  if (solver.updateZoomProjection) {
+    solver.updateZoomProjection(engine, !!sumiSettings.zoomProject);
   }
-  if (gr.sumiSolver.ready && gr.sumiSolver.prewarmPipelines) {
-    gr.sumiSolver.prewarmPipelines(engine);
+}
+
+export function warmSumiSolver(engine) {
+  const solver = getGpuSumiSolver(engine, { deferCompile: false });
+  if (!solver) return null;
+  _applyPendingSumiState(engine, solver, false);
+  if (solver.ready && solver.prewarmPipelines) {
+    solver.prewarmPipelines(engine);
   }
-  return gr.sumiSolver;
+  return solver;
+}
+
+export async function warmSumiSolverAsync(engine, opts = {}) {
+  const solver = getGpuSumiSolver(engine, { deferCompile: true });
+  if (!solver) return null;
+  if (opts.shouldAbort?.()) return null;
+  _applyPendingSumiState(engine, solver, true);
+  const ok = await solver.ensureReadyAsync(opts);
+  if (!ok || opts.shouldAbort?.()) return null;
+  if (!opts.skipPipelinePrewarm && solver.prewarmPipelinesAsync) {
+    await solver.prewarmPipelinesAsync(engine, opts);
+  }
+  return solver;
 }
 
 function stopLiveSimLoop() {
@@ -1090,29 +1116,28 @@ export function initSumiPaint(app) {
 }
 
 export function activateSumiPaint(app) {
+  drySettings.enabled = false;
   const panel = document.getElementById('panel-sumi');
   if (panel) panel.classList.remove('hidden');
   if (app && app.getCurrentTipSettings) {
     const ts = app.getCurrentTipSettings();
     if (ts) {
       syncSumiSettingsFromTip(ts);
-      syncDrySettingsFromTip(ts);
     }
   }
   _lastKnownTip = app?.engine?.brush?.tip || null;
   _brush.rebuildTufts(getActiveSumiBristles(sumiSettings), _lastKnownTip);
-  syncDryTip(app?.engine || null);
   updateSumiSubtoolUI(sumiSettings.mode);
   updateDryMediaUI(app);
   updateSumiActiveSolversUI(app?.engine || null);
-  app._status(drySettings.enabled ? 'DRY MEDIA (CHALK·WAX) ACTIVE' : 'SUMI-E INK ACTIVE');
+  app._status(`SUMI-E INK: ${(sumiSettings.mode || 'draw').toUpperCase()}`);
 }
 
-export function deactivateSumiPaint(app) {
+export function deactivateSumiPaint(app, nextTool = null) {
   const panel = document.getElementById('panel-sumi');
-  if (panel) panel.classList.add('hidden');
+  if (panel && nextTool !== TOOLS.DRY) panel.classList.add('hidden');
   if (app && app.engine) {
-    flushSumiToChunks(app.engine, false);
+    flushSumiToChunks(app.engine, nextTool === TOOLS.DRY);
     flushDryBrushCaches(app.engine);
   }
 }

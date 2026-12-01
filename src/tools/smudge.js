@@ -49,12 +49,15 @@ function mixPremul01Ryb(prA, pgA, pbA, aA, prB, pgB, pbB, aB, t, outArr, outOff)
   outArr[outOff + 3] = outA;
 }
 
-function getGpuSmudgeSolver(engine) {
+function getGpuSmudgeSolver(engine, opts = {}) {
   const gr = engine && engine.gpuRenderer;
   if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
   if (!gr.smudgeSolver) {
-    gr.smudgeSolver = new GpuSmudgeSolver(gr);
+    gr.smudgeSolver = new GpuSmudgeSolver(gr, opts);
+  } else if (!opts.deferCompile && !gr.smudgeSolver.ready) {
+    gr.smudgeSolver.ensureReadySync();
   }
+  if (opts.deferCompile) return gr.smudgeSolver;
   return gr.smudgeSolver.ready ? gr.smudgeSolver : null;
 }
 
@@ -565,8 +568,27 @@ export function warmSmudgeSolver(engine) {
   if (solver && solver.prewarmPipelines) {
     solver.prewarmPipelines(engine, _tipMask, _smudgeTipVersionCounter);
   }
-  if (engine.gpuRenderer && engine.gpuRenderer.sumiSolver && typeof engine.gpuRenderer.sumiSolver.prewarmPipelines === 'function') {
+  if (engine.gpuRenderer?.sumiSolver?.ready && typeof engine.gpuRenderer.sumiSolver.prewarmPipelines === 'function') {
     engine.gpuRenderer.sumiSolver.prewarmPipelines(engine);
+  }
+  return solver;
+}
+
+export async function warmSmudgeSolverAsync(engine, opts = {}) {
+  if (!engine) return null;
+  ensureSmudgeBuffers(engine);
+  const airbrush = (engine.brush && engine.brush.airbrush) || 0;
+  const effectiveTip = getEffectiveSmudgeTip(engine.brush?.tip, airbrush);
+  updateTipMaskCache(effectiveTip, airbrush);
+  const solver = getGpuSmudgeSolver(engine, { deferCompile: true });
+  if (!solver) return null;
+  const ready = await solver.ensureReadyAsync(opts);
+  if (!ready || opts.shouldAbort?.()) return null;
+  await solver.prewarmPipelinesAsync(engine, _tipMask, _smudgeTipVersionCounter, opts);
+  if (opts.shouldAbort?.()) return solver;
+  const sumi = engine.gpuRenderer?.sumiSolver;
+  if (sumi?.ready && typeof sumi.prewarmPipelinesAsync === 'function') {
+    await sumi.prewarmPipelinesAsync(engine, opts);
   }
   return solver;
 }

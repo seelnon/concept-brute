@@ -643,6 +643,8 @@ export class GPURenderer {
       u_surfacePatchMix: gl.getUniformLocation(this.quadProgram, 'u_surfacePatchMix'),
       u_surfaceSeed: gl.getUniformLocation(this.quadProgram, 'u_surfaceSeed'),
       u_surfaceDebrisOffMask: gl.getUniformLocation(this.quadProgram, 'u_surfaceDebrisOffMask'),
+      u_surfaceDebrisInvScale: gl.getUniformLocation(this.quadProgram, 'u_surfaceDebrisInvScale'),
+      u_surfaceDebrisSpread: gl.getUniformLocation(this.quadProgram, 'u_surfaceDebrisSpread'),
       u_ccLut: gl.getUniformLocation(this.quadProgram, 'u_ccLut'),
       u_ccActive: gl.getUniformLocation(this.quadProgram, 'u_ccActive'),
       u_ccLutSize: gl.getUniformLocation(this.quadProgram, 'u_ccLutSize')
@@ -1308,6 +1310,8 @@ export class GPURenderer {
     gl.uniform1f(this.quadLocs.u_surfacePatchMix, surfUniforms.patchMix ?? 0.58);
     gl.uniform1f(this.quadLocs.u_surfaceSeed, surfUniforms.seed ?? 1337);
     gl.uniform1f(this.quadLocs.u_surfaceDebrisOffMask, surfUniforms.debrisOffMask ?? 0.0);
+    gl.uniform1f(this.quadLocs.u_surfaceDebrisInvScale, surfUniforms.debrisInvScale ?? (1.0 / 380.0));
+    gl.uniform1f(this.quadLocs.u_surfaceDebrisSpread, surfUniforms.debrisSpread ?? 0.45);
 
     // 2. Static Mode: Drop Shadow, Brutalist Border, and Paper/Material Surface
     //    Infinite Mode: Full-viewport tiled material quad (if active & visible)

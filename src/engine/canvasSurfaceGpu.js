@@ -1090,7 +1090,7 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
   const mapRgba = new Uint8Array(len * 4);
   const poreRgba = new Uint8Array(len * 4);
 
-  const anyEnabled = (dt.specks !== false || dt.woodChips !== false || dt.fibers !== false || dt.cracks !== false || dt.folds !== false || dt.wear !== false);
+  const anyEnabled = !!(dt.specks || dt.woodChips || dt.fibers || dt.cracks || dt.folds || dt.wear);
   if (patchMix > 0.01 && anyEnabled) {
     const blendOver = (idx, r01, g01, b01, a) => {
       if (a <= 0.002) return;
@@ -1105,7 +1105,7 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     const pScale = smoothstep(0.02, 0.98, patchMix);
 
     // 1. Irregular Scuffed / Weathered Blotches & Patches
-    if (dt.wear !== false) {
+    if (dt.wear) {
       const wearSeed = seed + 701;
       const count = Math.max(2, Math.round(2 + pScale * 14));
       for (let i = 0; i < count; i++) {
@@ -1158,7 +1158,7 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     }
 
     // 2. Paper Folds & Soft Creases
-    if (dt.folds !== false) {
+    if (dt.folds) {
       const foldSeed = seed + 503;
       const count = Math.max(1, Math.round(1 + pScale * 10));
       for (let i = 0; i < count; i++) {
@@ -1221,7 +1221,7 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     }
 
     // 3. Hairline Cracks & Micro-Fissures
-    if (dt.cracks !== false) {
+    if (dt.cracks) {
       const crackSeed = seed + 401;
       const count = Math.max(2, Math.round(2 + pScale * 20));
       for (let i = 0; i < count; i++) {
@@ -1279,7 +1279,7 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     }
 
     // 4. Stray Bast Fibers & Curved Micro-Hairs
-    if (dt.fibers !== false) {
+    if (dt.fibers) {
       const fibSeed = seed + 307;
       const count = Math.max(4, Math.round(4 + pScale * 34));
       for (let i = 0; i < count; i++) {
@@ -1343,7 +1343,7 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     }
 
     // 5. Wood & Bark Chips / Oatmeal Flecks
-    if (dt.woodChips !== false) {
+    if (dt.woodChips) {
       const chipSeed = seed + 211;
       const count = Math.max(4, Math.round(4 + pScale * 30));
       for (let i = 0; i < count; i++) {
@@ -1400,7 +1400,7 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     }
 
     // 6. Specks & Mineral / Chaff Flecks
-    if (dt.specks !== false) {
+    if (dt.specks) {
       const speckSeed = seed + 109;
       const count = Math.max(16, Math.round(16 + pScale * 204));
       for (let i = 0; i < count; i++) {
@@ -1755,12 +1755,12 @@ export const SURFACE_DEBRIS_BITS = {
 
 export function createDefaultDebrisTypes() {
   return {
-    specks: true,
-    woodChips: true,
-    fibers: true,
-    cracks: true,
-    folds: true,
-    wear: true
+    specks: false,
+    woodChips: false,
+    fibers: false,
+    cracks: false,
+    folds: false,
+    wear: false
   };
 }
 
@@ -1849,7 +1849,7 @@ export class CanvasSurfaceManager {
     const dt = this.debrisTypes || createDefaultDebrisTypes();
     let mask = 0;
     for (const key in SURFACE_DEBRIS_BITS) {
-      if (dt[key] === false) {
+      if (!dt[key]) {
         mask |= SURFACE_DEBRIS_BITS[key];
       }
     }

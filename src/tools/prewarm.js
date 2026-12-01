@@ -1,28 +1,28 @@
 import { TOOLS, LAYERS_COUNT } from '../constants.js';
 import { _paintOnChunks } from '../engine/stroke.js';
 import {
-  warmWireframeSolver,
+  warmWireframeSolverAsync,
   startWireframeStroke,
   paintWireframeMove,
   endWireframeStroke,
   cancelWireframeStroke
 } from './wireframe.js';
 import {
-  warmMainBrushSolver,
+  warmMainBrushSolverAsync,
   startMainBrushStroke,
   endMainBrushStroke,
   cancelMainBrushStroke
 } from './mainBrushGpu.js';
 import { normalizeSelectionPath, drawSelectionMask } from './selection.js';
 import {
-  warmSmudgeSolver,
+  warmSmudgeSolverAsync,
   startSmudgeStroke,
   paintSmudgeOnChunks,
   endSmudgeStroke,
   cancelSmudgeStroke
 } from './smudge.js';
 import {
-  warmLiquifySolver,
+  warmLiquifySolverAsync,
   startLiquifyStroke,
   paintLiquifyStroke,
   endLiquifyStroke,
@@ -32,16 +32,16 @@ import {
 } from './liquify.js';
 import {
   fluidSettings,
-  warmFluidSolver,
+  warmFluidSolverAsync,
   startFluidPaintStroke,
   paintFluidOnChunks,
   endFluidPaintStroke,
   cancelFluidAfterEffect
 } from './fluidPaint.js';
-import { oilSettings, warmOilSolver } from './oilPaint.js';
+import { oilSettings, warmOilSolverAsync } from './oilPaint.js';
 import {
   airSettings,
-  warmAirSolver,
+  warmAirSolverAsync,
   startAirPaintStroke,
   paintAirIncrementally,
   endAirPaintStroke,
@@ -52,7 +52,7 @@ import {
   sumiSettings,
   syncSumiTip,
   reDipSumi,
-  warmSumiSolver,
+  warmSumiSolverAsync,
   startSumiPaintStroke,
   paintSumiMove,
   endSumiPaintStroke,
@@ -62,12 +62,12 @@ import {
 } from './sumiPaint.js';
 import {
   drySettings,
-  warmDryBrushSolver,
+  warmDryBrushSolverAsync,
   syncDryTip,
   sharpenDryTool
 } from './dryBrush.js';
 import {
-  warmEraserSolver,
+  warmEraserSolverAsync,
   startEraserStroke,
   endEraserStroke,
   cancelEraserStroke
@@ -322,7 +322,7 @@ function createScratchEngine(realEngine, app, scratchChunk, gpuProxy) {
       airHeightSource: 'surface',
       sumiUseHeightmap: false,
       sumiHeightSource: 'surface',
-      sumiQuality: 2,
+      sumiQuality: realBrush.sumiQuality ?? sumiSettings.solverQuality ?? 3,
       sumiZoomProject: false,
       sumiPauseWhilePainting: false,
       wireDensity: realBrush.wireDensity ?? 24,
@@ -753,9 +753,11 @@ export async function runPhantomToolsPrewarm(app, {
 
   // Snapshot module-level tool settings & active reservoir so startup demo never leaks into user settings
   const snapFluid = { ...fluidSettings };
+  const snapOil = { ...oilSettings };
   const snapAir = { ...airSettings };
   const snapSumi = { ...sumiSettings };
   const snapDry = { ...drySettings };
+  const prevSumiSolverQuality = realEngine.gpuRenderer?.sumiSolver?.solverQuality ?? snapSumi.solverQuality;
 
   const scratchChunk = createDetachedChunk(!!realEngine.gpuRenderer?.supported);
   const gpuProxy = createIsolatedGpuProxy(realEngine.gpuRenderer);
@@ -872,9 +874,9 @@ export async function runPhantomToolsPrewarm(app, {
     presenter?.renderOverlay({ ...state, userCursor });
   };
 
-  const progress = (stepIdx, total, toolLabel, detailText) => {
+  const progress = (stepIdx, total, toolLabel, detailText, pctStep = stepIdx) => {
     if (typeof onProgress === 'function') {
-      onProgress(stepIdx, total, toolLabel, detailText);
+      onProgress(stepIdx, total, toolLabel, detailText, pctStep);
     }
   };
 
@@ -993,7 +995,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 1. BRUSH — Smooth Red with Subtle Speed Hue, Value & Size Dynamics
     // ------------------------------------------------------------------
-    progress(1, TOTAL_STEPS, 'BRUSH', 'WARMING BRUSH & SPEED HUE/VALUE DYNAMICS...');
+    progress(1, TOTAL_STEPS, 'BRUSH', 'COMPILING BRUSH SHADERS...', 0.05);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1011,7 +1013,40 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.currentStrokeDirtyChunks.clear();
     scratchEngine.spacingAccumulator = 0;
 
-    warmMainBrushSolver(realEngine);
+    const baseCompileOpts = {
+      concurrency: 2,
+      yieldMs: 10,
+      preferRaf: visualMode,
+      shouldAbort: isAborted
+    };
+    const makeStepCompileOpts = (stepIdx, label, detail, startFrac, endFrac) => {
+      const span = Math.max(0.0001, endFrac - startFrac);
+      const shaderEnd = startFrac + span * 0.82;
+      let localMax = startFrac;
+      return {
+        ...baseCompileOpts,
+        onProgress: (done, total, shaderName) => {
+          const t = Math.max(0, Math.min(1, done / Math.max(1, total)));
+          const frac = startFrac + (shaderEnd - startFrac) * t;
+          if (frac > localMax) localMax = frac;
+          const tag = shaderName ? ` (${String(shaderName).replace(/^prog/, '').toUpperCase()})` : '';
+          progress(stepIdx, TOTAL_STEPS, label, `${detail}${tag}`, localMax);
+        },
+        onPipelineProgress: (pipeDone, pipeTotal) => {
+          const t = Math.max(0, Math.min(1, pipeDone / Math.max(1, pipeTotal)));
+          const frac = shaderEnd + (endFrac - shaderEnd) * t;
+          if (frac > localMax) localMax = frac;
+          progress(stepIdx, TOTAL_STEPS, label, `WARMING ${label} GPU PIPELINES (${pipeDone}/${pipeTotal})...`, localMax);
+        }
+      };
+    };
+
+    await warmMainBrushSolverAsync(
+      realEngine,
+      makeStepCompileOpts(1, 'BRUSH', 'COMPILING BRUSH SHADERS...', 0.05, 0.55)
+    );
+    if (isAborted()) return false;
+    progress(1, TOTAL_STEPS, 'BRUSH', 'WARMING BRUSH & SPEED HUE/VALUE DYNAMICS...', 0.55);
     startMainBrushStroke(scratchEngine);
 
     const brushSegments = [];
@@ -1030,9 +1065,11 @@ export async function runPhantomToolsPrewarm(app, {
         _paintOnChunks.call(scratchEngine, seg.from, seg.to, dynSize, 0.96, col);
         scratchChunk.isEmpty[1] = false;
       },
-      (seg) => {
+      (seg, idx) => {
         presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: seg.to.size }, toolTag: 'BRUSH' });
+        const strokeT = (idx + 1) / Math.max(1, brushSegments.length);
+        progress(1, TOTAL_STEPS, 'BRUSH', 'WARMING BRUSH & SPEED HUE/VALUE DYNAMICS...', 0.55 + strokeT * 0.45);
       }
     );
     const endedGpuBrush = endMainBrushStroke(scratchEngine);
@@ -1051,7 +1088,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 2. WIREFRAME — Enclosing Polygons
     // ------------------------------------------------------------------
-    progress(2, TOTAL_STEPS, 'WIREFRAME', 'WARMING WIREFRAME ENCLOSING GEOMETRY...');
+    progress(2, TOTAL_STEPS, 'WIREFRAME', 'COMPILING WIREFRAME SHADERS...', 1.0);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1065,7 +1102,12 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.brush.wireMinDist = 0.35;
     scratchEngine.currentStrokeDirtyChunks.clear();
 
-    warmWireframeSolver(realEngine);
+    await warmWireframeSolverAsync(
+      realEngine,
+      makeStepCompileOpts(2, 'WIREFRAME', 'COMPILING WIREFRAME SHADERS...', 1.0, 1.55)
+    );
+    if (isAborted()) return false;
+    progress(2, TOTAL_STEPS, 'WIREFRAME', 'WARMING WIREFRAME ENCLOSING GEOMETRY...', 1.55);
     const wireStart = {
       x: snakeWire[0].x,
       y: snakeWire[0].y,
@@ -1077,8 +1119,9 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.strokePoints = [wireStart];
     startWireframeStroke(scratchEngine, wireStart);
 
+    const wireTail = snakeWire.slice(1);
     const okWire = await animateBatches(
-      snakeWire.slice(1),
+      wireTail,
       4,
       (pt) => {
         const col = scratchEngine._shiftColor('#1d4ed8', pt.vFactor * 36, pt.vFactor * 0.15);
@@ -1086,9 +1129,11 @@ export async function runPhantomToolsPrewarm(app, {
         scratchEngine.strokePoints.push(wp);
         paintWireframeMove(scratchEngine, wp);
       },
-      (pt) => {
+      (pt, idx) => {
         presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: pt.size }, toolTag: 'WIREFRAME' });
+        const strokeT = (idx + 1) / Math.max(1, wireTail.length);
+        progress(2, TOTAL_STEPS, 'WIREFRAME', 'WARMING WIREFRAME ENCLOSING GEOMETRY...', 1.55 + strokeT * 0.45);
       }
     );
     const endedGpuWire = endWireframeStroke(scratchEngine);
@@ -1111,7 +1156,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 3. FLUID PAINT — Bristle Texture & 3D Impasto
     // ------------------------------------------------------------------
-    progress(3, TOTAL_STEPS, 'FLUID PAINT', 'COMPILING FLUID IMPASTO & SOBEL SHADERS...');
+    progress(3, TOTAL_STEPS, 'FLUID PAINT', 'COMPILING FLUID IMPASTO & SOBEL SHADERS...', 2.0);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1149,8 +1194,18 @@ export async function runPhantomToolsPrewarm(app, {
     oilSettings.mode = 'fluid';
     let okFluid = false;
     try {
-      warmFluidSolver(realEngine);
-      warmOilSolver(realEngine);
+      await warmFluidSolverAsync(
+        realEngine,
+        makeStepCompileOpts(3, 'FLUID PAINT', 'COMPILING FLUID IMPASTO & SOBEL SHADERS...', 2.0, 2.35)
+      );
+      if (isAborted()) return false;
+      progress(3, TOTAL_STEPS, 'FLUID PAINT', 'COMPILING OIL IMPASTO & BLENDING SHADERS...', 2.35);
+      await warmOilSolverAsync(
+        realEngine,
+        makeStepCompileOpts(3, 'FLUID PAINT', 'COMPILING OIL IMPASTO & BLENDING SHADERS...', 2.35, 2.70)
+      );
+      if (isAborted()) return false;
+      progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING FLUID IMPASTO STROKE...', 2.70);
       const flStart = { x: snakeFluid[0].x, y: snakeFluid[0].y, size: 38, opacity: 1.0, color: '#ea580c', pressure: 0.95 };
       startFluidPaintStroke(scratchEngine, flStart);
 
@@ -1165,9 +1220,11 @@ export async function runPhantomToolsPrewarm(app, {
           const col = scratchEngine._shiftColor('#ea580c', seg.to.vFactor * 24, 0);
           paintFluidOnChunks(scratchEngine, seg.from, seg.to, seg.to.size, 1.0, col, 0.95, performance.now(), seg.to.vFactor);
         },
-        (seg) => {
+        (seg, idx) => {
           presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
           updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: seg.to.size }, toolTag: 'FLUID' });
+          const strokeT = (idx + 1) / Math.max(1, flSegments.length);
+          progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING FLUID IMPASTO STROKE...', 2.70 + strokeT * 0.30);
         }
       );
       endFluidPaintStroke(scratchEngine);
@@ -1181,7 +1238,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 4. WATERCOLOR / AIR — Wet Dye Advection & Capillary Bloom
     // ------------------------------------------------------------------
-    progress(4, TOTAL_STEPS, 'WATERCOLOR', 'COMPILING NAVIER-STOKES WATERCOLOR SOLVER...');
+    progress(4, TOTAL_STEPS, 'WATERCOLOR', 'COMPILING NAVIER-STOKES WATERCOLOR SOLVER...', 3.0);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1208,7 +1265,12 @@ export async function runPhantomToolsPrewarm(app, {
       heightSource: 'surface'
     });
 
-    warmAirSolver(realEngine);
+    await warmAirSolverAsync(
+      realEngine,
+      makeStepCompileOpts(4, 'WATERCOLOR', 'COMPILING NAVIER-STOKES WATERCOLOR SOLVER...', 3.0, 3.65)
+    );
+    if (isAborted()) return false;
+    progress(4, TOTAL_STEPS, 'WATERCOLOR', 'WARMING WATERCOLOR ADVECTION STROKE...', 3.65);
     scratchEngine.strokePoints = snakeAir.map((pt) => ({
       x: pt.x,
       y: pt.y,
@@ -1228,10 +1290,12 @@ export async function runPhantomToolsPrewarm(app, {
       (j) => {
         paintAirIncrementally(scratchEngine, j);
       },
-      (j) => {
+      (j, idx) => {
         const pt = scratchEngine.strokePoints[j];
         presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: pt.size }, toolTag: 'WATER' });
+        const strokeT = (idx + 1) / Math.max(1, airIndices.length);
+        progress(4, TOTAL_STEPS, 'WATERCOLOR', 'WARMING WATERCOLOR ADVECTION STROKE...', 3.65 + strokeT * 0.35);
       }
     );
     endAirPaintStroke(scratchEngine);
@@ -1242,7 +1306,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 5. SUMI-E INK — Deformable Bristles & Paper Pore Capillary Bleed
     // ------------------------------------------------------------------
-    progress(5, TOTAL_STEPS, 'SUMI-E INK', 'COMPILING MULTI-LAYER SUMI-E INK PHYSICS...');
+    progress(5, TOTAL_STEPS, 'SUMI-E INK', 'COMPILING MULTI-LAYER SUMI-E INK PHYSICS...', 4.0);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1283,22 +1347,35 @@ export async function runPhantomToolsPrewarm(app, {
       useHeightmap: false
     });
 
-    warmSumiSolver(realEngine);
-    warmDryBrushSolver(realEngine);
+    await warmSumiSolverAsync(
+      realEngine,
+      makeStepCompileOpts(5, 'SUMI-E INK', 'COMPILING MULTI-LAYER SUMI-E INK PHYSICS...', 4.0, 4.45)
+    );
+    if (isAborted()) return false;
+    progress(5, TOTAL_STEPS, 'SUMI-E INK', 'COMPILING DRY BRUSH MEDIA SHADERS...', 4.45);
+    await warmDryBrushSolverAsync(
+      realEngine,
+      makeStepCompileOpts(5, 'SUMI-E INK', 'COMPILING DRY BRUSH MEDIA SHADERS...', 4.45, 4.70)
+    );
+    if (isAborted()) return false;
+    progress(5, TOTAL_STEPS, 'SUMI-E INK', 'WARMING SUMI-E INK & CAPILLARY BLEED...', 4.70);
     const sumiP0 = { x: snakeSumi[0].x, y: snakeSumi[0].y, size: snakeSumi[0].size, opacity: 1.0, color: '#111111', pressure: snakeSumi[0].pressure };
     scratchEngine.strokePoints = [sumiP0];
     startSumiPaintStroke(scratchEngine, sumiP0);
 
+    const sumiTail = snakeSumi.slice(1);
     const okSumi = await animateBatches(
-      snakeSumi.slice(1),
+      sumiTail,
       4,
       (pt) => {
         scratchEngine.strokePoints.push({ ...pt, color: '#111111', opacity: 1.0 });
         paintSumiMove(scratchEngine, pt, pt.size, 1.0, '#111111', pt.pressure, null, pt.vFactor);
       },
-      (pt) => {
+      (pt, idx) => {
         presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: pt.size }, toolTag: 'SUMI-E' });
+        const strokeT = (idx + 1) / Math.max(1, sumiTail.length);
+        progress(5, TOTAL_STEPS, 'SUMI-E INK', 'WARMING SUMI-E INK & CAPILLARY BLEED...', 4.70 + strokeT * 0.25);
       }
     );
     if (!okSumi) return false;
@@ -1313,6 +1390,7 @@ export async function runPhantomToolsPrewarm(app, {
         sumiSolver.stepSimulation(scratchEngine, 0.018, false);
         presenter?.present('gpu');
         updateOverlay({ cursor: null, toolTag: 'SUMI-E' });
+        progress(5, TOTAL_STEPS, 'SUMI-E INK', 'SETTLING SUMI-E CAPILLARY BLEED...', 4.95 + ((f + 1) / 6) * 0.05);
       }
     }
     stopSumiSimulation(scratchEngine);
@@ -1322,7 +1400,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 6. SMUDGE — Horizontal Sweep Across All 5 Snakes
     // ------------------------------------------------------------------
-    progress(6, TOTAL_STEPS, 'SMUDGE', 'WARMING SMUDGE PICKUP & MIXING SHADERS...');
+    progress(6, TOTAL_STEPS, 'SMUDGE', 'COMPILING SMUDGE PICKUP & MIXING SHADERS...', 5.0);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1336,7 +1414,12 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.brush.smudgeAlpha = true;
     scratchEngine.currentStrokeDirtyChunks.clear();
 
-    warmSmudgeSolver(realEngine);
+    await warmSmudgeSolverAsync(
+      realEngine,
+      makeStepCompileOpts(6, 'SMUDGE', 'COMPILING SMUDGE PICKUP & MIXING SHADERS...', 5.0, 5.65)
+    );
+    if (isAborted()) return false;
+    progress(6, TOTAL_STEPS, 'SMUDGE', 'WARMING SMUDGE PICKUP STROKE...', 5.65);
     const affectedSmudge = new Map([['0,0', { cx: 0, cy: 0, stamps: smudgeLine }]]);
     startSmudgeStroke(scratchEngine, smudgeLine[0]);
 
@@ -1351,10 +1434,12 @@ export async function runPhantomToolsPrewarm(app, {
         const subAffected = new Map([['0,0', { cx: 0, cy: 0, stamps: pair }]]);
         paintSmudgeOnChunks(scratchEngine, pair, subAffected, 0.95, 1.0, scratchEngine.brush.tip);
       },
-      (pair) => {
+      (pair, idx) => {
         const pt = pair[1];
         presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: 36 }, toolTag: 'SMUDGE' });
+        const strokeT = (idx + 1) / Math.max(1, smudgePairs.length);
+        progress(6, TOTAL_STEPS, 'SMUDGE', 'WARMING SMUDGE PICKUP STROKE...', 5.65 + strokeT * 0.35);
       }
     );
     if (!okSmudge) return false;
@@ -1369,7 +1454,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 7. ERASER — Clean Cut Across Composition
     // ------------------------------------------------------------------
-    progress(7, TOTAL_STEPS, 'ERASER', 'WARMING GPU ERASER STENCIL SOLVER...');
+    progress(7, TOTAL_STEPS, 'ERASER', 'COMPILING GPU ERASER STENCIL SOLVER...', 6.0);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1382,7 +1467,12 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.currentStrokeDirtyChunks.clear();
     scratchEngine.spacingAccumulator = 0;
 
-    warmEraserSolver(realEngine);
+    await warmEraserSolverAsync(
+      realEngine,
+      makeStepCompileOpts(7, 'ERASER', 'COMPILING GPU ERASER STENCIL SOLVER...', 6.0, 6.65)
+    );
+    if (isAborted()) return false;
+    progress(7, TOTAL_STEPS, 'ERASER', 'WARMING GPU ERASER STROKE...', 6.65);
     startEraserStroke(scratchEngine);
 
     const erSegs = [];
@@ -1395,9 +1485,11 @@ export async function runPhantomToolsPrewarm(app, {
       (seg) => {
         _paintOnChunks.call(scratchEngine, seg.from, seg.to, 20, 1.0, scratchEngine.brush.color);
       },
-      (seg) => {
+      (seg, idx) => {
         presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: 20 }, toolTag: 'ERASER' });
+        const strokeT = (idx + 1) / Math.max(1, erSegs.length);
+        progress(7, TOTAL_STEPS, 'ERASER', 'WARMING GPU ERASER STROKE...', 6.65 + strokeT * 0.35);
       }
     );
     endEraserStroke(scratchEngine);
@@ -1413,7 +1505,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 8. LIQUIFY — Circular Warp Swirl
     // ------------------------------------------------------------------
-    progress(8, TOTAL_STEPS, 'LIQUIFY', 'WARMING LIQUIFY DISPLACEMENT FIELD & WASM...');
+    progress(8, TOTAL_STEPS, 'LIQUIFY', 'COMPILING LIQUIFY DISPLACEMENT SHADERS...', 7.0);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1425,10 +1517,15 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.currentStrokeDirtyChunks.clear();
 
     // Always warm Liquify on realEngine first so origPool keeps real chunk dimensions
-    warmLiquifySolver(realEngine);
+    await warmLiquifySolverAsync(
+      realEngine,
+      makeStepCompileOpts(8, 'LIQUIFY', 'COMPILING LIQUIFY DISPLACEMENT SHADERS...', 7.0, 7.65)
+    );
+    if (isAborted()) return false;
     if (wasmCore && wasmCore.ready && typeof wasmCore.liquifyPrewarm === 'function') {
       try { wasmCore.liquifyPrewarm(); } catch (_) {}
     }
+    progress(8, TOTAL_STEPS, 'LIQUIFY', 'WARMING LIQUIFY DISPLACEMENT FIELD & WASM...', 7.65);
 
     startLiquifyStroke(scratchEngine, liquifyCircle[0]);
     const lqSegs = [];
@@ -1441,9 +1538,11 @@ export async function runPhantomToolsPrewarm(app, {
       (seg) => {
         paintLiquifyStroke(scratchEngine, seg.from, seg.to, 92, 0.9);
       },
-      (seg) => {
+      (seg, idx) => {
         presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
         updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: 92 }, toolTag: 'LIQUIFY' });
+        const strokeT = (idx + 1) / Math.max(1, lqSegs.length);
+        progress(8, TOTAL_STEPS, 'LIQUIFY', 'WARMING LIQUIFY DISPLACEMENT FIELD & WASM...', 7.65 + strokeT * 0.35);
       }
     );
     endLiquifyStroke(scratchEngine);
@@ -1456,7 +1555,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // 9. LASSO SELECTION — Tracing Selection Mask + Active Tip Warmup
     // ------------------------------------------------------------------
-    progress(9, TOTAL_STEPS, 'LASSO', 'WARMING SELECTION MASK & BRUSH TIP CACHES...');
+    progress(9, TOTAL_STEPS, 'LASSO', 'WARMING SELECTION MASK & BRUSH TIP CACHES...', 8.15);
     await nextAnimationFrame();
     if (isAborted()) return false;
 
@@ -1472,6 +1571,7 @@ export async function runPhantomToolsPrewarm(app, {
           lassoClosed: false,
           antOffset: k * 3
         });
+        progress(9, TOTAL_STEPS, 'LASSO', 'WARMING SELECTION MASK & BRUSH TIP CACHES...', 8.15 + (k / lassoPoly.length) * 0.65);
         await nextAnimationFrame();
         if (isAborted()) return false;
       }
@@ -1500,6 +1600,7 @@ export async function runPhantomToolsPrewarm(app, {
           lassoClosed: true,
           antOffset: t * 4
         });
+        progress(9, TOTAL_STEPS, 'LASSO', 'FINALIZING SELECTION MASK & ACTIVE BRUSH...', 8.85 + ((t + 1) / 4) * 0.80);
         await nextAnimationFrame();
         if (isAborted()) return false;
       }
@@ -1509,7 +1610,7 @@ export async function runPhantomToolsPrewarm(app, {
     // 10. SYNCHRONIZED DELETE — Exact Completion of All Tool Warmup
     // ------------------------------------------------------------------
     canInteractivePaint = false;
-    progress(10, TOTAL_STEPS, 'DELETE', 'ALL TOOLS PREWARMED // CLEARING MASK');
+    progress(10, TOTAL_STEPS, 'DELETE', 'ALL TOOLS PREWARMED // CLEARING MASK', 9.75);
 
     if (scratchChunk.ctxs?.[1] && lassoMaskCanvas) {
       const ctx = scratchChunk.ctxs[1];
@@ -1534,6 +1635,7 @@ export async function runPhantomToolsPrewarm(app, {
         lassoClosed: true,
         deleteFlash: 0.9
       });
+      progress(10, TOTAL_STEPS, 'DELETE', 'ALL TOOLS PREWARMED // CLEARING MASK', 9.88);
       await waitMs(110);
       if (!isAborted()) {
         updateOverlay({
@@ -1542,6 +1644,7 @@ export async function runPhantomToolsPrewarm(app, {
           lassoPoints: null,
           deleteFlash: 0
         });
+        progress(10, TOTAL_STEPS, 'DELETE', 'ALL TOOLS PREWARMED // FINALIZING WORKSPACE', 9.95);
         await waitMs(120);
       }
     }
@@ -1562,10 +1665,14 @@ export async function runPhantomToolsPrewarm(app, {
     presenter?.destroy();
 
     Object.assign(fluidSettings, snapFluid);
+    Object.assign(oilSettings, snapOil);
     Object.assign(airSettings, snapAir);
     Object.assign(sumiSettings, snapSumi);
     Object.assign(drySettings, snapDry);
     try {
+      if (realEngine.gpuRenderer?.sumiSolver && prevSumiSolverQuality !== undefined && realEngine.gpuRenderer.sumiSolver.solverQuality !== prevSumiSolverQuality) {
+        realEngine.gpuRenderer.sumiSolver.setSolverQuality?.(prevSumiSolverQuality, realEngine, false);
+      }
       syncSumiTip(realEngine);
       reDipSumi(realEngine);
       syncDryTip(realEngine);
@@ -1582,10 +1689,8 @@ export async function runPhantomToolsPrewarm(app, {
     app._isPrewarming = false;
     try {
       app._warmTipCachesForActiveBrush?.();
-      if (app.activeTool) {
-        app._warmToolSolver?.(app.activeTool);
-      } else {
-        warmMainBrushSolver(realEngine);
+      if (!realEngine.isDrawing && !app._isSwitchingProject && app._warmToolSolverAsync) {
+        app._warmToolSolverAsync(app.activeTool || TOOLS.BRUSH);
       }
     } catch (_) {}
     app.perfMonitor?.setPrewarmSuppression(false);

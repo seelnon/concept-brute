@@ -521,7 +521,7 @@ export function renderOilBristlePreview(engine, syncGpu = false, forceSync = fal
   const badge = document.getElementById('oil-load-state');
   const mode = oilSettings.mode || 'fluid';
   if (syncGpu && mode === 'oil' && engine) {
-    const solver = getGpuOilSolver(engine);
+    const solver = getGpuOilSolver(engine, { deferCompile: true });
     const summary = solver && solver.readReservoirSummary(_bristleModel.count, forceSync);
     if (summary) {
       _bristleModel.avgLoad = Math.max(0, Math.min(1, summary.avgLoad));
@@ -760,11 +760,13 @@ export function updateOilSubtoolUI(mode, engine = null) {
 // ---------------------------------------------------------------------------
 // Solver Access & Prewarm
 // ---------------------------------------------------------------------------
-function getGpuOilSolver(engine) {
+export function getGpuOilSolver(engine, opts = {}) {
   const gr = engine && engine.gpuRenderer;
   if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
   if (!gr.oilSolver) {
-    gr.oilSolver = new GpuOilSolver(gr);
+    gr.oilSolver = new GpuOilSolver(gr, opts);
+  } else if (!opts.deferCompile && !gr.oilSolver.ready) {
+    gr.oilSolver.ensureReadySync();
   }
   return gr.oilSolver.ready ? gr.oilSolver : null;
 }
@@ -781,6 +783,27 @@ export function warmOilSolver(engine) {
     solver.prewarmPipelines(engine, _tipRaw, _tipBump, _tipGray, _preparedTipVersionCounter);
   }
   return solver;
+}
+
+export async function warmOilSolverAsync(engine, opts = {}) {
+  if (!engine || opts.shouldAbort?.()) return null;
+  const gr = engine.gpuRenderer;
+  if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
+  if (engine.app && typeof engine.app.getCurrentTipSettings === 'function') {
+    const ts = engine.app.getCurrentTipSettings();
+    if (ts) syncOilSettingsFromTip(ts);
+  }
+  prepareOilTipMaps(engine);
+  if (!gr.oilSolver) {
+    gr.oilSolver = new GpuOilSolver(gr, { deferCompile: true });
+  }
+  const solver = gr.oilSolver;
+  const ok = await solver.ensureReadyAsync(opts);
+  if (!ok || opts.shouldAbort?.()) return null;
+  if (!opts.skipPipelinePrewarm && solver.prewarmPipelinesAsync) {
+    await solver.prewarmPipelinesAsync(engine, _tipRaw, _tipBump, _tipGray, _preparedTipVersionCounter, opts);
+  }
+  return solver.ready ? solver : null;
 }
 
 export function clearOilPassiveArchive(engine, layerIndex = null) {

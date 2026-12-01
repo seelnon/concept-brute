@@ -98,7 +98,7 @@
                 <input type="range" id="brush-falloff" min="0" max="100" value="50" class="brutal-range main-range">
             </div>
 
-            <div class="slider-container" id="control-liquify-quality" style="display: none;" title="1 FAST: max FPS, blurs more on zoom/repeats | 2 CRISP: Bicubic + 1:1 grid + no-blur session | 3 ULTRA: Lanczos-3 non-destructive (can lag on huge brushes)">
+            <div class="slider-container" id="control-liquify-quality" style="display: none;" title="1 FAST: max FPS, bilinear grid | 2 CRISP: Bicubic + 1:1 grid, bakes on release | 3 ULTRA: Lanczos-3 sharp filter, bakes on release">
                 <div class="slider-header">
                     <label class="slider-label">QUALITY</label>
                     <span id="liquify-quality-val" class="slider-value">CRISP</span>
@@ -776,7 +776,7 @@
                            </div>
                            <div class="settings-group surface-debris-dropdown" style="margin-bottom: 6px;">
                               <button type="button" id="btn-surface-debris-dropdown" class="surface-debris-toggle">
-                                 <span>DEBRIS / WEAR: <strong id="surface-debris-summary">ALL (6/6)</strong></span>
+                                 <span>DEBRIS / WEAR: <strong id="surface-debris-summary">NONE (0/6)</strong></span>
                                  <span id="surface-debris-arrow">▼</span>
                               </button>
                               <div id="surface-debris-menu" class="surface-debris-menu hidden">
@@ -785,27 +785,27 @@
                                     <button type="button" id="btn-surface-debris-none" class="mini-btn" style="flex: 1; font-size: 8px; padding: 2px 4px; font-weight: 900;">NONE</button>
                                  </div>
                                  <label class="surface-debris-item">
-                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="specks" checked><span class="checkbox-custom"></span></span>
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="specks"><span class="checkbox-custom"></span></span>
                                     <span>SPECKS &amp; FLECKS</span>
                                  </label>
                                  <label class="surface-debris-item">
-                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="woodChips" checked><span class="checkbox-custom"></span></span>
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="woodChips"><span class="checkbox-custom"></span></span>
                                     <span>WOOD &amp; BARK CHIPS</span>
                                  </label>
                                  <label class="surface-debris-item">
-                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="fibers" checked><span class="checkbox-custom"></span></span>
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="fibers"><span class="checkbox-custom"></span></span>
                                     <span>STRAY FIBERS</span>
                                  </label>
                                  <label class="surface-debris-item">
-                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="cracks" checked><span class="checkbox-custom"></span></span>
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="cracks"><span class="checkbox-custom"></span></span>
                                     <span>HAIRLINE CRACKS</span>
                                  </label>
                                  <label class="surface-debris-item">
-                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="folds" checked><span class="checkbox-custom"></span></span>
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="folds"><span class="checkbox-custom"></span></span>
                                     <span>PAPER FOLDS</span>
                                  </label>
                                  <label class="surface-debris-item">
-                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="wear" checked><span class="checkbox-custom"></span></span>
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="wear"><span class="checkbox-custom"></span></span>
                                     <span>WEAR PATCHES</span>
                                  </label>
                               </div>
@@ -2806,10 +2806,13 @@
         <div class="loading-footer">
           <div class="loading-status-row">
             <span id="loading-status-text">INITIALIZING WORKSPACE &amp; WEBGL2 SOLVERS...</span>
-            <span id="loading-progress-pct">0%</span>
+            <span id="loading-progress-pct">0.0%</span>
           </div>
           <div class="loading-progress-track">
             <div class="loading-progress-fill" id="loading-progress-fill"></div>
+          </div>
+          <div class="loading-compile-note" id="loading-compile-note">
+            NOTE: COMPILING WEBGL2 SHADERS CAN TAKE A WHILE ON COLD GPU CACHE — HANG TIGHT OR SKETCH ABOVE.
           </div>
         </div>
       </div>

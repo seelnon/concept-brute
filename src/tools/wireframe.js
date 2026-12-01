@@ -599,12 +599,15 @@ function _compositeDirtyTilesToChunks(engine, state) {
     state.dirtyTiles.clear();
 }
 
-function _getGpuWireframeSolver(engine) {
+function _getGpuWireframeSolver(engine, opts = {}) {
     const gr = engine && engine.gpuRenderer;
     if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
     if (!gr.wireframeSolver) {
-        gr.wireframeSolver = new GpuWireframeSolver(gr);
+        gr.wireframeSolver = new GpuWireframeSolver(gr, opts);
+    } else if (!opts.deferCompile && !gr.wireframeSolver.ready) {
+        gr.wireframeSolver.ensureReadySync();
     }
+    if (opts.deferCompile) return gr.wireframeSolver;
     return gr.wireframeSolver.ready ? gr.wireframeSolver : null;
 }
 
@@ -613,6 +616,16 @@ export function warmWireframeSolver(engine) {
     const solver = _getGpuWireframeSolver(engine);
     if (!solver) return null;
     solver.prewarmPipelines();
+    return solver;
+}
+
+export async function warmWireframeSolverAsync(engine, opts = {}) {
+    if (!engine) return null;
+    const solver = _getGpuWireframeSolver(engine, { deferCompile: true });
+    if (!solver) return null;
+    const ready = await solver.ensureReadyAsync(opts);
+    if (!ready || opts.shouldAbort?.()) return null;
+    await solver.prewarmPipelinesAsync(opts);
     return solver;
 }
 

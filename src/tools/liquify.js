@@ -2,12 +2,15 @@ import { wasmCore } from '../wasm/wasmBridge.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { GpuLiquifySolver } from './liquifyGpu.js';
 
-function getGpuLiquifySolver(engine) {
+function getGpuLiquifySolver(engine, opts = {}) {
     const gr = engine && engine.gpuRenderer;
     if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
     if (!gr.liquifySolver) {
-        gr.liquifySolver = new GpuLiquifySolver(gr);
+        gr.liquifySolver = new GpuLiquifySolver(gr, opts);
+    } else if (!opts.deferCompile && !gr.liquifySolver.ready) {
+        gr.liquifySolver.ensureReadySync();
     }
+    if (opts.deferCompile) return gr.liquifySolver;
     return gr.liquifySolver.ready ? gr.liquifySolver : null;
 }
 
@@ -17,6 +20,16 @@ export function warmLiquifySolver(engine) {
         solver.prewarmPipelines(engine);
     }
     return !!solver;
+}
+
+export async function warmLiquifySolverAsync(engine, opts = {}) {
+    if (!engine) return false;
+    const solver = getGpuLiquifySolver(engine, { deferCompile: true });
+    if (!solver) return false;
+    const ready = await solver.ensureReadyAsync(opts);
+    if (!ready || opts.shouldAbort?.()) return false;
+    await solver.prewarmPipelinesAsync(engine, opts);
+    return true;
 }
 
 export function hasPendingLiquifyCommits(engine) {

@@ -1,6 +1,7 @@
 import { GpuDryBrushSolver } from './dryBrushGpu.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
+import { TOOLS } from '../constants.js';
 
 /**
  * Dry Media Engine (Chalk, Charcoal, Graphite Pencil, Pastel, Wax Crayon)
@@ -797,9 +798,13 @@ let _lastStrokeTime = 0;
 let _lastPreviewTime = 0;
 let _cpuActiveStroke = false;
 
-export function syncDrySettingsFromTip(tipSettings) {
+export function syncDrySettingsFromTip(tipSettings, enabledOverride = null) {
   if (!tipSettings) return;
-  drySettings.enabled = !!tipSettings.sumiDryMediaMode;
+  if (enabledOverride !== null && enabledOverride !== undefined) {
+    drySettings.enabled = !!enabledOverride;
+  } else if (tipSettings.sumiDryMediaMode !== undefined) {
+    drySettings.enabled = !!tipSettings.sumiDryMediaMode;
+  }
   drySettings.subTool = tipSettings.drySubTool || 'draw';
   const rawPreset = tipSettings.dryPreset || 'charcoal';
   drySettings.preset = rawPreset === 'chalk' ? 'charcoal' : rawPreset;
@@ -964,6 +969,9 @@ export function applyDryMediaPreset(app, presetName) {
   const normalized = presetName === 'chalk' ? 'charcoal' : presetName;
   const basePreset = DRY_PRESETS[normalized];
   if (!basePreset || !app) return;
+  if (app.activeTool !== TOOLS.DRY && app.setTool) {
+    app.setTool(TOOLS.DRY);
+  }
   const curTs = app.getCurrentTipSettings?.();
   const sumiToolSettings = app.brushSettings?.[app.activeTool];
   const savedCfg =
@@ -989,7 +997,7 @@ export function applyDryMediaPreset(app, presetName) {
     app.updateActiveSetting(entries[i][0], entries[i][1], null, i < entries.length - 1);
   }
   const ts = app.getCurrentTipSettings?.();
-  if (ts) syncDrySettingsFromTip(ts);
+  if (ts) syncDrySettingsFromTip(ts, true);
   if (app.engine) {
     syncDryTip(app.engine);
   }
@@ -997,8 +1005,13 @@ export function applyDryMediaPreset(app, presetName) {
 }
 
 export function updateDryMediaUI(app) {
-  const isDry = !!drySettings.enabled;
-  if (app?.activeTool === 'sumi') {
+  const activeTool = app?.activeTool;
+  const isDry = activeTool
+    ? (activeTool === TOOLS.DRY || (activeTool === TOOLS.SUMI && !!drySettings.enabled))
+    : !!drySettings.enabled;
+  const isSumiOrDry = activeTool === TOOLS.SUMI || activeTool === TOOLS.DRY;
+  if (isSumiOrDry) {
+    drySettings.enabled = isDry;
     const topSumiBtn = document.getElementById('btn-sumi');
     const topDryBtn = document.getElementById('btn-dry');
     if (topSumiBtn) topSumiBtn.classList.toggle('active-tool', !isDry);
@@ -1048,17 +1061,16 @@ export function updateDryMediaUI(app) {
   const splitCtrl = document.getElementById('sumi-split-control');
   const dryLoadCtrl = document.getElementById('dry-load-control');
   const dryToothCtrl = document.getElementById('dry-tooth-control');
-  const isSumiTool = app?.activeTool === 'sumi';
-  if (spanCtrl) spanCtrl.style.display = (isSumiTool && !isDry) ? 'block' : 'none';
-  if (bristlesCtrl) bristlesCtrl.style.display = isSumiTool ? 'block' : 'none';
-  if (splitCtrl) splitCtrl.style.display = (isSumiTool && !isDry) ? 'block' : 'none';
-  if (dryLoadCtrl) dryLoadCtrl.style.display = (isSumiTool && isDry) ? 'block' : 'none';
-  if (dryToothCtrl) dryToothCtrl.style.display = (isSumiTool && isDry) ? 'block' : 'none';
+  if (spanCtrl) spanCtrl.style.display = (isSumiOrDry && !isDry) ? 'block' : 'none';
+  if (bristlesCtrl) bristlesCtrl.style.display = isSumiOrDry ? 'block' : 'none';
+  if (splitCtrl) splitCtrl.style.display = (isSumiOrDry && !isDry) ? 'block' : 'none';
+  if (dryLoadCtrl) dryLoadCtrl.style.display = (isSumiOrDry && isDry) ? 'block' : 'none';
+  if (dryToothCtrl) dryToothCtrl.style.display = (isSumiOrDry && isDry) ? 'block' : 'none';
 
   const catSumiBrush = document.getElementById('cat-sumi-brush');
   const catSumiPaper = document.getElementById('cat-sumi-paper');
   const catDryMedia = document.getElementById('cat-dry-media');
-  if (isSumiTool) {
+  if (isSumiOrDry) {
     if (catSumiBrush) catSumiBrush.style.display = isDry ? 'none' : 'block';
     if (catSumiPaper) catSumiPaper.style.display = isDry ? 'none' : 'block';
     if (catDryMedia) catDryMedia.style.display = isDry ? 'block' : 'none';
@@ -1067,7 +1079,7 @@ export function updateDryMediaUI(app) {
   }
 
   const advTitle = document.querySelector('#panel-advanced-brush .panel-title');
-  if (advTitle && isSumiTool) {
+  if (advTitle && isSumiOrDry) {
     advTitle.innerText = isDry ? 'ADVANCED DRY MEDIA' : 'ADVANCED SUMI-E';
   }
 
@@ -1084,6 +1096,7 @@ export function updateDryMediaUI(app) {
     syncSlider('slider-dry-wear', 'val-dry-wear', drySettings.tipWearRate, '%');
     syncSlider('slider-dry-chip', 'val-dry-chip', drySettings.dustChipping, '%');
     syncSlider('slider-dry-knock', 'val-dry-knock', drySettings.knockAway, '%');
+    syncSlider('brush-sumi-bristles', 'sumi-bristles-val', drySettings.tufts ?? 24, '');
     const isSmudgeSub = (drySettings.subTool || 'draw') === 'smudge';
     syncSlider(
       'slider-dry-smudge',
@@ -1126,16 +1139,69 @@ export function updateDryMediaUI(app) {
   }
 }
 
-export function warmDryBrushSolver(engine) {
+export function activateDryPaint(app) {
+  drySettings.enabled = true;
+  const panel = document.getElementById('panel-sumi');
+  if (panel) panel.classList.remove('hidden');
+  if (app && app.getCurrentTipSettings) {
+    const ts = app.getCurrentTipSettings();
+    if (ts) syncDrySettingsFromTip(ts, true);
+  }
+  syncDryTip(app?.engine || null);
+  updateDryMediaUI(app);
+  const subTool = drySettings.subTool || 'draw';
+  const statusLabel = subTool === 'smudge'
+    ? 'DRY MEDIA: DRY SMUDGE'
+    : (subTool === 'eraser'
+        ? 'DRY MEDIA: DRY ERASER'
+        : `DRY MEDIA: ${(drySettings.preset || 'charcoal').toUpperCase()} DRAW`);
+  app?._status?.(statusLabel);
+}
+
+export function deactivateDryPaint(app, nextTool = null) {
+  drySettings.enabled = false;
+  const panel = document.getElementById('panel-sumi');
+  if (panel && nextTool !== TOOLS.SUMI) {
+    panel.classList.add('hidden');
+  }
+  if (app && app.engine) {
+    flushDryBrushCaches(app.engine);
+  }
+}
+
+export function getGpuDryBrushSolver(engine, opts = {}) {
   const gr = engine?.gpuRenderer;
-  if (!gr || !gr.supported || gr._contextLost) return null;
+  if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
   if (!gr.dryBrushSolver) {
-    gr.dryBrushSolver = new GpuDryBrushSolver(gr);
+    gr.dryBrushSolver = new GpuDryBrushSolver(gr, opts);
+  } else if (!opts.deferCompile && !gr.dryBrushSolver.ready) {
+    gr.dryBrushSolver.ensureReadySync();
   }
-  if (gr.dryBrushSolver.ready && gr.dryBrushSolver.prewarmPipelines) {
-    gr.dryBrushSolver.prewarmPipelines();
+  return gr.dryBrushSolver.ready ? gr.dryBrushSolver : null;
+}
+
+export function warmDryBrushSolver(engine) {
+  const solver = getGpuDryBrushSolver(engine);
+  if (solver && solver.ready && solver.prewarmPipelines) {
+    solver.prewarmPipelines();
   }
-  return gr.dryBrushSolver;
+  return solver;
+}
+
+export async function warmDryBrushSolverAsync(engine, opts = {}) {
+  if (!engine || opts.shouldAbort?.()) return null;
+  const gr = engine.gpuRenderer;
+  if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
+  if (!gr.dryBrushSolver) {
+    gr.dryBrushSolver = new GpuDryBrushSolver(gr, { deferCompile: true });
+  }
+  const solver = gr.dryBrushSolver;
+  const ok = await solver.ensureReadyAsync(opts);
+  if (!ok || opts.shouldAbort?.()) return null;
+  if (!opts.skipPipelinePrewarm && solver.prewarmPipelinesAsync) {
+    await solver.prewarmPipelinesAsync(opts);
+  }
+  return solver.ready ? solver : null;
 }
 
 function getDryPressureMod(engine, pressure, e) {
@@ -1273,7 +1339,7 @@ export function startDryBrushStroke(engine, worldPos, e = null) {
     _dryBundle._promoteNextSlice();
   }
 
-  const solver = warmDryBrushSolver(engine);
+  const solver = getGpuDryBrushSolver(engine);
   _cpuActiveStroke = !(solver && solver.ready && solver.beginStroke());
 
   const startPres = getDryPressureMod(engine, worldPos.pressure ?? 1.0, e);

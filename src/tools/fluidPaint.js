@@ -888,12 +888,15 @@ function drawStreamerSegToPatch(boxX, boxY, boxW, boxH, x0, y0, x1, y1, r, g, b,
   }
 }
 
-function getGpuFluidSolver(engine) {
+function getGpuFluidSolver(engine, opts = {}) {
   const gr = engine && engine.gpuRenderer;
   if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
   if (!gr.fluidSolver) {
-    gr.fluidSolver = new GpuFluidSolver(gr);
+    gr.fluidSolver = new GpuFluidSolver(gr, opts);
+  } else if (!opts.deferCompile && !gr.fluidSolver.ready) {
+    gr.fluidSolver.ensureReadySync();
   }
+  if (opts.deferCompile) return gr.fluidSolver;
   return gr.fluidSolver.ready ? gr.fluidSolver : null;
 }
 
@@ -908,6 +911,21 @@ export function warmFluidSolver(engine) {
   if (solver && solver.prewarmPipelines) {
     solver.prewarmPipelines(engine, _tipRaw, _tipBump, _preparedTipVersionCounter);
   }
+  return solver;
+}
+
+export async function warmFluidSolverAsync(engine, opts = {}) {
+  if (!engine) return null;
+  if (engine.app && typeof engine.app.getCurrentTipSettings === 'function') {
+    const tipSettings = engine.app.getCurrentTipSettings();
+    if (tipSettings) syncFluidSettingsFromTip(tipSettings);
+  }
+  prepareTipMaps(engine);
+  const solver = getGpuFluidSolver(engine, { deferCompile: true });
+  if (!solver) return null;
+  const ready = await solver.ensureReadyAsync(opts);
+  if (!ready || opts.shouldAbort?.()) return null;
+  await solver.prewarmPipelinesAsync(engine, _tipRaw, _tipBump, _preparedTipVersionCounter, opts);
   return solver;
 }
 

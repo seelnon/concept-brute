@@ -1750,11 +1750,13 @@ function buildTipInfo(engine, dirX, dirY, params, pointAngle = null, isDab = fal
   };
 }
 
-function getGpuSolver(engine) {
+export function getGpuSolver(engine, opts = {}) {
   const gr = engine && engine.gpuRenderer;
   if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
   if (!gr.airSolver) {
-    gr.airSolver = new GpuWatercolorSolver(gr);
+    gr.airSolver = new GpuWatercolorSolver(gr, opts);
+  } else if (!opts.deferCompile && !gr.airSolver.ready) {
+    gr.airSolver.ensureReadySync();
   }
   return gr.airSolver.ready ? gr.airSolver : null;
 }
@@ -1768,6 +1770,24 @@ export function warmAirSolver(engine) {
     solver.prewarmPipelines(engine, hasTip ? _airTipRgbaBytes : null, TIP_RES, _preparedAirTipVersionCounter);
   }
   return solver;
+}
+
+export async function warmAirSolverAsync(engine, opts = {}) {
+  if (!engine || opts.shouldAbort?.()) return null;
+  const gr = engine.gpuRenderer;
+  if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
+  syncAirSettingsFromEngine(engine);
+  const hasTip = prepareAirTipMaps(engine);
+  if (!gr.airSolver) {
+    gr.airSolver = new GpuWatercolorSolver(gr, { deferCompile: true });
+  }
+  const solver = gr.airSolver;
+  const ok = await solver.ensureReadyAsync(opts);
+  if (!ok || opts.shouldAbort?.()) return null;
+  if (!opts.skipPipelinePrewarm && solver.prewarmPipelinesAsync) {
+    await solver.prewarmPipelinesAsync(engine, hasTip ? _airTipRgbaBytes : null, TIP_RES, _preparedAirTipVersionCounter, opts);
+  }
+  return solver.ready ? solver : null;
 }
 
 export function clearAirWetCacheForProject(engine, projId) {

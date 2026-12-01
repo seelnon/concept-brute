@@ -3,7 +3,7 @@ import { syncFluidSettingsFromTip } from './tools/fluidPaint.js';
 import { oilSettings, syncOilSettingsFromTip, updateOilSubtoolUI, renderOilBristlePreview, reloadOilBrush } from './tools/oilPaint.js';
 import { syncAirSettingsFromTip } from './tools/airPaint.js';
 import { sumiSettings, syncSumiSettingsFromTip, updateSumiSubtoolUI, syncSumiTip, reDipSumi, flushSumiToChunks, stopSumiSimulation, clearSumiPores } from './tools/sumiPaint.js';
-import { drySettings, syncDrySettingsFromTip, syncDryTip, sharpenDryTool, applyDryMediaPreset, updateDryMediaUI, warmDryBrushSolver } from './tools/dryBrush.js';
+import { drySettings, syncDrySettingsFromTip, syncDryTip, sharpenDryTool, applyDryMediaPreset, updateDryMediaUI } from './tools/dryBrush.js';
 import { SURFACE_PRESETS } from './engine/canvasSurfaceGpu.js';
 
 export function setupUI(app) {
@@ -634,17 +634,17 @@ export function setupUI(app) {
     };
 
     const syncSurfaceDebrisDropdownUI = (mgr) => {
-        const dt = mgr?.debrisTypes || { specks: true, woodChips: true, fibers: true, cracks: true, folds: true, wear: true };
+        const dt = mgr?.debrisTypes || { specks: false, woodChips: false, fibers: false, cracks: false, folds: false, wear: false };
         const keys = Object.keys(DEBRIS_LABELS);
         const enabledKeys = [];
         for (let i = 0; i < surfaceDebrisChecks.length; i++) {
             const cb = surfaceDebrisChecks[i];
             const k = cb.dataset.debrisKey;
-            const on = dt[k] !== false;
+            const on = !!dt[k];
             cb.checked = on;
         }
         for (let i = 0; i < keys.length; i++) {
-            if (dt[keys[i]] !== false) enabledKeys.push(keys[i]);
+            if (dt[keys[i]]) enabledKeys.push(keys[i]);
         }
         if (surfaceDebrisSummaryEl) {
             if (enabledKeys.length === keys.length) {
@@ -763,7 +763,7 @@ export function setupUI(app) {
                         return v - Math.floor(v);
                     };
                     pCtx.save();
-                    if (dt.wear !== false) {
+                    if (dt.wear) {
                         const wCount = Math.max(1, Math.round(pm * 4));
                         for (let i = 0; i < wCount; i++) {
                             const x = prand(i, 61) * pw;
@@ -775,7 +775,7 @@ export function setupUI(app) {
                             pCtx.fill();
                         }
                     }
-                    if (dt.folds !== false) {
+                    if (dt.folds) {
                         const fCount = Math.max(1, Math.round(pm * 3));
                         for (let i = 0; i < fCount; i++) {
                             const x = prand(i, 51) * pw;
@@ -790,7 +790,7 @@ export function setupUI(app) {
                             pCtx.stroke();
                         }
                     }
-                    if (dt.cracks !== false) {
+                    if (dt.cracks) {
                         const cCount = Math.max(1, Math.round(pm * 4));
                         pCtx.strokeStyle = 'rgba(42, 34, 28, 0.42)';
                         pCtx.lineWidth = 0.85;
@@ -806,7 +806,7 @@ export function setupUI(app) {
                             pCtx.stroke();
                         }
                     }
-                    if (dt.fibers !== false) {
+                    if (dt.fibers) {
                         const fbCount = Math.max(2, Math.round(pm * 7));
                         pCtx.lineWidth = 0.8;
                         for (let i = 0; i < fbCount; i++) {
@@ -826,7 +826,7 @@ export function setupUI(app) {
                             pCtx.stroke();
                         }
                     }
-                    if (dt.woodChips !== false) {
+                    if (dt.woodChips) {
                         const chCount = Math.max(2, Math.round(pm * 8));
                         for (let i = 0; i < chCount; i++) {
                             const x = prand(i, 21) * pw;
@@ -840,7 +840,7 @@ export function setupUI(app) {
                             pCtx.fill();
                         }
                     }
-                    if (dt.specks !== false) {
+                    if (dt.specks) {
                         const spCount = Math.max(4, Math.round(pm * 24));
                         for (let i = 0; i < spCount; i++) {
                             const x = prand(i, 11) * pw;
@@ -2022,18 +2022,25 @@ export function setupUI(app) {
 
     // Sumi-e Ink & Paper Brush Controls
     const syncSumiLive = (rebuildTip = false) => {
+        const isDry = app.activeTool === TOOLS.DRY;
         if (app.getCurrentTipSettings) {
             const ts = app.getCurrentTipSettings();
             if (ts) {
-                syncSumiSettingsFromTip(ts);
-                syncDrySettingsFromTip(ts);
+                if (isDry) {
+                    syncDrySettingsFromTip(ts, true);
+                } else {
+                    syncSumiSettingsFromTip(ts);
+                }
             }
         }
         if (rebuildTip && app.engine) {
-            syncSumiTip(app.engine);
-            syncDryTip(app.engine);
+            if (isDry) {
+                syncDryTip(app.engine);
+            } else {
+                syncSumiTip(app.engine);
+            }
         }
-        if (drySettings.enabled) {
+        if (isDry) {
             updateDryMediaUI(app);
         }
         if (app.engine && app.engine._updateBrushCursor) {
@@ -2112,6 +2119,7 @@ export function setupUI(app) {
         const btn = document.getElementById(`btn-sumi-mode-${mode}`);
         if (btn) {
             btn.onclick = () => {
+                if (app.activeTool !== TOOLS.SUMI) app.setTool(TOOLS.SUMI);
                 app.updateActiveSetting('sumiMode', mode);
                 syncSumiLive(false);
                 updateSumiSubtoolUI(mode);
@@ -2124,7 +2132,7 @@ export function setupUI(app) {
     if (btnSumiAutoReDip) {
         btnSumiAutoReDip.onclick = () => {
             const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
-            if (drySettings.enabled) {
+            if (app.activeTool === TOOLS.DRY || drySettings.enabled) {
                 const nextSharp = !(ts && ts.dryAutoSharpen);
                 app.updateActiveSetting('dryAutoSharpen', nextSharp);
                 syncSumiLive(false);
@@ -2142,7 +2150,7 @@ export function setupUI(app) {
     const btnSumiReDip = document.getElementById('btn-sumi-redip');
     if (btnSumiReDip) {
         btnSumiReDip.onclick = () => {
-            if (drySettings.enabled) {
+            if (app.activeTool === TOOLS.DRY || drySettings.enabled) {
                 if (app.engine) sharpenDryTool(app.engine);
                 app._status('DRY MEDIA TIP SHARPENED');
                 return;
@@ -2166,6 +2174,7 @@ export function setupUI(app) {
         const btn = document.getElementById(`btn-dry-mode-${presetName}`);
         if (btn) {
             btn.onclick = () => {
+                if (app.activeTool !== TOOLS.DRY) app.setTool(TOOLS.DRY);
                 app.updateActiveSetting('drySubTool', 'draw', null, true);
                 applyDryMediaPreset(app, presetName);
                 app._status(`DRY MEDIA: ${presetName.toUpperCase()} DRAW`);
@@ -2176,9 +2185,10 @@ export function setupUI(app) {
         const btn = document.getElementById(`btn-dry-mode-${subName}`);
         if (btn) {
             btn.onclick = () => {
+                if (app.activeTool !== TOOLS.DRY) app.setTool(TOOLS.DRY);
                 app.updateActiveSetting('drySubTool', subName);
                 const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
-                if (ts) syncDrySettingsFromTip(ts);
+                if (ts) syncDrySettingsFromTip(ts, true);
                 if (app.engine) syncDryTip(app.engine);
                 updateDryMediaUI(app);
                 app._status(`DRY MEDIA: DRY ${subName.toUpperCase()}`);

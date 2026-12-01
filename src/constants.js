@@ -17,5 +17,6 @@ export const TOOLS = {
   DEFORM: 'deform',
   FLUID: 'fluid',
   AIR: 'air_paint',
-  SUMI: 'sumi'
+  SUMI: 'sumi',
+  DRY: 'dry'
 };

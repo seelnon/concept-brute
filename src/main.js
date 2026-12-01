@@ -19,16 +19,16 @@ import {
 } from './projectManager.js';
 import { setupIgnoreSystem } from './ignore.js';
 import { TimelapseRecorder } from './recording.js';
-import { initFluidPaint, activateFluidPaint, deactivateFluidPaint, syncFluidSettingsFromTip, warmFluidSolver } from './tools/fluidPaint.js';
-import { oilSettings, syncOilSettingsFromTip, updateOilSubtoolUI, renderOilBristlePreview, reloadOilBrush, warmOilSolver } from './tools/oilPaint.js';
-import { initAirPaint, activateAirPaint, deactivateAirPaint, syncAirSettingsFromTip, warmAirSolver } from './tools/airPaint.js';
-import { initSumiPaint, activateSumiPaint, deactivateSumiPaint, syncSumiSettingsFromTip, syncSumiTip, warmSumiSolver, updateSumiSubtoolUI, stopSumiSimulation, flushSumiToChunks, sumiSettings } from './tools/sumiPaint.js';
-import { drySettings, getDefaultDryToolConfigs, syncDrySettingsFromTip, syncDryTip, applyDryMediaPreset, updateDryMediaUI, warmDryBrushSolver } from './tools/dryBrush.js';
-import { ensureSmudgeBuffers, warmSmudgeSolver } from './tools/smudge.js';
-import { warmLiquifySolver } from './tools/liquify.js';
-import { warmEraserSolver } from './tools/eraser.js';
-import { warmMainBrushSolver } from './tools/mainBrushGpu.js';
-import { warmWireframeSolver } from './tools/wireframe.js';
+import { initFluidPaint, activateFluidPaint, deactivateFluidPaint, syncFluidSettingsFromTip, warmFluidSolverAsync } from './tools/fluidPaint.js';
+import { oilSettings, syncOilSettingsFromTip, updateOilSubtoolUI, renderOilBristlePreview, reloadOilBrush, warmOilSolverAsync } from './tools/oilPaint.js';
+import { initAirPaint, activateAirPaint, deactivateAirPaint, syncAirSettingsFromTip, warmAirSolverAsync } from './tools/airPaint.js';
+import { initSumiPaint, activateSumiPaint, deactivateSumiPaint, syncSumiSettingsFromTip, syncSumiTip, warmSumiSolverAsync, updateSumiSubtoolUI, stopSumiSimulation, flushSumiToChunks, sumiSettings } from './tools/sumiPaint.js';
+import { drySettings, getDefaultDryToolConfigs, syncDrySettingsFromTip, syncDryTip, applyDryMediaPreset, updateDryMediaUI, warmDryBrushSolverAsync } from './tools/dryBrush.js';
+import { ensureSmudgeBuffers, warmSmudgeSolverAsync } from './tools/smudge.js';
+import { warmLiquifySolverAsync } from './tools/liquify.js';
+import { warmEraserSolverAsync } from './tools/eraser.js';
+import { warmMainBrushSolverAsync } from './tools/mainBrushGpu.js';
+import { warmWireframeSolverAsync } from './tools/wireframe.js';
 import { acquireBackupCanvas, releaseBackupCanvas } from './engine/backupPool.js';
 import { wasmCore } from './wasm/wasmBridge.js';
 import { PerfMonitor } from './perfMonitor.js';
@@ -237,6 +237,8 @@ class App {
     this._brushSettingsDirty = false;
     this._saveBrushSettingsIdleId = null;
     this._warmedTools = new Set();
+    this._toolWarmGen = 0;
+    this._lazyWarmInFlight = false;
     this._lazyWarmupTimer = null;
     this._lazyWarmupIdleId = null;
     this._tipCacheWarmupTimer = null;
@@ -1134,13 +1136,12 @@ class App {
         if (t === TOOLS.SUMI) {
           if (drySettings.enabled) {
             syncDryTip(this.engine);
-            warmDryBrushSolver(this.engine);
           } else {
             syncSumiTip(this.engine);
-            warmSumiSolver(this.engine);
           }
+          this._warmToolSolverAsync(t);
         } else if (t === TOOLS.BRUSH || t === TOOLS.WIREFRAME || t === TOOLS.FLUID || t === TOOLS.AIR || t === TOOLS.SMUDGE || t === TOOLS.ERASER || t === TOOLS.LIQUIFY) {
-          this._warmToolSolver(t);
+          this._warmToolSolverAsync(t);
         }
       } catch (_) {}
     };
@@ -1157,43 +1158,87 @@ class App {
     }
   }
 
-  _warmToolSolver(tool) {
-    if (!this.engine || !tool) return;
-    if (tool === TOOLS.BRUSH) {
-      this._warmTipCachesForActiveBrush();
-      warmMainBrushSolver(this.engine);
-    } else if (tool === TOOLS.WIREFRAME) {
-      this._warmTipCachesForActiveBrush();
-      warmWireframeSolver(this.engine);
-    } else if (tool === TOOLS.LIQUIFY) {
-      if (!warmLiquifySolver(this.engine) && wasmCore && wasmCore.ready) {
-        wasmCore.liquifyPrewarm();
-      }
-    } else if (tool === TOOLS.SMUDGE) {
-      ensureSmudgeBuffers(this.engine);
-      warmSmudgeSolver(this.engine);
-    } else if (tool === TOOLS.FLUID) {
-      ensureSmudgeBuffers(this.engine);
-      if (oilSettings.mode && oilSettings.mode !== 'fluid') {
-        warmOilSolver(this.engine);
-      } else {
-        warmFluidSolver(this.engine);
-      }
-    } else if (tool === TOOLS.AIR) {
-      warmAirSolver(this.engine);
-    } else if (tool === TOOLS.SUMI) {
-      if (drySettings.enabled) {
-        syncDryTip(this.engine);
-        warmDryBrushSolver(this.engine);
-      } else {
-        syncSumiTip(this.engine);
-        warmSumiSolver(this.engine);
-      }
-    } else if (tool === TOOLS.ERASER) {
-      this._warmTipCachesForActiveBrush();
-      warmEraserSolver(this.engine);
+  _canContinueBgWarmup(extraAbort = null) {
+    if (extraAbort?.()) return false;
+    if (!this.engine) return false;
+    if (this.engine.isDrawing || this.engine.isPanning || this.engine.isZooming) return false;
+    if (this._isSwitchingProject || this.engine._isLoadingProject || this._isSavingProject) return false;
+    if (this.engine.gpuRenderer?._contextLost || document.hidden) return false;
+    return true;
+  }
+
+  async _warmToolSolverAsync(tool, opts = {}) {
+    if (!this.engine || !tool) return false;
+    const isLazy = !!opts.lazy;
+    let genToken = 0;
+    if (!isLazy) {
+      this._toolWarmGen = (this._toolWarmGen || 0) + 1;
+      genToken = this._toolWarmGen;
     }
-    if (this._warmedTools) this._warmedTools.add(tool);
+    const shouldAbort = () => {
+      if (!isLazy && genToken !== this._toolWarmGen) return true;
+      return !this._canContinueBgWarmup(opts.shouldAbort);
+    };
+    const compileOpts = {
+      concurrency: 1,
+      yieldMs: opts.yieldMs ?? (isLazy ? 24 : 16),
+      preferRaf: true,
+      skipPipelinePrewarm: !!opts.skipPipelinePrewarm,
+      shouldAbort
+    };
+
+    try {
+      let solver = null;
+      if (tool === TOOLS.BRUSH) {
+        this._warmTipCachesForActiveBrush();
+        solver = await warmMainBrushSolverAsync(this.engine, compileOpts);
+      } else if (tool === TOOLS.WIREFRAME) {
+        this._warmTipCachesForActiveBrush();
+        solver = await warmWireframeSolverAsync(this.engine, compileOpts);
+      } else if (tool === TOOLS.LIQUIFY) {
+        solver = await warmLiquifySolverAsync(this.engine, compileOpts);
+        if (!solver && !shouldAbort() && wasmCore && wasmCore.ready) {
+          wasmCore.liquifyPrewarm();
+        }
+      } else if (tool === TOOLS.SMUDGE) {
+        ensureSmudgeBuffers(this.engine);
+        solver = await warmSmudgeSolverAsync(this.engine, compileOpts);
+      } else if (tool === TOOLS.FLUID) {
+        ensureSmudgeBuffers(this.engine);
+        const subMode = opts.fluidModeOverride || oilSettings.mode;
+        if (subMode && subMode !== 'fluid') {
+          solver = await warmOilSolverAsync(this.engine, compileOpts);
+        } else {
+          solver = await warmFluidSolverAsync(this.engine, compileOpts);
+        }
+      } else if (tool === TOOLS.AIR) {
+        solver = await warmAirSolverAsync(this.engine, compileOpts);
+      } else if (tool === TOOLS.SUMI) {
+        if (drySettings.enabled) {
+          syncDryTip(this.engine);
+          solver = await warmDryBrushSolverAsync(this.engine, compileOpts);
+        } else {
+          syncSumiTip(this.engine);
+          solver = await warmSumiSolverAsync(this.engine, compileOpts);
+        }
+      } else if (tool === TOOLS.ERASER) {
+        this._warmTipCachesForActiveBrush();
+        solver = await warmEraserSolverAsync(this.engine, compileOpts);
+      } else {
+        return true;
+      }
+
+      if (shouldAbort()) return false;
+      const gr = this.engine.gpuRenderer;
+      if (!gr || !gr.supported || (solver && solver.ready)) {
+        if (this._warmedTools) this._warmedTools.add(tool);
+        return true;
+      }
+      return false;
+    } catch (e) {
+      if (!isLazy) console.warn('Tool solver warmup skipped:', e);
+      return false;
+    }
   }
 
   _scheduleLazyHotTools(delayMs = 240) {
@@ -1205,6 +1250,7 @@ class App {
       cancelIdleCallback(this._lazyWarmupIdleId);
       this._lazyWarmupIdleId = null;
     }
+    if (this._lazyWarmInFlight) return;
     const order = [
       TOOLS.BRUSH,
       TOOLS.ERASER,
@@ -1215,14 +1261,14 @@ class App {
       TOOLS.AIR,
       TOOLS.WIREFRAME
     ];
-    const stepNext = () => {
+    const stepNext = async () => {
       this._lazyWarmupTimer = null;
       this._lazyWarmupIdleId = null;
       if (!this.engine || this._isSwitchingProject || this._isPrewarming || document.hidden) {
         return;
       }
-      if (this.engine.isDrawing || this.engine.isPanning || this.engine.isZooming || this._isSavingProject) {
-        this._scheduleLazyHotTools(500);
+      if (!this._canContinueBgWarmup()) {
+        this._scheduleLazyHotTools(600);
         return;
       }
       let nextTool = null;
@@ -1233,15 +1279,27 @@ class App {
         }
       }
       if (!nextTool) return;
+
+      this._lazyWarmInFlight = true;
+      let finished = false;
       try {
         this._touchBackupPoolSurface();
-        this._warmToolSolver(nextTool);
+        finished = await this._warmToolSolverAsync(nextTool, { lazy: true, yieldMs: 24 });
       } catch (_) {
-        this._warmedTools.add(nextTool);
+        finished = false;
+      } finally {
+        this._lazyWarmInFlight = false;
       }
+
+      if (!finished && this.engine && !this.engine.gpuRenderer?._contextLost) {
+        // Paused mid-compile (e.g. user started drawing/panning) — retry later once idle
+        this._scheduleLazyHotTools(600);
+        return;
+      }
+
       for (let i = 0; i < order.length; i++) {
         if (!this._warmedTools.has(order[i])) {
-          this._scheduleLazyHotTools(220);
+          this._scheduleLazyHotTools(260);
           return;
         }
       }
@@ -1308,9 +1366,10 @@ class App {
           return;
         }
 
-        // Fallback when user disabled full prewarm: warm active tool immediately, then lazily keep others hot
-        this._warmToolSolver(this.activeTool);
-        this._scheduleLazyHotTools(300);
+        // Fallback when user disabled full prewarm: warm active tool asynchronously, then lazily keep others hot
+        this._warmToolSolverAsync(this.activeTool).then(() => {
+          this._scheduleLazyHotTools(300);
+        });
       } catch (e) {
         console.warn('Startup warmup skipped:', e);
       }
@@ -1336,12 +1395,13 @@ class App {
       try {
         this._warmTipCachesForActiveBrush();
         this._touchBackupPoolSurface();
-        this._warmToolSolver(this.activeTool);
-        if (this._perfPrewarmTools && !this._allToolsPrewarmed) {
-          this.prewarmAllTools(false);
-        } else {
-          this._scheduleLazyHotTools(280);
-        }
+        this._warmToolSolverAsync(this.activeTool).then(() => {
+          if (this._perfPrewarmTools && !this._allToolsPrewarmed) {
+            this.prewarmAllTools(false);
+          } else {
+            this._scheduleLazyHotTools(280);
+          }
+        });
       } catch (_) {}
     };
     this._postSwitchWarmupTimer = setTimeout(() => {
@@ -3536,10 +3596,8 @@ class App {
       }
     }
 
-    if (valid !== 'fluid' && this.engine) {
-      warmOilSolver(this.engine);
-    } else if (this.engine) {
-      warmFluidSolver(this.engine);
+    if (this.engine) {
+      this._warmToolSolverAsync(TOOLS.FLUID, { fluidModeOverride: valid });
     }
     this._dirtyTools.add(TOOLS.FLUID);
     this._saveBrushSettings();
@@ -3577,9 +3635,11 @@ class App {
     const nextDry = !drySettings.enabled;
     if (nextDry && this.engine) {
       flushSumiToChunks(this.engine, true);
-      warmDryBrushSolver(this.engine);
     }
     this.updateActiveSetting('sumiDryMediaMode', nextDry);
+    if (this.engine && this.activeTool === TOOLS.SUMI) {
+      this._warmToolSolverAsync(TOOLS.SUMI);
+    }
     const ts = this.getCurrentTipSettings();
     if (ts) {
       syncSumiSettingsFromTip(ts);
@@ -3777,6 +3837,7 @@ class App {
         clearTimeout(this._toolWarmupTimer);
         this._toolWarmupTimer = null;
     }
+    this._toolWarmGen = (this._toolWarmGen || 0) + 1;
     if (
         this.engine &&
         !this.engine._isLoadingProject &&
@@ -3785,11 +3846,7 @@ class App {
         this._toolWarmupTimer = setTimeout(() => {
             this._toolWarmupTimer = null;
             if (this.activeTool === tool && this.engine && !this.engine.isDrawing && !this._isSwitchingProject) {
-                try {
-                    this._warmToolSolver(tool);
-                } catch (e) {
-                    console.warn('Tool solver warmup skipped:', e);
-                }
+                this._warmToolSolverAsync(tool);
             }
         }, 0);
     }

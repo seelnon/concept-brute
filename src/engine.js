@@ -1038,8 +1038,8 @@ export class Engine {
           return;
       }
 
-      // Use coalesced events for smoother line input, but dispatch single frame for simulation brushes (Liquify, Fluid, Air, Sumi)
-      const isSimulationBrush = this.brush.type === TOOLS.LIQUIFY || this.brush.type === TOOLS.FLUID || this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI;
+      // Use coalesced events for smoother line input, but dispatch single frame for simulation brushes (Liquify, Fluid, Air, Sumi, Dry)
+      const isSimulationBrush = this.brush.type === TOOLS.LIQUIFY || this.brush.type === TOOLS.FLUID || this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI || this.brush.type === TOOLS.DRY;
       const rawEvents = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
       const events = (rawEvents && rawEvents.length > 0) ? rawEvents : [e];
       
@@ -3070,7 +3070,7 @@ export class Engine {
     } else if (this.brush.type === TOOLS.WIREFRAME) {
         br = '50%';
         bgColor = 'transparent';
-    } else if (this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI) {
+    } else if (this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI || this.brush.type === TOOLS.DRY) {
         if (this.brush.tip) {
             h = s;
             br = '0px';
@@ -3084,10 +3084,10 @@ export class Engine {
                 : (s < 96 ? Math.round(s / 2) * 2 : Math.round(s / 8) * 8);
             tipColor = `__air_dashed__:${resBucket}:${sBucket}`;
         } else {
-            const isDrySumi = this.brush.type === TOOLS.SUMI && drySettings.enabled;
+            const isDrySumi = this.brush.type === TOOLS.DRY || (this.brush.type === TOOLS.SUMI && drySettings.enabled);
             br = (isDrySumi && drySettings.tuftShape === 'square') ? '0px' : '50%';
             bgColor = 'transparent';
-            border = this.brush.type === TOOLS.SUMI
+            border = (this.brush.type === TOOLS.SUMI || this.brush.type === TOOLS.DRY)
                 ? (isDrySumi
                     ? (drySettings.waxiness >= 65 ? '1.5px dashed #8a5a18' : '1.5px dashed #1f1f1f')
                     : (sumiSettings.mode === 'eraser' ? '1.5px dashed #d74450' : (sumiSettings.mode === 'water' ? '1.5px dashed #2676d2' : '1.5px dashed #111111')))
@@ -3317,7 +3317,7 @@ export class Engine {
 
     const airAngleOffset = (this.brush.type === TOOLS.AIR && this.brush.tip && !airSettings.followStroke)
         ? ((airSettings.tipAngle || 0) * Math.PI / 180)
-        : ((this.brush.type === TOOLS.SUMI && drySettings.enabled && !drySettings.followStroke)
+        : (((this.brush.type === TOOLS.DRY || (this.brush.type === TOOLS.SUMI && drySettings.enabled)) && !drySettings.followStroke)
             ? ((drySettings.tipAngle || 0) * Math.PI / 180)
             : ((this.brush.type === TOOLS.SUMI && this.brush.tip && !sumiSettings.followStroke)
                 ? ((sumiSettings.tipAngle || 0) * Math.PI / 180)

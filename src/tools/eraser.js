@@ -10,12 +10,15 @@ let _cachedKey = null;
 let _cachedHasTip = false;
 let _cachedTipVersion = 0;
 
-function getGpuEraserSolver(engine) {
+function getGpuEraserSolver(engine, opts = {}) {
   const gr = engine && engine.gpuRenderer;
   if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
   if (!gr.eraserSolver) {
-    gr.eraserSolver = new GpuEraserSolver(gr);
+    gr.eraserSolver = new GpuEraserSolver(gr, opts);
+  } else if (!opts.deferCompile && !gr.eraserSolver.ready) {
+    gr.eraserSolver.ensureReadySync();
   }
+  if (opts.deferCompile) return gr.eraserSolver;
   return gr.eraserSolver.ready ? gr.eraserSolver : null;
 }
 
@@ -152,6 +155,19 @@ export function warmEraserSolver(engine) {
   const eff = getEffectiveEraserTip(b.tip, b.airbrush || 0, b.brushSharpen || 0);
   const tipKey = eff.canvas ? resolveTipUploadKey(eff) : null;
   solver.prewarmPipelines(eff.canvas, tipKey);
+  return solver;
+}
+
+export async function warmEraserSolverAsync(engine, opts = {}) {
+  if (!engine) return null;
+  const solver = getGpuEraserSolver(engine, { deferCompile: true });
+  if (!solver) return null;
+  const ready = await solver.ensureReadyAsync(opts);
+  if (!ready || opts.shouldAbort?.()) return null;
+  const b = engine.brush || {};
+  const eff = getEffectiveEraserTip(b.tip, b.airbrush || 0, b.brushSharpen || 0);
+  const tipKey = eff.canvas ? resolveTipUploadKey(eff) : null;
+  await solver.prewarmPipelinesAsync(eff.canvas, tipKey, opts);
   return solver;
 }
 

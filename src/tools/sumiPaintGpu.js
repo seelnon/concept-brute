@@ -21,6 +21,13 @@ import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { backupChunkLayer, acquireBackupCanvas } from '../engine/backupPool.js';
 import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
 import {
+  ensureSpecSync,
+  ensureSpecsSync,
+  compileSpecsAsync,
+  yieldBrowserSlice,
+  cleanupPendingProgs
+} from '../engine/shaderCompiler.js';
+import {
   computePinWarpVertices,
   getSelectionBounds,
   drawSelectionMask,
@@ -1893,10 +1900,14 @@ void main() {
 }`;
 
 export class GpuSumiSolver {
-  constructor(gpuRenderer) {
+  constructor(gpuRenderer, opts = {}) {
     this.gpuRenderer = gpuRenderer;
     this.gl = gpuRenderer ? gpuRenderer.gl : null;
     this.ready = false;
+    this._resourcesReady = false;
+    this._pipelinesWarmed = false;
+    this._pendingProgs = new Map();
+    this._initPromise = null;
     this.active = false;
     this.simActiveFrames = 0;
 
@@ -2022,8 +2033,8 @@ export class GpuSumiSolver {
     this._instSegData = new Float32Array(MAX_INSTANCES * 4);
     this._instPropData = new Float32Array(MAX_INSTANCES * 4);
 
-    if (this.gl) {
-      this._init();
+    if (this.gl && !opts.deferCompile) {
+      this.ensureReadySync();
     }
   }
 
@@ -2054,23 +2065,235 @@ export class GpuSumiSolver {
     s.quality = this.solverQuality || 3;
   }
 
-  _compileProg(vsSrc, fsSrc, label) {
-    const gl = this.gl;
-    const vs = this.gpuRenderer._compileShader(gl.VERTEX_SHADER, vsSrc);
-    const fs = this.gpuRenderer._compileShader(gl.FRAGMENT_SHADER, fsSrc);
-    if (!vs || !fs) return null;
-    const prog = gl.createProgram();
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      console.error(`[GpuSumiSolver] link error (${label}):`, gl.getProgramInfoLog(prog));
-      gl.deleteProgram(prog);
-      return null;
-    }
-    return prog;
+  _getProgramSpecs() {
+    if (this._programSpecs) return this._programSpecs;
+    this._programSpecs = [
+      { prop: 'progRectMap', locsProp: 'locRectMap', vs: RECT_MAP_VS, fs: RECT_MAP_FS, label: 'Sumi:rectMap', tier: 'core', uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex'] },
+      { prop: 'progUnpremult', locsProp: 'locUnpremult', vs: QUAD_VS, fs: UNPREMULT_FS, label: 'Sumi:unpremult', tier: 'core', uniforms: ['u_tex'] },
+      { prop: 'progUnpremultRect', locsProp: 'locUnpremultRect', vs: RECT_MAP_VS, fs: UNPREMULT_FS, label: 'Sumi:unpremultRect', tier: 'core', uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex'] },
+      {
+        prop: 'progSubBake',
+        locsProp: 'locSubBake',
+        vs: QUAD_VS,
+        fs: SUB_BAKE_FRAG,
+        label: 'Sumi:subBake',
+        tier: 'core',
+        uniforms: [
+          'u_surfaceMap', 'u_poreMap',
+          'u_hasSurface', 'u_useHeightmap', 'u_heightSource', 'u_surfaceInvScale',
+          'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
+          'u_surfaceSeed', 'u_surfaceDebrisOffMask',
+          'u_sizing', 'u_coarseness', 'u_workOrigin', 'u_texelToWorld'
+        ]
+      },
+      { prop: 'progBristle', locsProp: 'locBristle', vs: BRISTLE_STAMP_VERT, fs: BRISTLE_STAMP_FRAG, label: 'Sumi:bristleStamp', tier: 'core', uniforms: ['u_invWorkRes', 'u_minRadius'] },
+      {
+        prop: 'progRewet',
+        locsProp: 'locRewet',
+        vs: QUAD_VS,
+        fs: REWET_FRAG,
+        label: 'Sumi:rewet',
+        tier: 'core',
+        uniforms: [
+          'u_stamp', 'u_surfPig', 'u_dryPig', 'u_waterCharge', 'u_sizing', 'u_inkAffection',
+          'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
+        ]
+      },
+      {
+        prop: 'progBrushApply',
+        locsProp: 'locApply',
+        vs: QUAD_VS,
+        fs: BRUSH_APPLY_FRAG,
+        label: 'Sumi:brushApply',
+        tier: 'core',
+        uniforms: [
+          'u_stamp', 'u_surf', 'u_surfPig', 'u_vel', 'u_strokeCov', 'u_sub',
+          'u_surfSlip', 'u_mode', 'u_brushVel', 'u_pressure', 'u_inkConcentration',
+          'u_inkAffection', 'u_waterCharge', 'u_maxWater', 'u_brushWaterHold', 'u_glueVisc',
+          'u_pigmentK', 'u_physicalMix', 'u_strokeId',
+          'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
+        ]
+      },
+      {
+        prop: 'progVelAdvect',
+        locsProp: 'locVelAdv',
+        vs: QUAD_VS,
+        fs: VEL_ADVECT_FRAG,
+        label: 'Sumi:velAdvect',
+        tier: 'core',
+        uniforms: [
+          'u_vel', 'u_surf', 'u_sub', 'u_surfaceMap', 'u_baseBg',
+          'u_hasSurface', 'u_useHeightmap', 'u_heightSource', 'u_surfaceInvScale',
+          'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
+          'u_surfaceSeed', 'u_surfaceDebrisOffMask',
+          'u_surfSlip', 'u_surfChannel', 'u_texel', 'u_worldTexel', 'u_texelToWorld',
+          'u_gradScale', 'u_uvClamp', 'u_workOrigin', 'u_dt', 'u_glueVisc', 'u_turb', 'u_time',
+          'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
+          'u_hasSelMask', 'u_selMask', 'u_selMaskRect'
+        ]
+      },
+      { prop: 'progDiv', locsProp: 'locDiv', vs: QUAD_VS, fs: DIVERGENCE_FRAG, label: 'Sumi:div', tier: 'core', uniforms: ['u_vel', 'u_texel', 'u_uvClamp'] },
+      { prop: 'progPress', locsProp: 'locPress', vs: QUAD_VS, fs: PRESSURE_FRAG, label: 'Sumi:press', tier: 'core', uniforms: ['u_press', 'u_div', 'u_texel', 'u_uvClamp'] },
+      { prop: 'progGradSub', locsProp: 'locGradSub', vs: QUAD_VS, fs: GRADIENT_SUB_FRAG, label: 'Sumi:gradSub', tier: 'core', uniforms: ['u_press', 'u_vel', 'u_texel', 'u_uvClamp'] },
+      {
+        prop: 'progSurfStep',
+        locsProp: 'locSurfStep',
+        vs: QUAD_VS,
+        fs: SURF_STEP_FRAG,
+        label: 'Sumi:surfStep',
+        tier: 'core',
+        uniforms: [
+          'u_surf', 'u_surfPig', 'u_vel', 'u_texel', 'u_worldTexel', 'u_diffScale', 'u_uvClamp',
+          'u_dt', 'u_backrunRim', 'u_evapRate', 'u_maxWater', 'u_forceDry',
+          'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
+          'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
+        ]
+      },
+      {
+        prop: 'progBaseStep',
+        locsProp: 'locBaseStep',
+        vs: QUAD_VS,
+        fs: BASE_STEP_FRAG,
+        label: 'Sumi:baseStep',
+        tier: 'core',
+        uniforms: [
+          'u_baseBg', 'u_surf', 'u_vel', 'u_pore', 'u_sub',
+          'u_texel', 'u_worldTexel', 'u_diffScale', 'u_uvClamp', 'u_dt', 'u_glueVisc', 'u_alphaLock',
+          'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
+          'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
+        ]
+      },
+      {
+        prop: 'progSurfSeep',
+        locsProp: 'locSurfSeep',
+        vs: QUAD_VS,
+        fs: SURF_SEEP_FRAG,
+        label: 'Sumi:surfSeep',
+        tier: 'core',
+        uniforms: [
+          'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_sub',
+          'u_seepRate', 'u_sootSnag', 'u_maxWater', 'u_dt', 'u_forceDry',
+          'u_bleedResist', 'u_bleedBypass',
+          'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
+        ]
+      },
+      {
+        prop: 'progPerc',
+        locsProp: 'locPerc',
+        vs: QUAD_VS,
+        fs: PERCOLATION_FRAG,
+        label: 'Sumi:perc',
+        tier: 'core',
+        uniforms: [
+          'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_dryPig', 'u_sub',
+          'u_capillarity', 'u_evapRate', 'u_backrunRim', 'u_maxWater', 'u_sootSnag',
+          'u_texel', 'u_diffScale', 'u_uvClamp', 'u_dt', 'u_forceDry',
+          'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
+          'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
+        ]
+      },
+      {
+        prop: 'progComp',
+        locsProp: 'locComp',
+        vs: QUAD_VS,
+        fs: SUMI_COMPOSITE_FRAG,
+        label: 'Sumi:comp',
+        tier: 'core',
+        uniforms: [
+          'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_dryPig', 'u_baseBg', 'u_sub',
+          'u_inkWarmth', 'u_alphaLock', 'u_unpremult'
+        ]
+      },
+      { prop: 'progEdgeProbe', locsProp: 'locEdgeProbe', vs: QUAD_VS, fs: EDGE_PROBE_FRAG, label: 'Sumi:edgeProbe', tier: 'core', uniforms: ['u_surf', 'u_pore', 'u_innerUv', 'u_bandUv', 'u_probePhase'] },
+      { prop: 'progWetProbe', locsProp: 'locWetProbe', vs: QUAD_VS, fs: WET_PROBE_FRAG, label: 'Sumi:wetProbe', tier: 'core', uniforms: ['u_surf', 'u_pore', 'u_innerUv', 'u_probePhase'] },
+      { prop: 'progPackDry', locsProp: 'locPackDry', vs: QUAD_VS, fs: PACK_DRY_FRAG, label: 'Sumi:packDry', tier: 'aux', uniforms: ['u_dryPig', 'u_porePig', 'u_surfPig'] },
+      { prop: 'progUnpackDry', locsProp: 'locUnpackDry', vs: QUAD_VS, fs: UNPACK_DRY_FRAG, label: 'Sumi:unpackDry', tier: 'aux', uniforms: ['u_packedDry'] },
+      {
+        prop: 'progReconcile',
+        locsProp: 'locReconcile',
+        vs: QUAD_VS,
+        fs: RECONCILE_PASSIVE_FRAG,
+        label: 'Sumi:reconcile',
+        tier: 'aux',
+        uniforms: ['u_curLayer', 'u_savedComp', 'u_savedBase', 'u_savedDry', 'u_hasSavedBase']
+      },
+      {
+        prop: 'progLiquifyWarp',
+        locsProp: 'locLiquifyWarp',
+        vs: QUAD_VS,
+        fs: LIQUIFY_SUMI_WARP_FRAG,
+        label: 'Sumi:liquifyWarp',
+        tier: 'aux',
+        uniforms: [
+          'u_workDisp', 'u_srcTile', 'u_dispOrigin', 'u_dispWorldSize',
+          'u_dispClamp', 'u_dstWorldRect', 'u_srcWorldBounds', 'u_isFloatData'
+        ]
+      },
+      {
+        prop: 'progPoreSmudgeErase',
+        locsProp: 'locPoreSmudgeErase',
+        vs: QUAD_VS,
+        fs: PORE_SMUDGE_ERASE_FS,
+        label: 'Sumi:poreSmudgeErase',
+        tier: 'aux',
+        uniforms: [
+          'u_workDry', 'u_tip',
+          'u_workOrigin', 'u_stampPos', 'u_radius', 'u_cosInv', 'u_sinInv',
+          'u_eraseStrength',
+          'u_hasSelMask', 'u_selMask', 'u_selMaskRect'
+        ]
+      },
+      {
+        prop: 'progSelMaskExtract',
+        locsProp: 'locSelMaskExtract',
+        vs: SEL_MASK_RECT_VS,
+        fs: SEL_MASK_EXTRACT_FS,
+        label: 'Sumi:selMaskExtract',
+        tier: 'aux',
+        uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_srcTex', 'u_mask', 'u_isFloatDry']
+      },
+      {
+        prop: 'progSelTileMask',
+        locsProp: 'locSelTileMask',
+        vs: QUAD_VS,
+        fs: SEL_TILE_MASK_FS,
+        label: 'Sumi:selTileMask',
+        tier: 'aux',
+        uniforms: ['u_cur', 'u_before', 'u_mask', 'u_tileRect', 'u_maskRect', 'u_hasBefore', 'u_isFloatDry']
+      },
+      {
+        prop: 'progSelPinWarp',
+        locsProp: 'locSelPinWarp',
+        vs: SEL_PIN_WARP_VS,
+        fs: SEL_PIN_WARP_FS,
+        label: 'Sumi:selPinWarp',
+        tier: 'aux',
+        uniforms: ['u_srcTex', 'u_srcTexSize', 'u_isFloatDry']
+      },
+      {
+        prop: 'progSelStampComp',
+        locsProp: 'locSelStampComp',
+        vs: QUAD_VS,
+        fs: SEL_STAMP_COMP_FS,
+        label: 'Sumi:selStampComp',
+        tier: 'aux',
+        uniforms: [
+          'u_dstDry', 'u_dstBase', 'u_srcDry', 'u_srcBase',
+          'u_dstTileRect', 'u_pivot', 'u_cosRot', 'u_sinRot',
+          'u_invScaleX', 'u_invScaleY', 'u_skew', 'u_drawSize', 'u_origSize', 'u_srcDryTexSize',
+          'u_opacity', 'u_hasSrcBase', 'u_hasPersp', 'u_invHomog'
+        ]
+      }
+    ];
+    return this._programSpecs;
+  }
+
+  _ensureAux(prop) {
+    if (!this.ready || !this.gl || this.gl.isContextLost()) return false;
+    if (this[prop]) return true;
+    const spec = this._getProgramSpecs().find((s) => s.prop === prop);
+    if (!spec) return false;
+    return ensureSpecSync(this.gl, this, spec);
   }
 
   _makeTexFBO(w, h, internalFormat, format, type, filter) {
@@ -2116,15 +2339,16 @@ export class GpuSumiSolver {
     return ok;
   }
 
-  _init() {
+  _initResources() {
+    if (this._resourcesReady) return true;
     const gl = this.gl;
-    if (!gl || gl.isContextLost()) return;
+    if (!gl || gl.isContextLost()) return false;
 
     const hasColorFloat = !!gl.getExtension('EXT_color_buffer_float');
     const hasHalfFloat = !!gl.getExtension('EXT_color_buffer_half_float');
     if (!hasColorFloat && !hasHalfFloat) {
       console.warn('[GpuSumiSolver] Float render targets unavailable');
-      return;
+      return false;
     }
     const linFloat = !!gl.getExtension('OES_texture_float_linear');
     const halfLin = !!gl.getExtension('OES_texture_half_float_linear');
@@ -2141,49 +2365,8 @@ export class GpuSumiSolver {
       ? { internal: gl.R16F, fmt: gl.RED, type: gl.HALF_FLOAT }
       : { internal: gl.RGBA16F, fmt: gl.RGBA, type: gl.HALF_FLOAT };
 
-    this.progRectMap = this._compileProg(RECT_MAP_VS, RECT_MAP_FS, 'rectMap');
-    this.progUnpremult = this._compileProg(QUAD_VS, UNPREMULT_FS, 'unpremult');
-    this.progUnpremultRect = this._compileProg(RECT_MAP_VS, UNPREMULT_FS, 'unpremultRect');
-    this.progSubBake = this._compileProg(QUAD_VS, SUB_BAKE_FRAG, 'subBake');
-    this.progBristle = this._compileProg(BRISTLE_STAMP_VERT, BRISTLE_STAMP_FRAG, 'bristleStamp');
-    this.progRewet = this._compileProg(QUAD_VS, REWET_FRAG, 'rewet');
-    this.progBrushApply = this._compileProg(QUAD_VS, BRUSH_APPLY_FRAG, 'brushApply');
-    this.progVelAdvect = this._compileProg(QUAD_VS, VEL_ADVECT_FRAG, 'velAdvect');
-    this.progDiv = this._compileProg(QUAD_VS, DIVERGENCE_FRAG, 'div');
-    this.progPress = this._compileProg(QUAD_VS, PRESSURE_FRAG, 'press');
-    this.progGradSub = this._compileProg(QUAD_VS, GRADIENT_SUB_FRAG, 'gradSub');
-    this.progSurfStep = this._compileProg(QUAD_VS, SURF_STEP_FRAG, 'surfStep');
-    this.progBaseStep = this._compileProg(QUAD_VS, BASE_STEP_FRAG, 'baseStep');
-    this.progSurfSeep = this._compileProg(QUAD_VS, SURF_SEEP_FRAG, 'surfSeep');
-    this.progPerc = this._compileProg(QUAD_VS, PERCOLATION_FRAG, 'perc');
-    this.progComp = this._compileProg(QUAD_VS, SUMI_COMPOSITE_FRAG, 'comp');
-    this.progEdgeProbe = this._compileProg(QUAD_VS, EDGE_PROBE_FRAG, 'edgeProbe');
-    this.progWetProbe = this._compileProg(QUAD_VS, WET_PROBE_FRAG, 'wetProbe');
-    this.progPackDry = this._compileProg(QUAD_VS, PACK_DRY_FRAG, 'packDry');
-    this.progUnpackDry = this._compileProg(QUAD_VS, UNPACK_DRY_FRAG, 'unpackDry');
-    this.progReconcile = this._compileProg(QUAD_VS, RECONCILE_PASSIVE_FRAG, 'reconcile');
-    this.progLiquifyWarp = this._compileProg(QUAD_VS, LIQUIFY_SUMI_WARP_FRAG, 'liquifyWarp');
-    this.progPoreSmudgeErase = this._compileProg(QUAD_VS, PORE_SMUDGE_ERASE_FS, 'poreSmudgeErase');
-    this.progSelMaskExtract = this._compileProg(SEL_MASK_RECT_VS, SEL_MASK_EXTRACT_FS, 'selMaskExtract');
-    this.progSelTileMask = this._compileProg(QUAD_VS, SEL_TILE_MASK_FS, 'selTileMask');
-    this.progSelPinWarp = this._compileProg(SEL_PIN_WARP_VS, SEL_PIN_WARP_FS, 'selPinWarp');
-    this.progSelStampComp = this._compileProg(QUAD_VS, SEL_STAMP_COMP_FS, 'selStampComp');
-
-    if (
-      !this.progRectMap || !this.progUnpremult || !this.progUnpremultRect || !this.progSubBake || !this.progBristle ||
-      !this.progRewet || !this.progBrushApply || !this.progVelAdvect ||
-      !this.progDiv || !this.progPress || !this.progGradSub ||
-      !this.progSurfStep || !this.progBaseStep || !this.progSurfSeep ||
-      !this.progPerc || !this.progComp || !this.progEdgeProbe || !this.progWetProbe ||
-      !this.progPackDry || !this.progUnpackDry || !this.progReconcile || !this.progLiquifyWarp ||
-      !this.progPoreSmudgeErase || !this.progSelMaskExtract ||
-      !this.progSelTileMask || !this.progSelPinWarp || !this.progSelStampComp
-    ) {
-      return;
-    }
-
     if (!this._allocateResBuffers()) {
-      return;
+      return false;
     }
 
     this._uploadDryByRes = {};
@@ -2235,111 +2418,44 @@ export class GpuSumiSolver {
       this._initPboRings();
     }
 
-    const u = (prog, names) => {
-      const o = {};
-      for (const n of names) o[n] = gl.getUniformLocation(prog, n);
-      return o;
-    };
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this._resourcesReady = true;
+    return true;
+  }
 
-    this.locRectMap = u(this.progRectMap, ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex']);
-    this.locUnpremult = u(this.progUnpremult, ['u_tex']);
-    this.locUnpremultRect = u(this.progUnpremultRect, ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex']);
-    this.locSubBake = u(this.progSubBake, [
-      'u_surfaceMap', 'u_poreMap',
-      'u_hasSurface', 'u_useHeightmap', 'u_heightSource', 'u_surfaceInvScale',
-      'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
-      'u_surfaceSeed', 'u_surfaceDebrisOffMask',
-      'u_sizing', 'u_coarseness', 'u_workOrigin', 'u_texelToWorld'
-    ]);
-    this.locBristle = u(this.progBristle, ['u_invWorkRes', 'u_minRadius']);
-    this.locRewet = u(this.progRewet, [
-      'u_stamp', 'u_surfPig', 'u_dryPig', 'u_waterCharge', 'u_sizing', 'u_inkAffection',
-      'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
-    ]);
-    this.locApply = u(this.progBrushApply, [
-      'u_stamp', 'u_surf', 'u_surfPig', 'u_vel', 'u_strokeCov', 'u_sub',
-      'u_surfSlip', 'u_mode', 'u_brushVel', 'u_pressure', 'u_inkConcentration',
-      'u_inkAffection', 'u_waterCharge', 'u_maxWater', 'u_brushWaterHold', 'u_glueVisc',
-      'u_pigmentK', 'u_physicalMix', 'u_strokeId',
-      'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
-    ]);
-    this.locVelAdv = u(this.progVelAdvect, [
-      'u_vel', 'u_surf', 'u_sub', 'u_surfaceMap', 'u_baseBg',
-      'u_hasSurface', 'u_useHeightmap', 'u_heightSource', 'u_surfaceInvScale',
-      'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
-      'u_surfaceSeed', 'u_surfaceDebrisOffMask',
-      'u_surfSlip', 'u_surfChannel', 'u_texel', 'u_worldTexel', 'u_texelToWorld',
-      'u_gradScale', 'u_uvClamp', 'u_workOrigin', 'u_dt', 'u_glueVisc', 'u_turb', 'u_time',
-      'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
-      'u_hasSelMask', 'u_selMask', 'u_selMaskRect'
-    ]);
-    this.locDiv = u(this.progDiv, ['u_vel', 'u_texel', 'u_uvClamp']);
-    this.locPress = u(this.progPress, ['u_press', 'u_div', 'u_texel', 'u_uvClamp']);
-    this.locGradSub = u(this.progGradSub, ['u_press', 'u_vel', 'u_texel', 'u_uvClamp']);
-    this.locSurfStep = u(this.progSurfStep, [
-      'u_surf', 'u_surfPig', 'u_vel', 'u_texel', 'u_worldTexel', 'u_diffScale', 'u_uvClamp',
-      'u_dt', 'u_backrunRim', 'u_evapRate', 'u_maxWater', 'u_forceDry',
-      'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
-      'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
-    ]);
-    this.locBaseStep = u(this.progBaseStep, [
-      'u_baseBg', 'u_surf', 'u_vel', 'u_pore', 'u_sub',
-      'u_texel', 'u_worldTexel', 'u_diffScale', 'u_uvClamp', 'u_dt', 'u_glueVisc', 'u_alphaLock',
-      'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
-      'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
-    ]);
-    this.locSurfSeep = u(this.progSurfSeep, [
-      'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_sub',
-      'u_seepRate', 'u_sootSnag', 'u_maxWater', 'u_dt', 'u_forceDry',
-      'u_bleedResist', 'u_bleedBypass',
-      'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
-    ]);
-    this.locPerc = u(this.progPerc, [
-      'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_dryPig', 'u_sub',
-      'u_capillarity', 'u_evapRate', 'u_backrunRim', 'u_maxWater', 'u_sootSnag',
-      'u_texel', 'u_diffScale', 'u_uvClamp', 'u_dt', 'u_forceDry',
-      'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
-      'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
-    ]);
-    this.locComp = u(this.progComp, [
-      'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_dryPig', 'u_baseBg', 'u_sub',
-      'u_inkWarmth', 'u_alphaLock', 'u_unpremult'
-    ]);
-    this.locEdgeProbe = u(this.progEdgeProbe, ['u_surf', 'u_pore', 'u_innerUv', 'u_bandUv', 'u_probePhase']);
-    this.locWetProbe = u(this.progWetProbe, ['u_surf', 'u_pore', 'u_innerUv', 'u_probePhase']);
-    this.locPackDry = u(this.progPackDry, ['u_dryPig', 'u_porePig', 'u_surfPig']);
-    this.locUnpackDry = u(this.progUnpackDry, ['u_packedDry']);
-    this.locReconcile = u(this.progReconcile, [
-      'u_curLayer', 'u_savedComp', 'u_savedBase', 'u_savedDry', 'u_hasSavedBase'
-    ]);
-    this.locLiquifyWarp = u(this.progLiquifyWarp, [
-      'u_workDisp', 'u_srcTile', 'u_dispOrigin', 'u_dispWorldSize',
-      'u_dispClamp', 'u_dstWorldRect', 'u_srcWorldBounds', 'u_isFloatData'
-    ]);
-    this.locPoreSmudgeErase = u(this.progPoreSmudgeErase, [
-      'u_workDry', 'u_tip',
-      'u_workOrigin', 'u_stampPos', 'u_radius', 'u_cosInv', 'u_sinInv',
-      'u_eraseStrength',
-      'u_hasSelMask', 'u_selMask', 'u_selMaskRect'
-    ]);
-    this.locSelMaskExtract = u(this.progSelMaskExtract, [
-      'u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_srcTex', 'u_mask', 'u_isFloatDry'
-    ]);
-    this.locSelTileMask = u(this.progSelTileMask, [
-      'u_cur', 'u_before', 'u_mask', 'u_tileRect', 'u_maskRect', 'u_hasBefore', 'u_isFloatDry'
-    ]);
-    this.locSelPinWarp = u(this.progSelPinWarp, [
-      'u_srcTex', 'u_srcTexSize', 'u_isFloatDry'
-    ]);
-    this.locSelStampComp = u(this.progSelStampComp, [
-      'u_dstDry', 'u_dstBase', 'u_srcDry', 'u_srcBase',
-      'u_dstTileRect', 'u_pivot', 'u_cosRot', 'u_sinRot',
-      'u_invScaleX', 'u_invScaleY', 'u_skew', 'u_drawSize', 'u_origSize', 'u_srcDryTexSize',
-      'u_opacity', 'u_hasSrcBase', 'u_hasPersp', 'u_invHomog'
-    ]);
-
-    this._pipelinesWarmed = false;
+  ensureReadySync() {
+    if (this.ready) return true;
+    if (!this._initResources()) return false;
+    const ok = ensureSpecsSync(this.gl, this, this._getProgramSpecs(), 'core');
+    if (!ok) {
+      return false;
+    }
+    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
     this.ready = true;
+    return true;
+  }
+
+  async ensureReadyAsync(opts = {}) {
+    if (this.ready) return true;
+    if (this._initPromise) return this._initPromise;
+    this._initPromise = (async () => {
+      if (!this._initResources()) return false;
+      const ok = await compileSpecsAsync(this.gl, this, this._getProgramSpecs(), {
+        tier: 'core',
+        ...opts
+      });
+      if (!ok || !this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) {
+        return false;
+      }
+      this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+      this.ready = true;
+      return true;
+    })();
+    try {
+      return await this._initPromise;
+    } finally {
+      this._initPromise = null;
+    }
   }
 
   _initPboRings() {
@@ -2450,7 +2566,7 @@ export class GpuSumiSolver {
     return true;
   }
 
-  setSolverQuality(quality, engine = null) {
+  setSolverQuality(quality, engine = null, skipPrewarm = false) {
     const q = Math.max(1, Math.min(3, Math.round(quality || 3)));
     if (q === this.solverQuality) return false;
     const preset = SOLVER_PRESETS[q] || SOLVER_PRESETS[3];
@@ -2482,23 +2598,33 @@ export class GpuSumiSolver {
     this.maxActiveWet = preset.maxActiveWet;
     this.maxPassiveTiles = preset.maxPassiveTiles;
 
-    if (this.ready && this.gl && !this.gl.isContextLost()) {
+    if (this._resourcesReady && this.gl && !this.gl.isContextLost()) {
       this._allocateResBuffers();
       this._pipelinesWarmed = false;
-      this.prewarmPipelines(engine);
+      if (this.ready && !skipPrewarm) {
+        this.prewarmPipelines(engine);
+      }
     }
     return true;
   }
 
-  prewarmPipelines(engine = null) {
+  _restoreDefaultGlState() {
     const gl = this.gl;
-    if (!this.ready || !gl || gl.isContextLost() || !this.gpuRenderer?.vao) return;
-    if (this._pipelinesWarmed) return;
+    if (!gl || gl.isContextLost()) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindVertexArray(null);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendEquation(gl.FUNC_ADD);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.activeTexture(gl.TEXTURE0);
+  }
 
+  _runPrewarmStep(gl, stepIdx, engine = null) {
     const wr = this.workRes;
-    const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-    const prevBlend = gl.isEnabled(gl.BLEND);
-    const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+    const dummy = this.dummyTex;
 
     gl.disable(gl.BLEND);
     gl.enable(gl.SCISSOR_TEST);
@@ -2506,7 +2632,6 @@ export class GpuSumiSolver {
     gl.viewport(0, 0, wr, wr);
     gl.bindVertexArray(this.gpuRenderer.vao);
 
-    // Warm full-screen quad shaders with tiny 4x4 scissored draws
     const warmQuad = (prog, targetFbo, setupFn) => {
       if (!prog || !targetFbo) return;
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
@@ -2515,7 +2640,6 @@ export class GpuSumiSolver {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     };
 
-    const dummy = this.dummyTex;
     const bindTex = (unit, loc, tex) => {
       if (loc === null || loc === undefined) return;
       gl.activeTexture(gl.TEXTURE0 + unit);
@@ -2523,228 +2647,284 @@ export class GpuSumiSolver {
       gl.uniform1i(loc, unit);
     };
 
-    warmQuad(this.progRectMap, this.texOutput.fbo, () => {
-      gl.uniform4f(this.locRectMap.u_srcRect, 0, 0, 64, 64);
-      gl.uniform4f(this.locRectMap.u_dstRect, 0, 0, 64, 64);
-      gl.uniform4f(this.locRectMap.u_uvSubRect, 0, 0, 1, 1);
-      bindTex(0, this.locRectMap.u_tex, dummy);
-    });
-    warmQuad(this.progUnpremult, this.texTileUnpremult.fbo, () => {
-      bindTex(0, this.locUnpremult.u_tex, dummy);
-    });
-    warmQuad(this.progUnpremultRect, this.texTileUnpremult.fbo, () => {
-      gl.uniform4f(this.locUnpremultRect.u_srcRect, 0, 0, 64, 64);
-      gl.uniform4f(this.locUnpremultRect.u_dstRect, 0, 0, 64, 64);
-      gl.uniform4f(this.locUnpremultRect.u_uvSubRect, 0, 0, 1, 1);
-      bindTex(0, this.locUnpremultRect.u_tex, dummy);
-    });
-    warmQuad(this.progSubBake, this.texSub.fbo, () => {
-      const dummyArr = getDummySurfaceArrayTex(gl);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, dummyArr);
-      gl.uniform1i(this.locSubBake.u_surfaceMap, 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, dummyArr);
-      gl.uniform1i(this.locSubBake.u_poreMap, 1);
-      gl.uniform1i(this.locSubBake.u_hasSurface, 0);
-      gl.uniform1i(this.locSubBake.u_useHeightmap, 0);
-      gl.uniform1i(this.locSubBake.u_heightSource, 0);
-      gl.uniform1f(this.locSubBake.u_surfaceInvScale, 1.0 / 320.0);
-      gl.uniform1f(this.locSubBake.u_surfaceBiomeMix, 0.88);
-      gl.uniform1f(this.locSubBake.u_surfaceAllowRotate, 1.0);
-      gl.uniform1f(this.locSubBake.u_surfaceScaleSpread, 1.0);
-      gl.uniform1f(this.locSubBake.u_surfacePatchMix, 0.0);
-      gl.uniform1f(this.locSubBake.u_surfaceSeed, 1337.0);
-      gl.uniform1f(this.locSubBake.u_surfaceDebrisOffMask, 0.0);
-      gl.uniform1f(this.locSubBake.u_sizing, 0.5);
-      gl.uniform1f(this.locSubBake.u_coarseness, 0.25);
-      gl.uniform2f(this.locSubBake.u_workOrigin, 0, 0);
-      gl.uniform1f(this.locSubBake.u_texelToWorld, this.texelWorld);
-    });
-    warmQuad(this.progRewet, this.ppSurfPig.b.fbo, () => {
-      bindTex(0, this.locRewet.u_stamp, this.texStamp.tex);
-      bindTex(1, this.locRewet.u_surfPig, this.ppSurfPig.a.tex);
-      bindTex(2, this.locRewet.u_dryPig, this.ppDryPig.a.tex);
-      gl.uniform1f(this.locRewet.u_waterCharge, 0.5);
-      gl.uniform1f(this.locRewet.u_sizing, 0.5);
-      gl.uniform1f(this.locRewet.u_inkAffection, 0.5);
-      this._bindSelectionMaskUniforms(this.locRewet, engine, 0, 0, true);
-    });
-    warmQuad(this.progBrushApply, this.ppSurf.b.fbo, () => {
-      bindTex(0, this.locApply.u_stamp, this.texStamp.tex);
-      bindTex(1, this.locApply.u_surf, this.ppSurf.a.tex);
-      bindTex(2, this.locApply.u_surfPig, this.ppSurfPig.a.tex);
-      bindTex(3, this.locApply.u_vel, this.ppVel.a.tex);
-      bindTex(4, this.locApply.u_strokeCov, this.ppStrokeCov.a.tex);
-      bindTex(5, this.locApply.u_sub, this.texSub.tex);
-      gl.uniform1f(this.locApply.u_maxWater, 1.45);
-      gl.uniform1f(this.locApply.u_brushWaterHold, 1.0);
-      this._bindSelectionMaskUniforms(this.locApply, engine, 0, 0, true);
-    });
-    warmQuad(this.progVelAdvect, this.ppVel.b.fbo, () => {
-      bindTex(0, this.locVelAdv.u_vel, this.ppVel.a.tex);
-      bindTex(1, this.locVelAdv.u_surf, this.ppSurf.a.tex);
-      bindTex(2, this.locVelAdv.u_sub, this.texSub.tex);
-      gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
-      gl.uniform1i(this.locVelAdv.u_surfaceMap, 3);
-      gl.uniform1i(this.locVelAdv.u_hasSurface, 0);
-      gl.uniform1f(this.locVelAdv.u_surfacePatchMix, 0.0);
-      gl.uniform1f(this.locVelAdv.u_surfaceSeed, 1337.0);
-      gl.uniform1f(this.locVelAdv.u_surfaceDebrisOffMask, 0.0);
-      bindTex(4, this.locVelAdv.u_baseBg, this.ppBaseBg.a.tex);
-      gl.uniform2f(this.locVelAdv.u_texel, 1.0 / wr, 1.0 / wr);
-      gl.uniform2f(this.locVelAdv.u_worldTexel, 1.0 / WORK_RES, 1.0 / WORK_RES);
-      gl.uniform1f(this.locVelAdv.u_texelToWorld, this.texelWorld);
-      gl.uniform1f(this.locVelAdv.u_gradScale, this.simScale);
-      gl.uniform4f(this.locVelAdv.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
-      this._bindSelectionMaskUniforms(this.locVelAdv, engine, 0, 0, true);
-    });
-    warmQuad(this.progDiv, this.texDiv.fbo, () => {
-      bindTex(0, this.locDiv.u_vel, this.ppVel.a.tex);
-      gl.uniform2f(this.locDiv.u_texel, 1.0 / wr, 1.0 / wr);
-      gl.uniform4f(this.locDiv.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
-    });
-    warmQuad(this.progPress, this.ppPress.b.fbo, () => {
-      bindTex(0, this.locPress.u_press, this.ppPress.a.tex);
-      bindTex(1, this.locPress.u_div, this.texDiv.tex);
-      gl.uniform2f(this.locPress.u_texel, 1.0 / wr, 1.0 / wr);
-      gl.uniform4f(this.locPress.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
-    });
-    warmQuad(this.progGradSub, this.ppVel.b.fbo, () => {
-      bindTex(0, this.locGradSub.u_press, this.ppPress.a.tex);
-      bindTex(1, this.locGradSub.u_vel, this.ppVel.a.tex);
-      gl.uniform2f(this.locGradSub.u_texel, 1.0 / wr, 1.0 / wr);
-      gl.uniform4f(this.locGradSub.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
-    });
-    warmQuad(this.progSurfStep, this.ppSurf.b.fbo, () => {
-      bindTex(0, this.locSurfStep.u_surf, this.ppSurf.a.tex);
-      bindTex(1, this.locSurfStep.u_surfPig, this.ppSurfPig.a.tex);
-      bindTex(2, this.locSurfStep.u_vel, this.ppVel.a.tex);
-      gl.uniform2f(this.locSurfStep.u_texel, 1.0 / wr, 1.0 / wr);
-      gl.uniform2f(this.locSurfStep.u_worldTexel, 1.0 / WORK_RES, 1.0 / WORK_RES);
-      gl.uniform1f(this.locSurfStep.u_diffScale, this.simScale);
-      gl.uniform4f(this.locSurfStep.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
-      this._bindSelectionMaskUniforms(this.locSurfStep, engine, 0, 0, true);
-    });
-    warmQuad(this.progBaseStep, this.ppBaseBg.b.fbo, () => {
-      bindTex(0, this.locBaseStep.u_baseBg, this.ppBaseBg.a.tex);
-      bindTex(1, this.locBaseStep.u_surf, this.ppSurf.a.tex);
-      bindTex(2, this.locBaseStep.u_vel, this.ppVel.a.tex);
-      bindTex(3, this.locBaseStep.u_pore, this.ppPore.a.tex);
-      bindTex(4, this.locBaseStep.u_sub, this.texSub.tex);
-      gl.uniform2f(this.locBaseStep.u_texel, 1.0 / wr, 1.0 / wr);
-      gl.uniform2f(this.locBaseStep.u_worldTexel, 1.0 / WORK_RES, 1.0 / WORK_RES);
-      gl.uniform1f(this.locBaseStep.u_diffScale, this.simScale);
-      gl.uniform4f(this.locBaseStep.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
-      this._bindSelectionMaskUniforms(this.locBaseStep, engine, 0, 0, true);
-    });
-    warmQuad(this.progSurfSeep, this.ppSurf.b.fbo, () => {
-      bindTex(0, this.locSurfSeep.u_surf, this.ppSurf.a.tex);
-      bindTex(1, this.locSurfSeep.u_surfPig, this.ppSurfPig.a.tex);
-      bindTex(2, this.locSurfSeep.u_pore, this.ppPore.a.tex);
-      bindTex(3, this.locSurfSeep.u_porePig, this.ppPorePig.a.tex);
-      bindTex(4, this.locSurfSeep.u_sub, this.texSub.tex);
-      this._bindSelectionMaskUniforms(this.locSurfSeep, engine, 0, 0, true);
-    });
-    warmQuad(this.progPerc, this.ppPore.b.fbo, () => {
-      bindTex(0, this.locPerc.u_surf, this.ppSurf.a.tex);
-      bindTex(1, this.locPerc.u_surfPig, this.ppSurfPig.a.tex);
-      bindTex(2, this.locPerc.u_pore, this.ppPore.a.tex);
-      bindTex(3, this.locPerc.u_porePig, this.ppPorePig.a.tex);
-      bindTex(4, this.locPerc.u_dryPig, this.ppDryPig.a.tex);
-      bindTex(5, this.locPerc.u_sub, this.texSub.tex);
-      gl.uniform2f(this.locPerc.u_texel, 1.0 / wr, 1.0 / wr);
-      gl.uniform1f(this.locPerc.u_diffScale, this.simScale);
-      gl.uniform4f(this.locPerc.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
-      this._bindSelectionMaskUniforms(this.locPerc, engine, 0, 0, true);
-    });
-    warmQuad(this.progComp, this.texOutput.fbo, () => {
-      bindTex(0, this.locComp.u_surf, this.ppSurf.a.tex);
-      bindTex(1, this.locComp.u_surfPig, this.ppSurfPig.a.tex);
-      bindTex(2, this.locComp.u_pore, this.ppPore.a.tex);
-      bindTex(3, this.locComp.u_porePig, this.ppPorePig.a.tex);
-      bindTex(4, this.locComp.u_dryPig, this.ppDryPig.a.tex);
-      bindTex(5, this.locComp.u_baseBg, this.ppBaseBg.a.tex);
-      bindTex(6, this.locComp.u_sub, this.texSub.tex);
-      gl.uniform1i(this.locComp.u_unpremult, 0);
-    });
-    warmQuad(this.progEdgeProbe, this.texProbe.fbo, () => {
-      bindTex(0, this.locEdgeProbe.u_surf, this.ppSurf.a.tex);
-      bindTex(1, this.locEdgeProbe.u_pore, this.ppPore.a.tex);
-      gl.uniform4f(this.locEdgeProbe.u_innerUv, 0, 0, 0.25, 0.25);
-      gl.uniform2f(this.locEdgeProbe.u_bandUv, 28 / WORK_RES, 28 / WORK_RES);
-      gl.uniform2f(this.locEdgeProbe.u_probePhase, 0, 0);
-    });
-    warmQuad(this.progWetProbe, this.texCenterProbe.fbo, () => {
-      bindTex(0, this.locWetProbe.u_surf, this.ppSurf.a.tex);
-      bindTex(1, this.locWetProbe.u_pore, this.ppPore.a.tex);
-      gl.uniform4f(this.locWetProbe.u_innerUv, 0, 0, 0.25, 0.25);
-      gl.uniform2f(this.locWetProbe.u_probePhase, 0, 0);
-    });
-    warmQuad(this.progPackDry, this.texTileUnpremult.fbo, () => {
-      bindTex(0, this.locPackDry.u_dryPig, this.texTileDryTmp.tex);
-      bindTex(1, this.locPackDry.u_porePig, dummy);
-      bindTex(2, this.locPackDry.u_surfPig, dummy);
-    });
-    const upDry = this._uploadDryByRes?.[this.tileRes]?.tex || dummy;
-    const upBase = this._uploadBaseByRes?.[this.tileRes]?.tex || dummy;
-    warmQuad(this.progUnpackDry, this.texTileDryTmp.fbo, () => {
-      bindTex(0, this.locUnpackDry.u_packedDry, upDry);
-    });
-    warmQuad(this.progReconcile, this.texTileBaseTmp.fbo, () => {
-      bindTex(0, this.locReconcile.u_curLayer, upBase);
-      bindTex(1, this.locReconcile.u_savedComp, this.texTileUnpremult.tex);
-      bindTex(2, this.locReconcile.u_savedBase, upBase);
-      bindTex(3, this.locReconcile.u_savedDry, this.texTileDryTmp.tex);
-      gl.uniform1i(this.locReconcile.u_hasSavedBase, 0);
-    });
-    warmQuad(this.progLiquifyWarp, this.texTileBaseTmp.fbo, () => {
-      bindTex(0, this.locLiquifyWarp.u_workDisp, dummy);
-      bindTex(1, this.locLiquifyWarp.u_srcTile, upBase);
-      gl.uniform2f(this.locLiquifyWarp.u_dispOrigin, 0, 0);
-      gl.uniform1f(this.locLiquifyWarp.u_dispWorldSize, 2048);
-      gl.uniform4f(this.locLiquifyWarp.u_dispClamp, 0.01, 0.01, 0.99, 0.99);
-      gl.uniform4f(this.locLiquifyWarp.u_dstWorldRect, 0, 0, 256, 256);
-      gl.uniform4f(this.locLiquifyWarp.u_srcWorldBounds, 0, 0, 256, 256);
-      gl.uniform1i(this.locLiquifyWarp.u_isFloatData, 0);
-    });
-    warmQuad(this.progPoreSmudgeErase, this.ppDryPig.b.fbo, () => {
-      bindTex(0, this.locPoreSmudgeErase.u_workDry, this.ppDryPig.a.tex);
-      bindTex(1, this.locPoreSmudgeErase.u_tip, dummy);
-      gl.uniform2f(this.locPoreSmudgeErase.u_stampPos, 0, 0);
-      gl.uniform1f(this.locPoreSmudgeErase.u_radius, 16);
-      gl.uniform1f(this.locPoreSmudgeErase.u_cosInv, 1);
-      gl.uniform1f(this.locPoreSmudgeErase.u_sinInv, 0);
-      gl.uniform1f(this.locPoreSmudgeErase.u_eraseStrength, 0);
-      this._bindSelectionMaskUniforms(this.locPoreSmudgeErase, engine, 0, 0, true);
-    });
+    switch (stepIdx) {
+      case 0:
+        warmQuad(this.progRectMap, this.texOutput.fbo, () => {
+          gl.uniform4f(this.locRectMap.u_srcRect, 0, 0, 64, 64);
+          gl.uniform4f(this.locRectMap.u_dstRect, 0, 0, 64, 64);
+          gl.uniform4f(this.locRectMap.u_uvSubRect, 0, 0, 1, 1);
+          bindTex(0, this.locRectMap.u_tex, dummy);
+        });
+        break;
+      case 1:
+        warmQuad(this.progUnpremult, this.texTileUnpremult.fbo, () => {
+          bindTex(0, this.locUnpremult.u_tex, dummy);
+        });
+        break;
+      case 2:
+        warmQuad(this.progUnpremultRect, this.texTileUnpremult.fbo, () => {
+          gl.uniform4f(this.locUnpremultRect.u_srcRect, 0, 0, 64, 64);
+          gl.uniform4f(this.locUnpremultRect.u_dstRect, 0, 0, 64, 64);
+          gl.uniform4f(this.locUnpremultRect.u_uvSubRect, 0, 0, 1, 1);
+          bindTex(0, this.locUnpremultRect.u_tex, dummy);
+        });
+        break;
+      case 3:
+        warmQuad(this.progSubBake, this.texSub.fbo, () => {
+          const dummyArr = getDummySurfaceArrayTex(gl);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, dummyArr);
+          gl.uniform1i(this.locSubBake.u_surfaceMap, 0);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, dummyArr);
+          gl.uniform1i(this.locSubBake.u_poreMap, 1);
+          gl.uniform1i(this.locSubBake.u_hasSurface, 0);
+          gl.uniform1i(this.locSubBake.u_useHeightmap, 0);
+          gl.uniform1i(this.locSubBake.u_heightSource, 0);
+          gl.uniform1f(this.locSubBake.u_surfaceInvScale, 1.0 / 320.0);
+          gl.uniform1f(this.locSubBake.u_surfaceBiomeMix, 0.88);
+          gl.uniform1f(this.locSubBake.u_surfaceAllowRotate, 1.0);
+          gl.uniform1f(this.locSubBake.u_surfaceScaleSpread, 1.0);
+          gl.uniform1f(this.locSubBake.u_surfacePatchMix, 0.0);
+          gl.uniform1f(this.locSubBake.u_surfaceSeed, 1337.0);
+          gl.uniform1f(this.locSubBake.u_surfaceDebrisOffMask, 0.0);
+          gl.uniform1f(this.locSubBake.u_sizing, 0.5);
+          gl.uniform1f(this.locSubBake.u_coarseness, 0.25);
+          gl.uniform2f(this.locSubBake.u_workOrigin, 0, 0);
+          gl.uniform1f(this.locSubBake.u_texelToWorld, this.texelWorld);
+        });
+        break;
+      case 4:
+        warmQuad(this.progRewet, this.ppSurfPig.b.fbo, () => {
+          bindTex(0, this.locRewet.u_stamp, this.texStamp.tex);
+          bindTex(1, this.locRewet.u_surfPig, this.ppSurfPig.a.tex);
+          bindTex(2, this.locRewet.u_dryPig, this.ppDryPig.a.tex);
+          gl.uniform1f(this.locRewet.u_waterCharge, 0.5);
+          gl.uniform1f(this.locRewet.u_sizing, 0.5);
+          gl.uniform1f(this.locRewet.u_inkAffection, 0.5);
+          this._bindSelectionMaskUniforms(this.locRewet, engine, 0, 0, true);
+        });
+        break;
+      case 5:
+        warmQuad(this.progBrushApply, this.ppSurf.b.fbo, () => {
+          bindTex(0, this.locApply.u_stamp, this.texStamp.tex);
+          bindTex(1, this.locApply.u_surf, this.ppSurf.a.tex);
+          bindTex(2, this.locApply.u_surfPig, this.ppSurfPig.a.tex);
+          bindTex(3, this.locApply.u_vel, this.ppVel.a.tex);
+          bindTex(4, this.locApply.u_strokeCov, this.ppStrokeCov.a.tex);
+          bindTex(5, this.locApply.u_sub, this.texSub.tex);
+          gl.uniform1f(this.locApply.u_maxWater, 1.45);
+          gl.uniform1f(this.locApply.u_brushWaterHold, 1.0);
+          this._bindSelectionMaskUniforms(this.locApply, engine, 0, 0, true);
+        });
+        break;
+      case 6:
+        warmQuad(this.progVelAdvect, this.ppVel.b.fbo, () => {
+          bindTex(0, this.locVelAdv.u_vel, this.ppVel.a.tex);
+          bindTex(1, this.locVelAdv.u_surf, this.ppSurf.a.tex);
+          bindTex(2, this.locVelAdv.u_sub, this.texSub.tex);
+          gl.activeTexture(gl.TEXTURE3);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
+          gl.uniform1i(this.locVelAdv.u_surfaceMap, 3);
+          gl.uniform1i(this.locVelAdv.u_hasSurface, 0);
+          gl.uniform1f(this.locVelAdv.u_surfacePatchMix, 0.0);
+          gl.uniform1f(this.locVelAdv.u_surfaceSeed, 1337.0);
+          gl.uniform1f(this.locVelAdv.u_surfaceDebrisOffMask, 0.0);
+          bindTex(4, this.locVelAdv.u_baseBg, this.ppBaseBg.a.tex);
+          gl.uniform2f(this.locVelAdv.u_texel, 1.0 / wr, 1.0 / wr);
+          gl.uniform2f(this.locVelAdv.u_worldTexel, 1.0 / WORK_RES, 1.0 / WORK_RES);
+          gl.uniform1f(this.locVelAdv.u_texelToWorld, this.texelWorld);
+          gl.uniform1f(this.locVelAdv.u_gradScale, this.simScale);
+          gl.uniform4f(this.locVelAdv.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
+          this._bindSelectionMaskUniforms(this.locVelAdv, engine, 0, 0, true);
+        });
+        break;
+      case 7:
+        warmQuad(this.progDiv, this.texDiv.fbo, () => {
+          bindTex(0, this.locDiv.u_vel, this.ppVel.a.tex);
+          gl.uniform2f(this.locDiv.u_texel, 1.0 / wr, 1.0 / wr);
+          gl.uniform4f(this.locDiv.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
+        });
+        break;
+      case 8:
+        warmQuad(this.progPress, this.ppPress.b.fbo, () => {
+          bindTex(0, this.locPress.u_press, this.ppPress.a.tex);
+          bindTex(1, this.locPress.u_div, this.texDiv.tex);
+          gl.uniform2f(this.locPress.u_texel, 1.0 / wr, 1.0 / wr);
+          gl.uniform4f(this.locPress.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
+        });
+        break;
+      case 9:
+        warmQuad(this.progGradSub, this.ppVel.b.fbo, () => {
+          bindTex(0, this.locGradSub.u_press, this.ppPress.a.tex);
+          bindTex(1, this.locGradSub.u_vel, this.ppVel.a.tex);
+          gl.uniform2f(this.locGradSub.u_texel, 1.0 / wr, 1.0 / wr);
+          gl.uniform4f(this.locGradSub.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
+        });
+        break;
+      case 10:
+        warmQuad(this.progSurfStep, this.ppSurf.b.fbo, () => {
+          bindTex(0, this.locSurfStep.u_surf, this.ppSurf.a.tex);
+          bindTex(1, this.locSurfStep.u_surfPig, this.ppSurfPig.a.tex);
+          bindTex(2, this.locSurfStep.u_vel, this.ppVel.a.tex);
+          gl.uniform2f(this.locSurfStep.u_texel, 1.0 / wr, 1.0 / wr);
+          gl.uniform2f(this.locSurfStep.u_worldTexel, 1.0 / WORK_RES, 1.0 / WORK_RES);
+          gl.uniform1f(this.locSurfStep.u_diffScale, this.simScale);
+          gl.uniform4f(this.locSurfStep.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
+          this._bindSelectionMaskUniforms(this.locSurfStep, engine, 0, 0, true);
+        });
+        break;
+      case 11:
+        warmQuad(this.progBaseStep, this.ppBaseBg.b.fbo, () => {
+          bindTex(0, this.locBaseStep.u_baseBg, this.ppBaseBg.a.tex);
+          bindTex(1, this.locBaseStep.u_surf, this.ppSurf.a.tex);
+          bindTex(2, this.locBaseStep.u_vel, this.ppVel.a.tex);
+          bindTex(3, this.locBaseStep.u_pore, this.ppPore.a.tex);
+          bindTex(4, this.locBaseStep.u_sub, this.texSub.tex);
+          gl.uniform2f(this.locBaseStep.u_texel, 1.0 / wr, 1.0 / wr);
+          gl.uniform2f(this.locBaseStep.u_worldTexel, 1.0 / WORK_RES, 1.0 / WORK_RES);
+          gl.uniform1f(this.locBaseStep.u_diffScale, this.simScale);
+          gl.uniform4f(this.locBaseStep.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
+          this._bindSelectionMaskUniforms(this.locBaseStep, engine, 0, 0, true);
+        });
+        break;
+      case 12:
+        warmQuad(this.progSurfSeep, this.ppSurf.b.fbo, () => {
+          bindTex(0, this.locSurfSeep.u_surf, this.ppSurf.a.tex);
+          bindTex(1, this.locSurfSeep.u_surfPig, this.ppSurfPig.a.tex);
+          bindTex(2, this.locSurfSeep.u_pore, this.ppPore.a.tex);
+          bindTex(3, this.locSurfSeep.u_porePig, this.ppPorePig.a.tex);
+          bindTex(4, this.locSurfSeep.u_sub, this.texSub.tex);
+          this._bindSelectionMaskUniforms(this.locSurfSeep, engine, 0, 0, true);
+        });
+        break;
+      case 13:
+        warmQuad(this.progPerc, this.ppPore.b.fbo, () => {
+          bindTex(0, this.locPerc.u_surf, this.ppSurf.a.tex);
+          bindTex(1, this.locPerc.u_surfPig, this.ppSurfPig.a.tex);
+          bindTex(2, this.locPerc.u_pore, this.ppPore.a.tex);
+          bindTex(3, this.locPerc.u_porePig, this.ppPorePig.a.tex);
+          bindTex(4, this.locPerc.u_dryPig, this.ppDryPig.a.tex);
+          bindTex(5, this.locPerc.u_sub, this.texSub.tex);
+          gl.uniform2f(this.locPerc.u_texel, 1.0 / wr, 1.0 / wr);
+          gl.uniform1f(this.locPerc.u_diffScale, this.simScale);
+          gl.uniform4f(this.locPerc.u_uvClamp, 0.01, 0.01, 0.99, 0.99);
+          this._bindSelectionMaskUniforms(this.locPerc, engine, 0, 0, true);
+        });
+        break;
+      case 14:
+        warmQuad(this.progComp, this.texOutput.fbo, () => {
+          bindTex(0, this.locComp.u_surf, this.ppSurf.a.tex);
+          bindTex(1, this.locComp.u_surfPig, this.ppSurfPig.a.tex);
+          bindTex(2, this.locComp.u_pore, this.ppPore.a.tex);
+          bindTex(3, this.locComp.u_porePig, this.ppPorePig.a.tex);
+          bindTex(4, this.locComp.u_dryPig, this.ppDryPig.a.tex);
+          bindTex(5, this.locComp.u_baseBg, this.ppBaseBg.a.tex);
+          bindTex(6, this.locComp.u_sub, this.texSub.tex);
+          gl.uniform1i(this.locComp.u_unpremult, 0);
+        });
+        break;
+      case 15:
+        warmQuad(this.progEdgeProbe, this.texProbe.fbo, () => {
+          bindTex(0, this.locEdgeProbe.u_surf, this.ppSurf.a.tex);
+          bindTex(1, this.locEdgeProbe.u_pore, this.ppPore.a.tex);
+          gl.uniform4f(this.locEdgeProbe.u_innerUv, 0, 0, 0.25, 0.25);
+          gl.uniform2f(this.locEdgeProbe.u_bandUv, 28 / WORK_RES, 28 / WORK_RES);
+          gl.uniform2f(this.locEdgeProbe.u_probePhase, 0, 0);
+        });
+        break;
+      case 16:
+        warmQuad(this.progWetProbe, this.texCenterProbe.fbo, () => {
+          bindTex(0, this.locWetProbe.u_surf, this.ppSurf.a.tex);
+          bindTex(1, this.locWetProbe.u_pore, this.ppPore.a.tex);
+          gl.uniform4f(this.locWetProbe.u_innerUv, 0, 0, 0.25, 0.25);
+          gl.uniform2f(this.locWetProbe.u_probePhase, 0, 0);
+        });
+        break;
+      case 17:
+        if (this.progBristle && this.bristleVao) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.texStamp.fbo);
+          gl.useProgram(this.progBristle);
+          gl.uniform2f(this.locBristle.u_invWorkRes, 1.0 / WORK_RES, 1.0 / WORK_RES);
+          gl.uniform1f(this.locBristle.u_minRadius, Math.max(0.8, 0.72 * this.texelWorld));
+          gl.bindVertexArray(this.bristleVao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+          gl.bindVertexArray(this.gpuRenderer.vao);
+        }
+        break;
+      default:
+        break;
+    }
+  }
 
-    // Warm instanced bristle program
-    if (this.progBristle && this.bristleVao) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.texStamp.fbo);
-      gl.useProgram(this.progBristle);
-      gl.uniform2f(this.locBristle.u_invWorkRes, 1.0 / WORK_RES, 1.0 / WORK_RES);
-      gl.uniform1f(this.locBristle.u_minRadius, Math.max(0.8, 0.72 * this.texelWorld));
-      gl.bindVertexArray(this.bristleVao);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
-      gl.bindVertexArray(this.gpuRenderer.vao);
+  prewarmPipelines(engine = null) {
+    if (!this.ensureReadySync()) return;
+    const gl = this.gl;
+    if (!this.ready || !gl || gl.isContextLost() || !this.gpuRenderer?.vao) return;
+    if (this._pipelinesWarmed) return;
+
+    for (let step = 0; step <= 17; step++) {
+      this._runPrewarmStep(gl, step, engine);
     }
 
-    // Prewarm tile patch backup FBO/PBOs and up to 20 pooled tiles before stroke_init
     if (this._pboSupported) {
       this._ensureChunkBackupResources(512, 512, 512 * 512 * 4);
     }
-    const warmTileTarget = Math.min(20, this.maxPoolTiles || 20);
+    const warmTileTarget = Math.min(4, this.maxPoolTiles || 4);
     while (this.tilePool.length < warmTileTarget && this.activeTiles.size === 0) {
       this.tilePool.push(this._allocTileGpu());
     }
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
-    if (!prevScissor) gl.disable(gl.SCISSOR_TEST);
-    if (prevBlend) gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this._restoreDefaultGlState();
     this._pipelinesWarmed = true;
+  }
+
+  async prewarmPipelinesAsync(engine = null, opts = {}) {
+    if (!this.ready) {
+      const ok = await this.ensureReadyAsync(opts);
+      if (!ok) return false;
+    }
+    const gl = this.gl;
+    if (!this.ready || !gl || gl.isContextLost() || !this.gpuRenderer?.vao) return false;
+    if (this._pipelinesWarmed) return true;
+    if (opts.shouldAbort?.()) return false;
+
+    const yieldMs = opts.yieldMs !== undefined ? opts.yieldMs : 10;
+    const preferRaf = !!opts.preferRaf;
+    let sliceStart = performance.now();
+    for (let step = 0; step <= 17; step++) {
+      if (opts.shouldAbort?.() || gl.isContextLost()) {
+        this._restoreDefaultGlState();
+        return false;
+      }
+      this._runPrewarmStep(gl, step, engine);
+      opts.onPipelineProgress?.(step + 1, 18);
+      if ((step + 1) % 3 === 0 || (performance.now() - sliceStart) >= 3.5) {
+        this._restoreDefaultGlState();
+        await yieldBrowserSlice(yieldMs, preferRaf);
+        if (!this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) return false;
+        sliceStart = performance.now();
+      }
+    }
+
+    if (this._pboSupported) {
+      this._ensureChunkBackupResources(512, 512, 512 * 512 * 4);
+    }
+    const warmTileTarget = Math.min(4, this.maxPoolTiles || 4);
+    while (this.tilePool.length < warmTileTarget && this.activeTiles.size === 0) {
+      if (opts.shouldAbort?.() || gl.isContextLost()) {
+        this._restoreDefaultGlState();
+        return false;
+      }
+      this.tilePool.push(this._allocTileGpu());
+      this._restoreDefaultGlState();
+      await yieldBrowserSlice(yieldMs, preferRaf);
+      if (!this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) return false;
+    }
+
+    this._restoreDefaultGlState();
+    this._pipelinesWarmed = true;
+    return true;
   }
 
   _allocTileGpu(resOverride = null) {
@@ -3289,6 +3469,7 @@ export class GpuSumiSolver {
     if (!tile || !engine) return null;
     const gl = this.gl;
     if (!gl || gl.isContextLost()) return null;
+    if (!this._ensureAux('progPackDry')) return null;
 
     const tr = tile.res || this.tileRes;
     const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
@@ -3504,6 +3685,7 @@ export class GpuSumiSolver {
     if (!tile || !engine) return null;
     const gl = this.gl;
     if (!gl || gl.isContextLost()) return null;
+    if (!this._ensureAux('progPackDry')) return null;
     const tr = tile.res || this.tileRes;
     const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
     const projId = this.projectId || engine.currentProjectId || 'default';
@@ -3804,6 +3986,8 @@ export class GpuSumiSolver {
     if (!upDryObj || !upBaseObj) return false;
 
     const revsMatch = this._revsMatchPassive(engine, layer, passive);
+    if (!this._ensureAux('progUnpackDry')) return false;
+    if (!revsMatch && !this._ensureAux('progReconcile')) return false;
     passive.lastUsed = ++this._passiveTick;
 
     gl.disable(gl.BLEND);
@@ -7777,6 +7961,7 @@ export class GpuSumiSolver {
     });
     if (dirtyTiles.length === 0) return;
 
+    if (!this._ensureAux('progSelTileMask')) return;
     this.flushPendingSyncs(engine);
 
     const firstTr = dirtyTiles[0].res || this.tileRes;
@@ -7812,7 +7997,7 @@ export class GpuSumiSolver {
       if (befEntry && befEntry.dryPigBytes) {
         const pRes = this._getPassiveEntryRes(befEntry);
         const upDryObj = this._uploadDryByRes?.[pRes] || this._uploadDryByRes?.[256];
-        if (upDryObj) {
+        if (upDryObj && this._ensureAux('progUnpackDry')) {
           gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
           gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
           gl.bindTexture(gl.TEXTURE_2D, upDryObj.tex);
@@ -8180,6 +8365,10 @@ export class GpuSumiSolver {
       this._warpDryDst = this._makeTexFBO(tr, tr, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, floatFilter);
     }
 
+    if (!this._ensureAux('progUnpackDry') || !this._ensureAux('progLiquifyWarp') || !this._ensureAux('progPackDry')) {
+      return false;
+    }
+
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
     gl.bindVertexArray(this.gpuRenderer.vao);
@@ -8469,6 +8658,8 @@ export class GpuSumiSolver {
     if (!upDryObj || !upBaseObj) return false;
 
     const revsMatch = this._revsMatchPassive(engine, layer, entry);
+    if (!this._ensureAux('progUnpackDry')) return false;
+    if (!revsMatch && !this._ensureAux('progReconcile')) return false;
     entry.lastUsed = ++this._passiveTick;
 
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -8637,6 +8828,7 @@ export class GpuSumiSolver {
   _packDryBaseFbosToEntry(engine, layer, projId, tx, ty, dryObj, baseObj, tr, warmth) {
     const gl = this.gl;
     if (!gl || !dryObj || !baseObj) return null;
+    if (!this._ensureAux('progPackDry')) return null;
     const byteLen = tr * tr * 4;
     const drySub = this._packBuf.subarray(0, byteLen);
     const baseSub = this._basePackBuf.subarray(0, byteLen);
@@ -8859,6 +9051,7 @@ export class GpuSumiSolver {
     const workTexH = Math.min(wr, Math.max(4, Math.round((boxH * wr) / WORK_RES)));
     const eraseStrength = Math.max(0.0, Math.min(1.0, Math.max(depositBase ?? 0, pickupBase ?? 0.5) * effOpacity));
     if (eraseStrength <= 0.001) return;
+    if (!this._ensureAux('progPoreSmudgeErase')) return;
 
     this.ppDryPig.idx = 0;
 
@@ -9007,7 +9200,7 @@ export class GpuSumiSolver {
     let selTex = null;
     let curDryCopy = null;
 
-    if (hasSel) {
+    if (hasSel && this._ensureAux('progSelTileMask')) {
       selCanvas = document.createElement('canvas');
       selCanvas.width = TILE_SIZE;
       selCanvas.height = TILE_SIZE;
@@ -9145,6 +9338,8 @@ export class GpuSumiSolver {
     if (!this.ready || !gl || gl.isContextLost() || !engine || !maskCanvas || width <= 0 || height <= 0) {
       return null;
     }
+    if (!this._ensureAux('progSelMaskExtract') || !this._ensureAux('progPackDry')) return null;
+    if (clearSource && !this._ensureAux('progSelTileMask')) return null;
     this.flushActiveForExternalEdit(engine, layer);
 
     const pid = engine.currentProjectId || 'default';
@@ -9356,6 +9551,7 @@ export class GpuSumiSolver {
   _warpSelectionPoresGpu(poreData, sel) {
     const gl = this.gl;
     if (!gl || !poreData || !poreData.dryBytes) return null;
+    if (!this._ensureAux('progUnpackDry')) return null;
     const sw = poreData.dataW || poreData.width;
     const sh = poreData.dataH || poreData.height;
 
@@ -9402,6 +9598,11 @@ export class GpuSumiSolver {
         dryFbo: srcDryFbo,
         baseFbo: srcBaseFbo
       };
+    }
+    if (!this._ensureAux('progSelPinWarp')) {
+      this._delTexFBO(srcDryFbo);
+      this._delTexFBO(srcBaseFbo);
+      return null;
     }
 
     const origW = poreData.width;
@@ -9506,6 +9707,7 @@ export class GpuSumiSolver {
   bakeSelectionPores(engine, sel) {
     const gl = this.gl;
     if (!this.ready || !gl || gl.isContextLost() || !sel || !sel.sumiPoreData) return null;
+    if (!this._ensureAux('progPackDry')) return null;
     const warped = this._warpSelectionPoresGpu(sel.sumiPoreData, sel);
     if (!warped) return null;
 
@@ -9627,6 +9829,7 @@ export class GpuSumiSolver {
   prepareApplySelectionPores(engine, layer, sel) {
     const gl = this.gl;
     if (!this.ready || !gl || gl.isContextLost() || !engine || !sel || !sel.sumiPoreData) return null;
+    if (!this._ensureAux('progSelStampComp') || !this._ensureAux('progPackDry')) return null;
     this.flushActiveForExternalEdit(engine, layer);
 
     const warped = this._warpSelectionPoresGpu(sel.sumiPoreData, sel);
@@ -10223,8 +10426,11 @@ export class GpuSumiSolver {
         this.progPoreSmudgeErase, this.progSelMaskExtract,
         this.progSelTileMask, this.progSelPinWarp, this.progSelStampComp
       ];
+      cleanupPendingProgs(gl, this);
       for (const p of progs) if (p) gl.deleteProgram(p);
     }
+    this._resourcesReady = false;
+    this._initPromise = null;
     this.ready = false;
     this.active = false;
     this._activeSolverCount = 0;

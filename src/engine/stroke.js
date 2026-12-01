@@ -414,6 +414,8 @@ export function _startStroke(e) {
       startLiquifyStroke(this, worldPos);
   } else if (this.brush.type === TOOLS.AIR) {
       startAirPaintStroke(this);
+  } else if (this.brush.type === TOOLS.DRY) {
+      startDryBrushStroke(this, worldPos, e);
   } else if (this.brush.type === TOOLS.SUMI) {
       if (drySettings.enabled) {
           startDryBrushStroke(this, worldPos, e);
@@ -1114,6 +1116,10 @@ export function _moveStroke(e) {
           paintLiquifyStroke(this, lastP, worldTo, dynamicSize, pressure);
           this.strokePoints.push(worldPos);
       }
+  } else if (this.brush.type === TOOLS.DRY) {
+      if (this.perfMonitor) this.perfMonitor.markPhase('dry_stamp', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
+      paintDryBrushMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e);
+      this.strokePoints.push(worldPos);
   } else if (this.brush.type === TOOLS.SUMI) {
       if (drySettings.enabled) {
           if (this.perfMonitor) this.perfMonitor.markPhase('dry_stamp', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
@@ -1213,12 +1219,12 @@ export function _endStroke(e = null) {
 
   const _pmEnd0 = (this.perfMonitor && this.perfMonitor.enabled) ? performance.now() : 0;
   // Finish last part of smoothed curve first
-  if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length > 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI) {
+  if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length > 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
       const p_last = this.strokePoints[this.strokePoints.length - 1];
       const p_prev = this.strokePoints[this.strokePoints.length - 2];
       const mid = _lerpStrokePoint(p_prev, p_last, 0.5);
       this._paintOnChunks(mid, p_last, mid.size, mid.opacity, mid.color, p_last.size, p_last.opacity, p_last.color);
-  } else if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length === 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI) {
+  } else if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length === 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
       const p = this.strokePoints[0];
       this._paintOnChunks(p, p, p.size, p.opacity, p.color);
   }
@@ -1334,6 +1340,10 @@ export function _endStroke(e = null) {
       endAirPaintStroke(this);
       clearAirParticles(this);
   }
+  if (this.brush.type === TOOLS.DRY) {
+      if (this.perfMonitor) this.perfMonitor.markPhase('dry_end', { tool: this.brush.type });
+      endDryBrushStroke(this);
+  }
   if (this.brush.type === TOOLS.SUMI) {
       if (drySettings.enabled) {
           if (this.perfMonitor) this.perfMonitor.markPhase('dry_end', { tool: this.brush.type });
@@ -1348,10 +1358,10 @@ export function _endStroke(e = null) {
   }
 
   // Bake per-stroke buffer
-  if (this.perfMonitor && this.brush.type !== TOOLS.SUMI) {
+  if (this.perfMonitor && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
       this.perfMonitor.markPhase('stroke_end_bake', { tool: this.brush.type, chunks: this.currentStrokeDirtyChunks ? this.currentStrokeDirtyChunks.size : 0 });
   }
-  if (this.brush.type !== TOOLS.ERASER && this.brush.type !== TOOLS.SMUDGE && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && !endedGpuMainBrush && !endedGpuWireframe) {
+  if (this.brush.type !== TOOLS.ERASER && this.brush.type !== TOOLS.SMUDGE && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY && !endedGpuMainBrush && !endedGpuWireframe) {
       this.currentStrokeDirtyChunks.forEach((data, id) => {
           const chunk = this.chunks.get(id);
           if (chunk) {

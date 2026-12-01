@@ -3081,6 +3081,9 @@ textarea::-moz-selection,
     color: #ffffff;
     padding: 1px 5px;
     font-size: 8.5px;
+    font-variant-numeric: tabular-nums;
+    min-width: 40px;
+    text-align: right;
 }
 
 .loading-progress-track {
@@ -3096,7 +3099,17 @@ textarea::-moz-selection,
     width: 0%;
     height: 100%;
     background: #000000;
-    transition: width 0.08s linear;
+    transition: width 0.05s linear;
 }
 
-
+.loading-compile-note {
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.35px;
+    text-transform: uppercase;
+    color: #1f1f1f;
+    background: #eaeaea;
+    border: 1.5px solid #000000;
+    padding: 4px 6px;
+    line-height: 1.3;
+}
