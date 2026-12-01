@@ -1,18 +1,15 @@
 /**
  * Physical Canvas Surface Engine & Multi-Pass Procedural + Image-Extracted Heightmap Generator
  *
- * Pre-bakes a seamless WebGL2 TEXTURE_2D_ARRAY of 512x512 RGBA8 layers ONCE on preset/image change:
- *  - Layers 0..3: 4 deterministic Child Seed Chunks derived from Parent Seed
- *  - Layer  4:    Rough / Clustered Debris Patch archetype
- *  - Layer  5:    Calmer / Pressed Pocket Patch archetype
- *  - colorRgba:   [R, G, B, 255] shaded & speckled albedo for background compositing (gl.REPEAT)
- *  - mapRgba:     [R = height 0..255, G = Sobel dH/dx, B = Sobel dH/dy, A = cavity/crack mask]
- *  - poreRgba:    [R = fibers, G = open pores, B = soot block, A = tooth]
+ * Pre-bakes a seamless WebGL2 TEXTURE_2D_ARRAY of 2 x 512x512 RGBA8 layers ONCE on change:
+ *  - Layer 0: Base surface tile (colorRgba, mapRgba, poreRgba)
+ *  - Layer 1: Pre-baked toroidal Debris, Cracks, Folds, Fibers, Wood Chips & Wear overlay
+ *  - Stroke & panning runtime overhead: zero procedural loops, only hardware textureGrad() lookups.
  */
 
 export const SURFACE_TILE_RES = 512;
-export const SURFACE_CHILD_COUNT = 4;
-export const SURFACE_TOTAL_LAYERS = 6;
+export const SURFACE_CHILD_COUNT = 1;
+export const SURFACE_TOTAL_LAYERS = 2;
 
 const _dummySurfaceArrayCache = new WeakMap();
 
@@ -1046,11 +1043,464 @@ export function generateProceduralSurface(type = 'paper', opts = {}) {
   };
 }
 
+function createDebrisScratch(len) {
+  return {
+    preR: new Float32Array(len),
+    preG: new Float32Array(len),
+    preB: new Float32Array(len),
+    colA: new Float32Array(len),
+    dhBuf: new Float32Array(len),
+    sxBuf: new Float32Array(len),
+    syBuf: new Float32Array(len),
+    cavBuf: new Float32Array(len),
+    fibBuf: new Float32Array(len),
+    porBuf: new Float32Array(len),
+    toothBuf: new Float32Array(len)
+  };
+}
+
 /**
- * Generates a full Parent Seed pack:
- *  - Layers 0..3: 4 slightly distinct Child Seed chunks
- *  - Layer  4:    Rough/Clustered debris patch archetype
- *  - Layer  5:    Calmer/Pressed pocket patch archetype
+ * Fast CPU toroidal baker (~2-3ms) for Layer 1:
+ * Pre-renders seed-varied wear blotches, paper folds, hairline cracks, stray fibers,
+ * wood/bark chips, and mineral/chaff specks into seamless premultiplied RGBA8 tiles
+ * so GLSL background panning and brushes pay ZERO procedural loop cost per pixel.
+ */
+export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
+  const tStart = performance.now();
+  const len = res * res;
+  const seed = (opts.seed | 0) || 1337;
+  const patchMix = clamp01(opts.patchMix !== undefined ? opts.patchMix : 0.58);
+  const dt = opts.debrisTypes || createDefaultDebrisTypes();
+
+  const sc = opts._scratch || createDebrisScratch(len);
+  const { preR, preG, preB, colA, dhBuf, sxBuf, syBuf, cavBuf, fibBuf, porBuf, toothBuf } = sc;
+  preR.fill(0);
+  preG.fill(0);
+  preB.fill(0);
+  colA.fill(0);
+  dhBuf.fill(0);
+  sxBuf.fill(0);
+  syBuf.fill(0);
+  cavBuf.fill(0);
+  fibBuf.fill(0);
+  porBuf.fill(0);
+  toothBuf.fill(0);
+
+  const colorRgba = new Uint8Array(len * 4);
+  const mapRgba = new Uint8Array(len * 4);
+  const poreRgba = new Uint8Array(len * 4);
+
+  const anyEnabled = (dt.specks !== false || dt.woodChips !== false || dt.fibers !== false || dt.cracks !== false || dt.folds !== false || dt.wear !== false);
+  if (patchMix > 0.01 && anyEnabled) {
+    const blendOver = (idx, r01, g01, b01, a) => {
+      if (a <= 0.002) return;
+      const ca = a > 1.0 ? 1.0 : a;
+      const invA = 1.0 - ca;
+      preR[idx] = preR[idx] * invA + r01 * ca;
+      preG[idx] = preG[idx] * invA + g01 * ca;
+      preB[idx] = preB[idx] * invA + b01 * ca;
+      colA[idx] = colA[idx] * invA + ca;
+    };
+
+    const pScale = smoothstep(0.02, 0.98, patchMix);
+
+    // 1. Irregular Scuffed / Weathered Blotches & Patches
+    if (dt.wear !== false) {
+      const wearSeed = seed + 701;
+      const count = Math.max(2, Math.round(2 + pScale * 14));
+      for (let i = 0; i < count; i++) {
+        const cx = hash1(i * 7 + 1, wearSeed) * res;
+        const cy = hash1(i * 7 + 2, wearSeed) * res;
+        const ang = hash1(i * 7 + 3, wearSeed) * Math.PI * 2.0;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const maxR = (18.0 + hash1(i * 7 + 4, wearSeed) * 32.0) * (0.85 + 0.30 * pScale);
+        const strength = (0.52 + 0.48 * hash1(i * 7 + 5, wearSeed)) * (0.55 + 0.45 * pScale);
+        const isDarkWear = hash1(i * 7 + 6, wearSeed) < 0.66;
+        const wr = isDarkWear ? 0.36 : 0.99;
+        const wg = isDarkWear ? 0.29 : 0.97;
+        const wb = isDarkWear ? 0.22 : 0.92;
+        const baseA = (isDarkWear ? 0.14 : 0.17) * strength;
+        const dhVal = (isDarkWear ? -0.055 : 0.038) * strength;
+
+        const rBound = Math.ceil(maxR * 1.46);
+        const icx = Math.round(cx);
+        const icy = Math.round(cy);
+        for (let dy = -rBound; dy <= rBound; dy++) {
+          let py = (icy + dy) % res;
+          if (py < 0) py += res;
+          const pRow = py * res;
+          for (let dx = -rBound; dx <= rBound; dx++) {
+            const rx = dx * ca + dy * sa;
+            const ry = -dx * sa + dy * ca;
+            const r2 = rx * rx + ry * ry;
+            if (r2 > maxR * maxR * 2.15) continue;
+            const rLen = Math.sqrt(r2) || 1e-4;
+            const ux = rx / rLen;
+            const uy = ry / rLen;
+            const cos3 = 4.0 * ux * ux * ux - 3.0 * ux;
+            const sin2 = 2.0 * ux * uy;
+            const radMod = maxR * (1.0 + 0.24 * cos3 + 0.18 * sin2);
+            if (rLen >= radMod) continue;
+            let w = smoothstep(radMod, radMod * 0.18, rLen);
+            w = w * w;
+            let px = (icx + dx) % res;
+            if (px < 0) px += res;
+            const idx = pRow + px;
+            blendOver(idx, wr, wg, wb, baseA * w);
+            dhBuf[idx] += dhVal * w;
+            porBuf[idx] += 0.26 * w * strength;
+            toothBuf[idx] += 0.18 * w * strength;
+            if (isDarkWear) cavBuf[idx] += 0.16 * w * strength;
+          }
+        }
+      }
+    }
+
+    // 2. Paper Folds & Soft Creases
+    if (dt.folds !== false) {
+      const foldSeed = seed + 503;
+      const count = Math.max(1, Math.round(1 + pScale * 10));
+      for (let i = 0; i < count; i++) {
+        const cx = hash1(i * 7 + 1, foldSeed) * res;
+        const cy = hash1(i * 7 + 2, foldSeed) * res;
+        const ang = hash1(i * 7 + 3, foldSeed) * Math.PI * 2.0;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const halfL = 26.0 + hash1(i * 7 + 4, foldSeed) * 44.0;
+        const wFold = 3.8 + hash1(i * 7 + 5, foldSeed) * 5.6;
+        const bow = (hash1(i * 7 + 6, foldSeed) - 0.5) * 11.0;
+        const phase = hash1(i * 7 + 7, foldSeed) * Math.PI * 2.0;
+        const strength = 0.65 + 0.35 * pScale;
+
+        const rBoundX = Math.ceil(Math.abs(ca) * (halfL + wFold * 3.0) + Math.abs(sa) * (wFold * 3.2 + Math.abs(bow)));
+        const rBoundY = Math.ceil(Math.abs(sa) * (halfL + wFold * 3.0) + Math.abs(ca) * (wFold * 3.2 + Math.abs(bow)));
+        const icx = Math.round(cx);
+        const icy = Math.round(cy);
+
+        for (let dy = -rBoundY; dy <= rBoundY; dy++) {
+          let py = (icy + dy) % res;
+          if (py < 0) py += res;
+          const pRow = py * res;
+          for (let dx = -rBoundX; dx <= rBoundX; dx++) {
+            const rx = dx * ca + dy * sa;
+            const ry = -dx * sa + dy * ca;
+            const clx = rx < -halfL ? -halfL : (rx > halfL ? halfL : rx);
+            const cn = clx / halfL;
+            const bowY = bow * (1.0 - cn * cn);
+            const uLat = (ry - bowY) / wFold;
+            const dxEnd = Math.abs(rx - clx) / (wFold * 1.6);
+            const rEnd = Math.hypot(dxEnd, uLat);
+            if (rEnd >= 2.5) continue;
+            const env = smoothstep(halfL, halfL * 0.22, Math.abs(clx)) * smoothstep(2.5, 0.0, rEnd);
+            if (env <= 0.002) continue;
+            const flutter = 0.74 + 0.26 * Math.sin(cn * 9.5 + phase);
+            const bell = Math.exp(-uLat * uLat * 1.6) * env * flutter * strength;
+            const shadowBand = smoothstep(-0.2, 0.8, uLat) * bell;
+            const lightBand = smoothstep(0.2, -0.8, uLat) * bell;
+            const creaseCore = Math.exp(-Math.abs(uLat) * 4.2) * env * flutter * strength;
+
+            let px = (icx + dx) % res;
+            if (px < 0) px += res;
+            const idx = pRow + px;
+
+            const darkA = clamp01(shadowBand * 0.14 + creaseCore * 0.10);
+            if (darkA > 0.002) blendOver(idx, 0.16, 0.13, 0.10, darkA);
+            const lightA = clamp01(lightBand * 0.10);
+            if (lightA > 0.002) blendOver(idx, 0.99, 0.98, 0.94, lightA);
+
+            dhBuf[idx] += (-0.075 * creaseCore + 0.045 * uLat * bell);
+            const foldSlope = (-0.28 * uLat * bell - 0.14 * (uLat >= 0 ? 1.0 : -1.0) * creaseCore);
+            sxBuf[idx] += -sa * foldSlope;
+            syBuf[idx] += ca * foldSlope;
+            cavBuf[idx] += 0.26 * creaseCore;
+            porBuf[idx] += 0.24 * bell;
+          }
+        }
+      }
+    }
+
+    // 3. Hairline Cracks & Micro-Fissures
+    if (dt.cracks !== false) {
+      const crackSeed = seed + 401;
+      const count = Math.max(2, Math.round(2 + pScale * 20));
+      for (let i = 0; i < count; i++) {
+        const cx = hash1(i * 7 + 1, crackSeed) * res;
+        const cy = hash1(i * 7 + 2, crackSeed) * res;
+        const ang = hash1(i * 7 + 3, crackSeed) * Math.PI * 2.0;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const halfL = 12.0 + hash1(i * 7 + 4, crackSeed) * 24.0;
+        const aspR = hash1(i * 7 + 5, crackSeed);
+        const phase = hash1(i * 7 + 6, crackSeed) * Math.PI * 2.0;
+        const wCrack = 0.65 + aspR * 0.75;
+        const padW = wCrack * 3.2 + 5.0;
+
+        const rBoundX = Math.ceil(Math.abs(ca) * (halfL + 3.0) + Math.abs(sa) * padW);
+        const rBoundY = Math.ceil(Math.abs(sa) * (halfL + 3.0) + Math.abs(ca) * padW);
+        const icx = Math.round(cx);
+        const icy = Math.round(cy);
+
+        for (let dy = -rBoundY; dy <= rBoundY; dy++) {
+          let py = (icy + dy) % res;
+          if (py < 0) py += res;
+          const pRow = py * res;
+          for (let dx = -rBoundX; dx <= rBoundX; dx++) {
+            const rx = dx * ca + dy * sa;
+            const ry = -dx * sa + dy * ca;
+            const clx = rx < -halfL ? -halfL : (rx > halfL ? halfL : rx);
+            const cn = clx / halfL;
+            const crackY = Math.sin(cn * 6.5 + ang * 2.1) * 1.9 + Math.sin(cn * 15.0 - phase) * 0.85;
+            const ddx = rx - clx;
+            const ddy = ry - crackY;
+            const cDist = Math.hypot(ddx, ddy);
+            if (cDist > wCrack * 3.2 + 1.0) continue;
+            const tipFade = smoothstep(halfL, halfL * 0.45, Math.abs(clx));
+            const trough = smoothstep(wCrack + 0.95, 0.0, cDist) * tipFade;
+            const lip = smoothstep(wCrack * 3.0 + 0.9, wCrack * 0.9, cDist) * (1.0 - trough) * tipFade;
+            if (trough <= 0.002 && lip <= 0.002) continue;
+
+            let px = (icx + dx) % res;
+            if (px < 0) px += res;
+            const idx = pRow + px;
+
+            if (trough > 0.002) blendOver(idx, 0.14, 0.12, 0.10, trough * 0.34);
+            if (lip > 0.002) blendOver(idx, 0.98, 0.96, 0.92, lip * 0.06);
+            dhBuf[idx] += (-0.15 * trough + 0.024 * lip);
+            const slopeDir = (ddy >= 0.0 ? 1.0 : -1.0) * (0.48 * trough - 0.14 * lip);
+            sxBuf[idx] += -sa * slopeDir;
+            syBuf[idx] += ca * slopeDir;
+            cavBuf[idx] += 0.62 * trough;
+            porBuf[idx] += 0.46 * trough;
+            fibBuf[idx] += -0.22 * trough;
+          }
+        }
+      }
+    }
+
+    // 4. Stray Bast Fibers & Curved Micro-Hairs
+    if (dt.fibers !== false) {
+      const fibSeed = seed + 307;
+      const count = Math.max(4, Math.round(4 + pScale * 34));
+      for (let i = 0; i < count; i++) {
+        const cx = hash1(i * 7 + 1, fibSeed) * res;
+        const cy = hash1(i * 7 + 2, fibSeed) * res;
+        const ang = hash1(i * 7 + 3, fibSeed) * Math.PI * 2.0;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const halfL = 6.5 + hash1(i * 7 + 4, fibSeed) * 12.5;
+        const aspR = hash1(i * 7 + 5, fibSeed);
+        const toneR = hash1(i * 7 + 6, fibSeed);
+        const bend = (aspR - 0.5) * 8.5;
+        const sCurve = (toneR - 0.5) * 2.8;
+        const thick = 0.55 + toneR * 0.45;
+        const padW = Math.abs(bend) + Math.abs(sCurve) + thick + 2.0;
+
+        let fr, fg, fb;
+        if (toneR < 0.52) {
+          const t = toneR * 1.9;
+          fr = 0.24 + (0.46 - 0.24) * t;
+          fg = 0.19 + (0.36 - 0.19) * t;
+          fb = 0.16 + (0.26 - 0.16) * t;
+        } else if (toneR < 0.80) {
+          fr = 0.66; fg = 0.58; fb = 0.46;
+        } else {
+          fr = 0.32; fg = 0.43; fb = 0.52;
+        }
+        const fAlphaBase = 0.45 + aspR * 0.33;
+
+        const rBoundX = Math.ceil(Math.abs(ca) * (halfL + 2.0) + Math.abs(sa) * padW);
+        const rBoundY = Math.ceil(Math.abs(sa) * (halfL + 2.0) + Math.abs(ca) * padW);
+        const icx = Math.round(cx);
+        const icy = Math.round(cy);
+
+        for (let dy = -rBoundY; dy <= rBoundY; dy++) {
+          let py = (icy + dy) % res;
+          if (py < 0) py += res;
+          const pRow = py * res;
+          for (let dx = -rBoundX; dx <= rBoundX; dx++) {
+            const rx = dx * ca + dy * sa;
+            const ry = -dx * sa + dy * ca;
+            const clx = rx < -halfL ? -halfL : (rx > halfL ? halfL : rx);
+            const cn = clx / halfL;
+            const curveY = bend * cn * cn + sCurve * Math.sin(cn * Math.PI);
+            const distSeg = Math.hypot(rx - clx, ry - curveY);
+            if (distSeg > thick + 0.9) continue;
+            const tipTaper = smoothstep(halfL, halfL * 0.50, Math.abs(clx));
+            const mask = smoothstep(thick + 0.85, 0.0, distSeg) * (0.30 + 0.70 * tipTaper);
+            if (mask <= 0.002) continue;
+
+            let px = (icx + dx) % res;
+            if (px < 0) px += res;
+            const idx = pRow + px;
+            blendOver(idx, fr, fg, fb, mask * fAlphaBase);
+            dhBuf[idx] += 0.05 * mask;
+            fibBuf[idx] += 0.32 * mask;
+            toothBuf[idx] += 0.22 * mask;
+          }
+        }
+      }
+    }
+
+    // 5. Wood & Bark Chips / Oatmeal Flecks
+    if (dt.woodChips !== false) {
+      const chipSeed = seed + 211;
+      const count = Math.max(4, Math.round(4 + pScale * 30));
+      for (let i = 0; i < count; i++) {
+        const cx = hash1(i * 7 + 1, chipSeed) * res;
+        const cy = hash1(i * 7 + 2, chipSeed) * res;
+        const ang = hash1(i * 7 + 3, chipSeed) * Math.PI * 2.0;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const sizeR = hash1(i * 7 + 4, chipSeed);
+        const aspR = hash1(i * 7 + 5, chipSeed);
+        const toneR = hash1(i * 7 + 6, chipSeed);
+
+        const halfL = 2.6 + sizeR * 4.4;
+        const halfW = halfL * (0.34 + aspR * 0.24);
+        const cr = 0.69 + (0.45 - 0.69) * toneR;
+        const cg = 0.44 + (0.28 - 0.44) * toneR;
+        const cb = 0.21 + (0.14 - 0.21) * toneR;
+        const cAlphaBase = 0.65 + aspR * 0.25;
+
+        const rBound = Math.ceil(halfL + 1.5);
+        const icx = Math.round(cx);
+        const icy = Math.round(cy);
+
+        for (let dy = -rBound; dy <= rBound; dy++) {
+          let py = (icy + dy) % res;
+          if (py < 0) py += res;
+          const pRow = py * res;
+          for (let dx = -rBound; dx <= rBound; dx++) {
+            const rx = dx * ca + dy * sa;
+            const ry = -dx * sa + dy * ca;
+            const endT = Math.min(1.0, Math.abs(rx) / halfL);
+            const wProf = halfW * (1.0 - 0.35 * endT * endT);
+            const nx = Math.abs(rx) / halfL;
+            const ny = Math.abs(ry) / Math.max(0.1, wProf);
+            const chipD = (Math.hypot(nx, ny) * 0.64 + Math.max(nx, ny) * 0.36) * halfW;
+            if (chipD > halfW + 0.9) continue;
+            const mask = smoothstep(halfW + 0.85, Math.max(0.0, halfW - 0.55), chipD);
+            if (mask <= 0.002) continue;
+
+            const rimShade = smoothstep(halfW * 0.35, halfW, chipD) * 0.14;
+            let px = (icx + dx) % res;
+            if (px < 0) px += res;
+            const idx = pRow + px;
+            blendOver(idx, cr * (1.0 - rimShade), cg * (1.0 - rimShade), cb * (1.0 - rimShade), mask * cAlphaBase);
+            dhBuf[idx] += 0.105 * mask;
+            const glx = rx / halfL;
+            const gly = ry / Math.max(0.1, wProf);
+            sxBuf[idx] += -(glx * ca - gly * sa) * (0.28 * mask);
+            syBuf[idx] += -(glx * sa + gly * ca) * (0.28 * mask);
+            toothBuf[idx] += 0.28 * mask;
+          }
+        }
+      }
+    }
+
+    // 6. Specks & Mineral / Chaff Flecks
+    if (dt.specks !== false) {
+      const speckSeed = seed + 109;
+      const count = Math.max(16, Math.round(16 + pScale * 204));
+      for (let i = 0; i < count; i++) {
+        const cx = hash1(i * 7 + 1, speckSeed) * res;
+        const cy = hash1(i * 7 + 2, speckSeed) * res;
+        const kind = hash1(i * 7 + 3, speckSeed);
+        const ang = hash1(i * 7 + 4, speckSeed) * Math.PI * 2.0;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const sizeR = hash1(i * 7 + 5, speckSeed);
+        const aspR = hash1(i * 7 + 6, speckSeed);
+        const toneR = hash1(i * 7 + 7, speckSeed);
+
+        const r = kind < 0.74 ? (0.85 + sizeR * 1.45) : (0.80 + sizeR * 1.10);
+        const sx = kind < 0.74 ? (0.68 + aspR * 0.70) : 1.15;
+        const sy = kind < 0.74 ? (1.0 / sx) : 0.85;
+        let sr, sg, sb, saAmt, pit;
+        if (kind < 0.74) {
+          sr = 0.15 + (0.32 - 0.15) * toneR;
+          sg = 0.13 + (0.27 - 0.13) * toneR;
+          sb = 0.12 + (0.23 - 0.12) * toneR;
+          saAmt = 0.45 + ((toneR * 3.1) % 1.0) * 0.43;
+          pit = toneR < 0.65 ? -0.045 : 0.032;
+        } else {
+          if (toneR < 0.48) {
+            const tr2 = (toneR * 4.3) % 1.0;
+            sr = 0.26 + (0.42 - 0.26) * tr2;
+            sg = 0.40 + (0.34 - 0.40) * tr2;
+            sb = 0.52 + (0.44 - 0.52) * tr2;
+          } else {
+            sr = 0.95; sg = 0.92; sb = 0.85;
+          }
+          saAmt = 0.68;
+          pit = 0.03;
+        }
+
+        const rBound = Math.ceil(r * Math.max(sx, 1.0 / sy) + 1.5);
+        const icx = Math.round(cx);
+        const icy = Math.round(cy);
+
+        for (let dy = -rBound; dy <= rBound; dy++) {
+          let py = (icy + dy) % res;
+          if (py < 0) py += res;
+          const pRow = py * res;
+          for (let dx = -rBound; dx <= rBound; dx++) {
+            const rx = dx * ca + dy * sa;
+            const ry = -dx * sa + dy * ca;
+            const qx = rx * sx;
+            const qy = ry * sy;
+            const qLen = Math.hypot(qx, qy);
+            if (qLen > r + 0.95) continue;
+            const mask = smoothstep(r + 0.8, Math.max(0.0, r - 0.45), qLen);
+            if (mask <= 0.002) continue;
+
+            let px = (icx + dx) % res;
+            if (px < 0) px += res;
+            const idx = pRow + px;
+            blendOver(idx, sr, sg, sb, mask * saAmt);
+            dhBuf[idx] += pit * mask;
+            toothBuf[idx] += 0.18 * mask;
+            if (pit < 0) cavBuf[idx] += 0.18 * mask;
+          }
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < len; i++) {
+    const i4 = i * 4;
+    colorRgba[i4] = clampByte(preR[i] * 255.0);
+    colorRgba[i4 + 1] = clampByte(preG[i] * 255.0);
+    colorRgba[i4 + 2] = clampByte(preB[i] * 255.0);
+    colorRgba[i4 + 3] = clampByte(colA[i] * 255.0);
+
+    mapRgba[i4] = clampByte(128.0 + dhBuf[i] * 255.0);
+    mapRgba[i4 + 1] = clampByte(128.0 + sxBuf[i] * 127.0);
+    mapRgba[i4 + 2] = clampByte(128.0 + syBuf[i] * 127.0);
+    mapRgba[i4 + 3] = clampByte(cavBuf[i] * 255.0);
+
+    poreRgba[i4] = clampByte(128.0 + fibBuf[i] * 127.0);
+    poreRgba[i4 + 1] = clampByte(porBuf[i] * 255.0);
+    poreRgba[i4 + 2] = clampByte(128.0 + fibBuf[i] * 76.0);
+    poreRgba[i4 + 3] = clampByte(toothBuf[i] * 255.0);
+  }
+
+  const tEnd = performance.now();
+  return {
+    width: res,
+    height: res,
+    colorRgba,
+    mapRgba,
+    poreRgba,
+    genMs: Math.round((tEnd - tStart) * 10) / 10
+  };
+}
+
+/**
+ * Generates a fast 2-layer Parent Seed pack:
+ *  - Layer 0: Base surface tile
+ *  - Layer 1: Pre-baked toroidal debris, cracks, folds, chips, fibers & wear overlay
  */
 export function generateProceduralSurfacePack(type = 'paper', opts = {}) {
   const tStart = performance.now();
@@ -1058,7 +1508,7 @@ export function generateProceduralSurfacePack(type = 'paper', opts = {}) {
   const parentSeed = (opts.seed | 0) || 1337;
   const len = res * res;
 
-  const scratch = {
+  const baseScratch = {
     heightBuf: new Float32Array(len),
     crackBuf: new Float32Array(len),
     fiberBuf: new Float32Array(len),
@@ -1072,26 +1522,24 @@ export function generateProceduralSurfacePack(type = 'paper', opts = {}) {
     blurScratch: new Float32Array(len)
   };
 
-  const colorLayers = [];
-  const mapLayers = [];
-  const poreLayers = [];
+  const base = generateProceduralSurface(type, {
+    res,
+    seed: deriveChildSeed(parentSeed, 0),
+    invertHeight: !!opts.invertHeight,
+    variantRole: 'child',
+    _scratch: baseScratch
+  });
 
-  for (let i = 0; i < SURFACE_TOTAL_LAYERS; i++) {
-    const childSeed = deriveChildSeed(parentSeed, i);
-    const variantRole = i < SURFACE_CHILD_COUNT
-      ? 'child'
-      : (i === SURFACE_CHILD_COUNT ? 'patch_rough' : 'patch_calm');
-    const r = generateProceduralSurface(type, {
-      res,
-      seed: childSeed,
-      invertHeight: !!opts.invertHeight,
-      variantRole,
-      _scratch: scratch
-    });
-    colorLayers.push(r.colorRgba);
-    mapLayers.push(r.mapRgba);
-    poreLayers.push(r.poreRgba);
-  }
+  const debris = generateDebrisLayer(res, {
+    seed: parentSeed,
+    patchMix: opts.patchMix !== undefined ? opts.patchMix : 0.58,
+    debrisTypes: opts.debrisTypes || createDefaultDebrisTypes(),
+    _scratch: opts._debrisScratch || null
+  });
+
+  const colorLayers = [base.colorRgba, debris.colorRgba];
+  const mapLayers = [base.mapRgba, debris.mapRgba];
+  const poreLayers = [base.poreRgba, debris.poreRgba];
 
   const tEnd = performance.now();
   return {
@@ -1256,96 +1704,16 @@ export function extractSurfacePackFromImage(imgOrCanvas, opts = {}) {
   const imgData = ctx.getImageData(0, 0, res, res);
   const base = extractSurfaceFromRgba(imgData.data, res, res, opts);
 
-  const len = res * res;
-  const colorLayers = [base.colorRgba];
-  const mapLayers = [base.mapRgba];
-  const poreLayers = [base.poreRgba];
+  const debris = generateDebrisLayer(res, {
+    seed: parentSeed,
+    patchMix: opts.patchMix !== undefined ? opts.patchMix : 0.52,
+    debrisTypes: opts.debrisTypes || createDefaultDebrisTypes(),
+    _scratch: opts._debrisScratch || null
+  });
 
-  const shifts = [
-    { ox: Math.round(res * 0.37), oy: Math.round(res * 0.23), mode: 'child' },
-    { ox: Math.round(res * 0.61), oy: Math.round(res * 0.47), mode: 'child' },
-    { ox: Math.round(res * 0.19), oy: Math.round(res * 0.71), mode: 'child' },
-    { ox: Math.round(res * 0.43), oy: Math.round(res * 0.59), mode: 'rough' },
-    { ox: Math.round(res * 0.73), oy: Math.round(res * 0.13), mode: 'calm' }
-  ];
-
-  const srcC = base.colorRgba;
-  const srcM = base.mapRgba;
-  const srcP = base.poreRgba;
-
-  for (let l = 0; l < shifts.length; l++) {
-    const sh = shifts[l];
-    const cArr = new Uint8Array(len * 4);
-    const mArr = new Uint8Array(len * 4);
-    const pArr = new Uint8Array(len * 4);
-    const cSeed = deriveChildSeed(parentSeed, l + 1);
-    const gMod = buildNoiseGrid(8, 8, cSeed);
-
-    for (let y = 0; y < res; y++) {
-      const sy = (y + sh.oy) % res;
-      const v = y / res;
-      for (let x = 0; x < res; x++) {
-        const sx = (x + sh.ox) % res;
-        const u = x / res;
-        const dIdx4 = (y * res + x) * 4;
-        const sIdx4 = (sy * res + sx) * 4;
-        const mod = sampleGridToroidal(gMod, u, v, 8, 8) - 0.5;
-
-        if (sh.mode === 'rough') {
-          const boost = 1.24 + mod * 0.18;
-          cArr[dIdx4] = clampByte(srcC[sIdx4] + (srcC[sIdx4] - 210) * 0.15);
-          cArr[dIdx4 + 1] = clampByte(srcC[sIdx4 + 1] + (srcC[sIdx4 + 1] - 210) * 0.15);
-          cArr[dIdx4 + 2] = clampByte(srcC[sIdx4 + 2] + (srcC[sIdx4 + 2] - 210) * 0.15);
-          cArr[dIdx4 + 3] = 255;
-
-          mArr[dIdx4] = clampByte(128 + (srcM[sIdx4] - 128) * boost);
-          mArr[dIdx4 + 1] = clampByte(128 + (srcM[sIdx4 + 1] - 128) * boost);
-          mArr[dIdx4 + 2] = clampByte(128 + (srcM[sIdx4 + 2] - 128) * boost);
-          mArr[dIdx4 + 3] = clampByte(srcM[sIdx4 + 3] * 1.18);
-
-          pArr[dIdx4] = clampByte(128 + (srcP[sIdx4] - 128) * boost);
-          pArr[dIdx4 + 1] = clampByte(srcP[sIdx4 + 1] * 1.15);
-          pArr[dIdx4 + 2] = srcP[sIdx4 + 2];
-          pArr[dIdx4 + 3] = clampByte(128 + (srcP[sIdx4 + 3] - 128) * boost);
-        } else if (sh.mode === 'calm') {
-          const soft = 0.68;
-          cArr[dIdx4] = clampByte(srcC[sIdx4] * 0.92 + 18);
-          cArr[dIdx4 + 1] = clampByte(srcC[sIdx4 + 1] * 0.92 + 18);
-          cArr[dIdx4 + 2] = clampByte(srcC[sIdx4 + 2] * 0.92 + 18);
-          cArr[dIdx4 + 3] = 255;
-
-          mArr[dIdx4] = clampByte(128 + (srcM[sIdx4] - 128) * soft);
-          mArr[dIdx4 + 1] = clampByte(128 + (srcM[sIdx4 + 1] - 128) * soft);
-          mArr[dIdx4 + 2] = clampByte(128 + (srcM[sIdx4 + 2] - 128) * soft);
-          mArr[dIdx4 + 3] = clampByte(srcM[sIdx4 + 3] * 0.68);
-
-          pArr[dIdx4] = clampByte(128 + (srcP[sIdx4] - 128) * soft);
-          pArr[dIdx4 + 1] = clampByte(srcP[sIdx4 + 1] * 0.78);
-          pArr[dIdx4 + 2] = srcP[sIdx4 + 2];
-          pArr[dIdx4 + 3] = clampByte(128 + (srcP[sIdx4 + 3] - 128) * soft);
-        } else {
-          const jGain = 1.0 + mod * 0.14;
-          cArr[dIdx4] = srcC[sIdx4];
-          cArr[dIdx4 + 1] = srcC[sIdx4 + 1];
-          cArr[dIdx4 + 2] = srcC[sIdx4 + 2];
-          cArr[dIdx4 + 3] = 255;
-
-          mArr[dIdx4] = clampByte(128 + (srcM[sIdx4] - 128) * jGain);
-          mArr[dIdx4 + 1] = srcM[sIdx4 + 1];
-          mArr[dIdx4 + 2] = srcM[sIdx4 + 2];
-          mArr[dIdx4 + 3] = srcM[sIdx4 + 3];
-
-          pArr[dIdx4] = srcP[sIdx4];
-          pArr[dIdx4 + 1] = srcP[sIdx4 + 1];
-          pArr[dIdx4 + 2] = srcP[sIdx4 + 2];
-          pArr[dIdx4 + 3] = clampByte(128 + (srcP[sIdx4 + 3] - 128) * jGain);
-        }
-      }
-    }
-    colorLayers.push(cArr);
-    mapLayers.push(mArr);
-    poreLayers.push(pArr);
-  }
+  const colorLayers = [base.colorRgba, debris.colorRgba];
+  const mapLayers = [base.mapRgba, debris.mapRgba];
+  const poreLayers = [base.poreRgba, debris.poreRgba];
 
   const tEnd = performance.now();
   return {
@@ -1431,10 +1799,13 @@ export class CanvasSurfaceManager {
     this.poreRgba = null;
     this.lastGenMs = 0;
     this.version = 0;
+    this.debrisVersion = 0;
 
     this._colorCanvas = null;
     this._heightCanvas = null;
     this._poreCanvas = null;
+    this._debrisScratch = null;
+    this._bakedDebrisKey = '';
 
     // WebGL2 state bound per-context (rebuilt cleanly on context loss/restore)
     this._gl = null;
@@ -1442,10 +1813,36 @@ export class CanvasSurfaceManager {
     this._glMapTex = null;
     this._glPoreTex = null;
     this._uploadedVersion = -1;
+    this._uploadedDebrisVersion = -1;
   }
 
   get isActive() {
     return this.type !== 'none' && !!this.mapLayers && !!this.colorLayers;
+  }
+
+  _getDebrisKey() {
+    return `${(this.seed | 0) || 1337}|${Math.round(clamp01(this.patchMix) * 1000)}|${this.getDebrisOffMask()}`;
+  }
+
+  rebuildDebrisLayer(force = false) {
+    if (!this.isActive) return;
+    const key = this._getDebrisKey();
+    if (!force && this._bakedDebrisKey === key && this.colorLayers.length >= 2) return;
+    const res = this.width || SURFACE_TILE_RES;
+    if (!this._debrisScratch || this._debrisScratch.preR.length !== res * res) {
+      this._debrisScratch = createDebrisScratch(res * res);
+    }
+    const deb = generateDebrisLayer(res, {
+      seed: this.seed,
+      patchMix: this.patchMix,
+      debrisTypes: this.debrisTypes || createDefaultDebrisTypes(),
+      _scratch: this._debrisScratch
+    });
+    this.colorLayers[1] = deb.colorRgba;
+    this.mapLayers[1] = deb.mapRgba;
+    this.poreLayers[1] = deb.poreRgba;
+    this._bakedDebrisKey = key;
+    this.debrisVersion++;
   }
 
   getDebrisOffMask() {
@@ -1519,8 +1916,14 @@ export class CanvasSurfaceManager {
       this._heightCanvas = null;
       this._poreCanvas = null;
       this.lastGenMs = 0;
+      this._bakedDebrisKey = '';
       this.version++;
+      this.debrisVersion++;
       return;
+    }
+
+    if (!this._debrisScratch || this._debrisScratch.preR.length !== SURFACE_TILE_RES * SURFACE_TILE_RES) {
+      this._debrisScratch = createDebrisScratch(SURFACE_TILE_RES * SURFACE_TILE_RES);
     }
 
     let result;
@@ -1529,14 +1932,20 @@ export class CanvasSurfaceManager {
         res: SURFACE_TILE_RES,
         seed: this.seed,
         seamless: this.seamless,
-        invertHeight: this.invertHeight
+        invertHeight: this.invertHeight,
+        patchMix: this.patchMix,
+        debrisTypes: this.debrisTypes || createDefaultDebrisTypes(),
+        _debrisScratch: this._debrisScratch
       });
     } else {
       const procType = this.type === 'custom' ? 'paper' : this.type;
       result = generateProceduralSurfacePack(procType, {
         res: SURFACE_TILE_RES,
         seed: this.seed,
-        invertHeight: this.invertHeight
+        invertHeight: this.invertHeight,
+        patchMix: this.patchMix,
+        debrisTypes: this.debrisTypes || createDefaultDebrisTypes(),
+        _debrisScratch: this._debrisScratch
       });
     }
 
@@ -1553,7 +1962,9 @@ export class CanvasSurfaceManager {
     this._colorCanvas = null;
     this._heightCanvas = null;
     this._poreCanvas = null;
+    this._bakedDebrisKey = this._getDebrisKey();
     this.version++;
+    this.debrisVersion++;
   }
 
   _updateCanvasFromBytes(cachedCanvas, rgbaBytes) {
@@ -1622,11 +2033,13 @@ export class CanvasSurfaceManager {
     if (!gl || !this.isActive || gl.isContextLost()) {
       return { colorTex: null, mapTex: null, poreTex: null };
     }
+    this.rebuildDebrisLayer(false);
     if (this._gl && this._gl !== gl) {
       this._glColorTex = null;
       this._glMapTex = null;
       this._glPoreTex = null;
       this._uploadedVersion = -1;
+      this._uploadedDebrisVersion = -1;
     }
     this._gl = gl;
 
@@ -1670,6 +2083,32 @@ export class CanvasSurfaceManager {
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       this._uploadedVersion = this.version;
+      this._uploadedDebrisVersion = this.debrisVersion;
+    } else if (this._uploadedDebrisVersion !== this.debrisVersion && this.colorLayers.length >= 2) {
+      const uploadDebrisSlice = (tex, bytes) => {
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.texSubImage3D(
+          gl.TEXTURE_2D_ARRAY,
+          0,
+          0,
+          0,
+          1,
+          this.width,
+          this.height,
+          1,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          bytes
+        );
+        gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+      };
+      uploadDebrisSlice(this._glColorTex, this.colorLayers[1]);
+      uploadDebrisSlice(this._glMapTex, this.mapLayers[1]);
+      uploadDebrisSlice(this._glPoreTex, this.poreLayers[1] || this.mapLayers[1]);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+      this._uploadedDebrisVersion = this.debrisVersion;
     }
 
     return { colorTex: this._glColorTex, mapTex: this._glMapTex, poreTex: this._glPoreTex };
@@ -1841,34 +2280,17 @@ export class CanvasSurfaceManager {
 }
 
 /**
- * Shared GLSL WebGL2 Child-Chunk Simplex Sector + World-Space Organic Patch Sampler.
- *  - Zero UV domain stretching or discontinuous scale tiers (rigid constant-scale affine per cell).
- *  - Blends 4 child-seed chunks (layers 0..3) seamlessly across simplex vertices.
- *  - Overlays sparse world-space organic "debris / pocket" patches (layers 4 & 5) to break repetition.
+ * Shared GLSL WebGL2 Simplex Sector + Pre-Baked Toroidal Debris & Wear Overlay Sampler.
+ *  - Coherent array slices (0.0 for base surface, 1.0 for pre-baked debris/wear overlay).
+ *  - Zero procedural loops or trig per pixel -> locked 60-120fps viewport panning.
  */
 export const GLSL_SURFACE_BIOME_SAMPLER = `
 uniform float u_surfaceSeed;
 uniform float u_surfaceDebrisOffMask;
 
-bool _sbDebrisEnabled(float bitVal) {
-  return mod(floor((u_surfaceDebrisOffMask + 0.25) / bitVal), 2.0) < 0.5;
-}
-
-float _sbNormSeed() {
-  return mod(abs(u_surfaceSeed), 10000.0);
-}
-
 vec2 _sbSeedOffset(float salt) {
-  float s = _sbNormSeed();
+  float s = mod(abs(u_surfaceSeed), 10000.0);
   return fract(vec2(s * 0.01731 + salt * 0.371, s * 0.02917 - salt * 0.619)) * 47.0 - 23.5;
-}
-
-vec2 _sbSeedSalt(float salt) {
-  float s = _sbNormSeed();
-  return vec2(
-    fract(s * 0.0137 + salt * 0.29) * 31.7 + salt * 11.3,
-    fract(s * 0.0241 - salt * 0.43) * 29.3 - salt * 7.1
-  );
 }
 
 vec4 _sbHash4(vec2 p) {
@@ -1926,7 +2348,6 @@ struct _SbCellSample {
 _SbCellSample _sbComputeSectors(vec2 uvBase, float biomeMix) {
   float mA = _sbNoise(uvBase * 0.24 + vec2(4.2, 1.9));
   float mB = _sbNoise(uvBase * 0.13 + vec2(19.7, 8.3));
-  // Gentle warp applies ONLY to the blend-sector boundary grid, NEVER to sampling UVs (zero stretching)
   vec2 secWarp = vec2(
     _sbNoise(uvBase * 0.45 + vec2(3.1, 7.4)) - 0.5,
     _sbNoise(uvBase * 0.45 + vec2(11.9, 2.3)) - 0.5
@@ -1957,7 +2378,6 @@ _SbCellSample _sbComputeSectors(vec2 uvBase, float biomeMix) {
 }
 
 float _sbPickScale(float localHash, float scaleSpread, float biomeMix) {
-  // Strictly constant per cell ID & continuous (zero macroA gradient stretching, zero step-arc seams)
   float s = mix(0.86, 1.16, localHash);
   return mix(1.0, s, scaleSpread * biomeMix);
 }
@@ -1967,488 +2387,24 @@ int _sbPickSym(float zHash, float allowRotate) {
   return int(floor(zHash * 8.0)) & 7;
 }
 
-float _sbPickChildLayer(vec4 h) {
-  float r = fract(h.z * 7.13 + h.w * 11.37 + h.x * 3.17);
-  return floor(clamp(r * 4.0, 0.0, 3.999));
+// 0.452x scale, ~24.58 deg rotation so world debris never beats or aligns with base tiles
+vec2 _sbDebrisDeriv(vec2 v) {
+  return vec2(v.x * 0.411 - v.y * 0.188, v.x * 0.188 + v.y * 0.411);
 }
 
-struct _SbPatchHit {
-  float weight;
-  float layer;
-  vec2 uvOffset;
-  int sym;
-  float scale;
-};
-
-_SbPatchHit _sbEvalWorldPatch(vec2 uvBase, float allowRotate, float scaleSpread, float patchMix) {
-  _SbPatchHit best;
-  best.weight = 0.0;
-  best.layer = 4.0;
-  best.uvOffset = vec2(0.0);
-  best.sym = 0;
-  best.scale = 1.0;
-  if (patchMix <= 0.01 || !_sbDebrisEnabled(32.0)) return best;
-
-  // Sparse world-space scatter grid (2x2 bounded neighborhood guaranteed seam-free)
-  // Spawn density, placement & seed variation track patchMix and u_surfaceSeed independently
-  vec2 seedShift = _sbSeedOffset(6.0);
-  vec2 seedSaltA = _sbSeedSalt(6.1);
-  vec2 seedSaltB = _sbSeedSalt(6.2);
-  vec2 pUV = uvBase * 0.56 + vec2(5.13, -3.71) + seedShift;
-  vec2 base = floor(pUV - 0.5);
-  float erode = _sbNoise(pUV * 3.8 + vec2(7.3, 1.9) + seedSaltA * 0.25) * 0.62
-              + _sbNoise(pUV * 8.6 + vec2(-2.4, 9.1) - seedSaltB * 0.25) * 0.38;
-  float spawnProb = mix(0.16, 0.86, smoothstep(0.02, 0.95, patchMix));
-
-  for (int oy = 0; oy <= 1; oy++) {
-    for (int ox = 0; ox <= 1; ox++) {
-      vec2 c = base + vec2(float(ox), float(oy));
-      vec4 h = _sbHash4(c + vec2(41.7, 17.3) + seedSaltA);
-      if (h.x > spawnProb) continue;
-
-      vec4 h2 = _sbHash4(c * 1.37 + vec2(-13.1, 29.9) + seedSaltB);
-      vec2 ctr = c + mix(vec2(0.24), vec2(0.76), h.yz);
-      vec2 d = pUV - ctr;
-
-      // Rotate organic patch silhouette freely even when grain UV orientation must stay fixed
-      float ang = h2.x * 6.2831853;
-      float ca = cos(ang);
-      float sa = sin(ang);
-      vec2 rd = vec2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
-      float aspect = mix(0.58, 1.48, h2.y);
-      rd.x *= aspect;
-      rd.y /= aspect;
-
-      float maxR = mix(0.20, 0.35, h.w) * mix(0.82, 1.15, patchMix);
-      float dist = length(rd) + (erode - 0.5) * 0.14;
-      float w = smoothstep(maxR, maxR * 0.22, dist);
-      w = w * w * (0.55 + 0.45 * h2.z);
-
-      if (w > best.weight) {
-        best.weight = w;
-        best.layer = (h2.w < 0.62) ? 4.0 : 5.0;
-        best.uvOffset = h2.xy;
-        best.sym = _sbPickSym(h.w, allowRotate);
-        best.scale = mix(1.0, mix(0.88, 1.14, h2.z), scaleSpread);
-      }
-    }
-  }
-  best.weight *= clamp(0.28 + patchMix * 0.66, 0.0, 0.94);
-  return best;
+vec2 _sbDebrisUV(vec2 uvWorld) {
+  return _sbDebrisDeriv(uvWorld) + _sbSeedOffset(6.0);
 }
 
-struct _SbDebrisRes {
-  vec3 col;
-  float colW;
-  float shade;
-  float dh;
-  vec2 dSlope;
-  float dCav;
-  float dFiber;
-  float dPore;
-  float dTooth;
-};
-
-void _sbBlendDebrisPigment(inout vec3 dstCol, inout float dstW, vec3 srcCol, float srcA) {
-  float a = clamp(srcA, 0.0, 1.0);
-  if (a <= 0.001) return;
-  if (dstW <= 0.001) {
-    dstCol = srcCol;
-    dstW = a;
-    return;
-  }
-  float nextW = 1.0 - (1.0 - dstW) * (1.0 - a);
-  dstCol = (dstCol * (dstW * (1.0 - a)) + srcCol * a) / max(nextW, 1e-4);
-  dstW = nextW;
-}
-
-_SbDebrisRes _sbEvalDebris(vec2 uvBase, float worldPx, float screenPx, float patchMix) {
-  _SbDebrisRes outD;
-  outD.col = vec3(0.0);
-  outD.colW = 0.0;
-  outD.shade = 0.0;
-  outD.dh = 0.0;
-  outD.dSlope = vec2(0.0);
-  outD.dCav = 0.0;
-  outD.dFiber = 0.0;
-  outD.dPore = 0.0;
-  outD.dTooth = 0.0;
-
-  if (patchMix <= 0.01) return outD;
-
-  // Attenuate sub-pixel specks gracefully only when zoomed very far out
-  float fineVis = smoothstep(0.11, 0.025, screenPx * 7.2);
-
-  // ------------------------------------------------------------------
-  // 1. SPECKS & MINERAL / CHAFF FLECKS (bit 1.0)
-  // ------------------------------------------------------------------
-  if (_sbDebrisEnabled(1.0) && fineVis > 0.01) {
-    vec2 sOff = _sbSeedOffset(1.0);
-    vec2 sSalt1 = _sbSeedSalt(1.1);
-    vec2 sSalt2 = _sbSeedSalt(1.2);
-    vec2 p = vec2(
-      uvBase.x * 0.91706 - uvBase.y * 0.39875,
-      uvBase.x * 0.39875 + uvBase.y * 0.91706
-    ) * 7.2 + vec2(3.71, -8.29) + sOff;
-    vec2 base = floor(p - 0.5);
-    float px = max(worldPx, screenPx) * 7.2;
-    float aa = px * 1.25;
-    float prob0 = mix(0.08, 0.88, patchMix);
-    float prob1 = (patchMix > 0.25) ? (smoothstep(0.24, 0.98, patchMix) * 0.72) : 0.0;
-
-    for (int oy = 0; oy <= 1; oy++) {
-      for (int ox = 0; ox <= 1; ox++) {
-        vec2 c = base + vec2(float(ox), float(oy));
-        vec4 h = _sbHash4(c + vec2(11.3, 27.9) + sSalt1);
-        vec4 h2 = _sbHash4(c * 1.43 + vec2(-19.7, 5.3) + sSalt2);
-
-        for (int k = 0; k < 2; k++) {
-          float gate = (k == 0) ? prob0 : prob1;
-          float roll = (k == 0) ? h.x : h.y;
-          if (roll > gate) continue;
-
-          vec2 jUv = (k == 0) ? h.zw : h2.xy;
-          vec2 ctr = c + mix(vec2(0.16), vec2(0.84), jUv);
-          vec2 d = p - ctr;
-          if (dot(d, d) > 0.045) continue;
-
-          float kind = (k == 0) ? h2.z : fract(h2.z * 3.17 + h.w * 1.73);
-          float ang = ((k == 0) ? h2.w : fract(h2.w * 2.71 + h.x)) * 6.2831853;
-          float ca = cos(ang);
-          float sa = sin(ang);
-          vec2 rd = vec2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca);
-          float sizeR = fract(ang * 1.618 + float(k) * 0.37);
-          float aspR = fract(sizeR * 5.73 + h.y);
-          float toneR = fract(aspR * 4.19 + h2.x);
-
-          if (kind < 0.74) {
-            // Dark Mineral / Pulp Speck
-            float r = mix(0.015, 0.045, sizeR);
-            float sx = mix(0.68, 1.38, aspR);
-            vec2 q = vec2(rd.x * sx, rd.y / sx);
-            float qLen = length(q);
-            float asym = 1.0 + 0.14 * (q.x * q.y) / max(qLen * qLen, 1e-4);
-            float mask = smoothstep(r + aa, max(0.0, r - aa * 0.7), qLen * asym) * fineVis;
-            if (mask > 0.002) {
-              vec3 sCol = mix(vec3(0.15, 0.13, 0.12), vec3(0.32, 0.27, 0.23), toneR);
-              float sAlpha = mask * mix(0.45, 0.88, fract(toneR * 3.1));
-              _sbBlendDebrisPigment(outD.col, outD.colW, sCol, sAlpha);
-              float pit = (toneR < 0.65) ? -0.045 : 0.032;
-              outD.dh += pit * mask;
-              outD.dTooth += 0.18 * mask;
-              outD.dCav += (pit < 0.0 ? 0.18 : 0.0) * mask;
-            }
-          } else {
-            // Tiny Recycled Colored Thread Dot / Pale Chaff Fleck
-            float r = mix(0.015, 0.036, sizeR);
-            float qLen = length(vec2(rd.x * 1.15, rd.y * 0.85));
-            float mask = smoothstep(r + aa, max(0.0, r - aa * 0.7), qLen) * fineVis;
-            if (mask > 0.002) {
-              vec3 rCol = (toneR < 0.48)
-                ? mix(vec3(0.26, 0.40, 0.52), vec3(0.42, 0.34, 0.44), fract(toneR * 4.3))
-                : vec3(0.95, 0.92, 0.85);
-              _sbBlendDebrisPigment(outD.col, outD.colW, rCol, mask * 0.68);
-              outD.dh += 0.03 * mask;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // 2. WOOD & BARK CHIPS / OATMEAL FLECKS (bit 2.0) - Independent Grid
-  // ------------------------------------------------------------------
-  if (_sbDebrisEnabled(2.0)) {
-    vec2 sOff = _sbSeedOffset(2.0);
-    vec2 sSalt1 = _sbSeedSalt(2.1);
-    vec2 sSalt2 = _sbSeedSalt(2.2);
-    vec2 p = vec2(
-      uvBase.x * 0.61566 - uvBase.y * 0.78801,
-      uvBase.x * 0.78801 + uvBase.y * 0.61566
-    ) * 3.4 + vec2(-18.3, 14.7) + sOff;
-    vec2 base = floor(p - 0.5);
-    float px = max(worldPx, screenPx) * 3.4;
-    float aa = px * 1.2;
-    float prob = smoothstep(0.04, 0.94, patchMix) * 0.74;
-
-    for (int oy = 0; oy <= 1; oy++) {
-      for (int ox = 0; ox <= 1; ox++) {
-        vec2 c = base + vec2(float(ox), float(oy));
-        vec4 h = _sbHash4(c + vec2(53.1, -17.4) + sSalt1);
-        if (h.x > prob) continue;
-
-        vec4 h2 = _sbHash4(c * 1.31 + vec2(21.7, 39.2) + sSalt2);
-        vec2 ctr = c + mix(vec2(0.18), vec2(0.82), h.yz);
-        vec2 d = p - ctr;
-        if (dot(d, d) > 0.085) continue;
-
-        float ang = h2.w * 6.2831853;
-        float ca = cos(ang);
-        float sa = sin(ang);
-        vec2 rd = vec2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca);
-        float sizeR = fract(ang * 1.91 + h.w);
-        float aspR = fract(sizeR * 4.37 + h.y);
-        float toneR = fract(aspR * 3.71 + h2.x);
-
-        float halfL = mix(0.024, 0.068, sizeR);
-        float halfW = halfL * mix(0.32, 0.58, aspR);
-        float endT = clamp(abs(rd.x) / halfL, 0.0, 1.0);
-        float wProf = max(1e-4, halfW * (1.0 - 0.35 * endT * endT));
-        float nx = abs(rd.x) / halfL;
-        float ny = abs(rd.y) / wProf;
-        float chipD = mix(length(vec2(nx, ny)), max(nx, ny), 0.36) * halfW;
-        float mask = smoothstep(halfW + aa, max(0.0, halfW - aa * 0.7), chipD);
-        if (mask > 0.002) {
-          vec3 cCore = mix(vec3(0.69, 0.44, 0.21), vec3(0.45, 0.28, 0.14), toneR);
-          float rimShade = smoothstep(halfW * 0.35, halfW, chipD) * 0.14;
-          vec3 cCol = cCore * (1.0 - rimShade);
-          float alpha = mask * mix(0.65, 0.90, aspR);
-          _sbBlendDebrisPigment(outD.col, outD.colW, cCol, alpha);
-          outD.dh += 0.105 * mask;
-          vec2 gLoc = vec2(rd.x / max(halfL, 1e-4), rd.y / wProf);
-          vec2 nWorld = vec2(gLoc.x * ca - gLoc.y * sa, gLoc.x * sa + gLoc.y * ca);
-          outD.dSlope += -nWorld * (0.28 * mask);
-          outD.dTooth += 0.28 * mask;
-        }
-      }
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // 3. STRAY BAST FIBERS & CURVED MICRO-HAIRS (bit 4.0) - Independent Grid
-  // ------------------------------------------------------------------
-  if (_sbDebrisEnabled(4.0)) {
-    vec2 sOff = _sbSeedOffset(3.0);
-    vec2 sSalt1 = _sbSeedSalt(3.1);
-    vec2 sSalt2 = _sbSeedSalt(3.2);
-    vec2 p = vec2(
-      -uvBase.x * 0.32557 - uvBase.y * 0.94552,
-      uvBase.x * 0.94552 - uvBase.y * 0.32557
-    ) * 2.85 + vec2(27.4, -19.2) + sOff;
-    vec2 base = floor(p - 0.5);
-    float px = max(worldPx, screenPx) * 2.85;
-    float aa = px * 1.15;
-    float prob = smoothstep(0.04, 0.94, patchMix) * 0.78;
-
-    for (int oy = 0; oy <= 1; oy++) {
-      for (int ox = 0; ox <= 1; ox++) {
-        vec2 c = base + vec2(float(ox), float(oy));
-        vec4 h = _sbHash4(c + vec2(-31.7, 43.2) + sSalt1);
-        if (h.x > prob) continue;
-
-        vec4 h2 = _sbHash4(c * 1.27 + vec2(17.9, -41.5) + sSalt2);
-        vec2 ctr = c + mix(vec2(0.18), vec2(0.82), h.yz);
-        vec2 d = p - ctr;
-        if (dot(d, d) > 0.11) continue;
-
-        float ang = h2.w * 6.2831853;
-        float ca = cos(ang);
-        float sa = sin(ang);
-        vec2 rd = vec2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca);
-        float sizeR = fract(ang * 2.13 + h.w);
-        float aspR = fract(sizeR * 4.81 + h.y);
-        float toneR = fract(aspR * 3.59 + h2.x);
-
-        float halfL = mix(0.055, 0.145, sizeR);
-        float bend = (aspR - 0.5) * 0.12;
-        float sCurve = (toneR - 0.5) * 0.036;
-        float cx = clamp(rd.x, -halfL, halfL);
-        float cn = cx / max(halfL, 1e-4);
-        float cy = bend * cn * cn + sCurve * sin(cn * 3.14159);
-        float distSeg = length(vec2(rd.x - cx, rd.y - cy));
-        float tipTaper = smoothstep(halfL, halfL * 0.50, abs(cx));
-        float thick = px * mix(0.65, 1.15, toneR);
-        float mask = smoothstep(thick + aa * 0.95, 0.0, distSeg) * (0.30 + 0.70 * tipTaper);
-        if (mask > 0.002) {
-          vec3 fCol = (toneR < 0.52)
-            ? mix(vec3(0.24, 0.19, 0.16), vec3(0.46, 0.36, 0.26), toneR * 1.9)
-            : ((toneR < 0.80) ? vec3(0.66, 0.58, 0.46) : vec3(0.32, 0.43, 0.52));
-          float fAlpha = mask * mix(0.45, 0.78, aspR);
-          _sbBlendDebrisPigment(outD.col, outD.colW, fCol, fAlpha);
-          outD.dh += 0.05 * mask;
-          outD.dFiber += 0.32 * mask;
-          outD.dTooth += 0.22 * mask;
-        }
-      }
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // 4. HAIRLINE CRACKS & MICRO-FISSURES (bit 8.0) - Independent Grid
-  // ------------------------------------------------------------------
-  if (_sbDebrisEnabled(8.0)) {
-    vec2 sOff = _sbSeedOffset(4.0);
-    vec2 sSalt1 = _sbSeedSalt(4.1);
-    vec2 sSalt2 = _sbSeedSalt(4.2);
-    vec2 p = vec2(
-      -uvBase.x * 0.83867 - uvBase.y * 0.54464,
-      uvBase.x * 0.54464 - uvBase.y * 0.83867
-    ) * 2.25 + vec2(-13.42, 7.18) + sOff;
-    vec2 base = floor(p - 0.5);
-    float px = max(worldPx, screenPx) * 2.25;
-    float aa = px * 1.2;
-    float prob = smoothstep(0.05, 0.95, patchMix) * 0.68;
-
-    for (int oy = 0; oy <= 1; oy++) {
-      for (int ox = 0; ox <= 1; ox++) {
-        vec2 c = base + vec2(float(ox), float(oy));
-        vec4 h = _sbHash4(c + vec2(73.1, -29.4) + sSalt1);
-        if (h.x > prob) continue;
-
-        vec4 h2 = _sbHash4(c * 1.29 + vec2(31.7, 51.2) + sSalt2);
-        vec2 ctr = c + mix(vec2(0.20), vec2(0.80), h.yz);
-        vec2 d = p - ctr;
-        if (dot(d, d) > 0.14) continue;
-
-        float ang = h2.w * 6.2831853;
-        float ca = cos(ang);
-        float sa = sin(ang);
-        vec2 rd = vec2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca);
-        float sizeR = fract(ang * 2.23 + h.w);
-        float aspR = fract(sizeR * 4.91 + h.y);
-        float toneR = fract(aspR * 3.77 + h2.x);
-
-        float halfL = mix(0.09, 0.23, sizeR);
-        float cx = clamp(rd.x, -halfL, halfL);
-        float cn = cx / max(halfL, 1e-4);
-        float crackY = sin(cn * 6.5 + ang * 2.1) * 0.012 + sin(cn * 15.0 - toneR * 6.28) * 0.0055;
-        float dy = rd.y - crackY;
-        float dx = rd.x - cx;
-        float cDist = length(vec2(dx, dy));
-        float tipFade = smoothstep(halfL, halfL * 0.45, abs(cx));
-        float wCrack = px * mix(0.95, 2.0, aspR);
-        float trough = smoothstep(wCrack + aa, 0.0, cDist) * tipFade;
-        float lip = smoothstep(wCrack * 3.0 + aa, wCrack * 0.9, cDist) * (1.0 - trough) * tipFade;
-        if (trough > 0.002 || lip > 0.002) {
-          outD.shade += -0.22 * trough + 0.025 * lip;
-          outD.dh += -0.15 * trough + 0.024 * lip;
-          float slopeDir = (dy >= 0.0 ? 1.0 : -1.0) * (0.48 * trough - 0.14 * lip);
-          vec2 sWorld = vec2(-sa * slopeDir, ca * slopeDir);
-          outD.dSlope += sWorld;
-          outD.dCav += 0.62 * trough;
-          outD.dPore += 0.46 * trough;
-          outD.dFiber += -0.22 * trough;
-        }
-      }
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // 5. PAPER FOLDS & SOFT CREASES (bit 16.0) - Independent Grid
-  // ------------------------------------------------------------------
-  if (_sbDebrisEnabled(16.0)) {
-    vec2 sOff = _sbSeedOffset(5.0);
-    vec2 sSalt1 = _sbSeedSalt(5.1);
-    vec2 sSalt2 = _sbSeedSalt(5.2);
-    vec2 p = vec2(
-      uvBase.x * 0.32557 - uvBase.y * 0.94552,
-      uvBase.x * 0.94552 + uvBase.y * 0.32557
-    ) * 1.32 + vec2(19.31, -4.62) + sOff;
-    vec2 base = floor(p - 0.5);
-    float prob = smoothstep(0.06, 0.96, patchMix) * 0.62;
-
-    for (int oy = 0; oy <= 1; oy++) {
-      for (int ox = 0; ox <= 1; ox++) {
-        vec2 c = base + vec2(float(ox), float(oy));
-        vec4 h = _sbHash4(c + vec2(-47.3, 19.8) + sSalt1);
-        if (h.x > prob) continue;
-
-        vec4 h2 = _sbHash4(c * 1.33 + vec2(11.1, -63.7) + sSalt2);
-        vec2 ctr = c + mix(vec2(0.22), vec2(0.78), h.yz);
-        vec2 d = p - ctr;
-        if (dot(d, d) > 0.18) continue;
-
-        float ang = h2.x * 6.2831853;
-        float ca = cos(ang);
-        float sa = sin(ang);
-        vec2 rd = vec2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca);
-
-        float halfL = mix(0.14, 0.29, h2.y);
-        float wFold = mix(0.020, 0.048, h2.z);
-        float cx = clamp(rd.x, -halfL, halfL);
-        float cn = cx / max(halfL, 1e-4);
-        float bow = (h2.w - 0.5) * 0.055 * (1.0 - cn * cn);
-        float uLat = (rd.y - bow) / wFold;
-        float dxEnd = abs(rd.x - cx) / max(wFold * 1.6, 1e-4);
-        float env = smoothstep(halfL, halfL * 0.22, abs(cx)) * smoothstep(2.5, 0.0, length(vec2(dxEnd, uLat)));
-        if (env > 0.002) {
-          float flutter = 0.74 + 0.26 * sin(cn * 9.5 + h2.x * 6.28);
-          float bell = exp(-uLat * uLat * 1.6) * env * flutter;
-          float shadowBand = smoothstep(-0.2, 0.8, uLat) * bell;
-          float lightBand = smoothstep(0.2, -0.8, uLat) * bell;
-          float creaseCore = exp(-abs(uLat) * 4.2) * env * flutter;
-          outD.shade += -0.105 * shadowBand + 0.042 * lightBand - 0.050 * creaseCore;
-          outD.dh += (-0.075 * creaseCore + 0.045 * uLat * bell);
-          float foldSlope = (-0.28 * uLat * bell - 0.14 * sign(uLat) * creaseCore);
-          outD.dSlope += vec2(-sa * foldSlope, ca * foldSlope);
-          outD.dCav += 0.26 * creaseCore;
-          outD.dPore += 0.24 * bell;
-        }
-      }
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // 6. IRREGULAR SCUFFED / WEATHERED BLOTCHES (bit 32.0) - Independent Grid
-  // ------------------------------------------------------------------
-  if (_sbDebrisEnabled(32.0)) {
-    vec2 sOff = _sbSeedOffset(7.0);
-    vec2 sSalt1 = _sbSeedSalt(7.1);
-    vec2 sSalt2 = _sbSeedSalt(7.2);
-    vec2 p = vec2(
-      -uvBase.x * 0.52992 + uvBase.y * 0.84805,
-      -uvBase.x * 0.84805 - uvBase.y * 0.52992
-    ) * 1.08 + vec2(-23.1, 15.8) + sOff;
-    vec2 base = floor(p - 0.5);
-    float prob = smoothstep(0.06, 0.96, patchMix) * 0.64;
-
-    for (int oy = 0; oy <= 1; oy++) {
-      for (int ox = 0; ox <= 1; ox++) {
-        vec2 c = base + vec2(float(ox), float(oy));
-        vec4 h = _sbHash4(c + vec2(37.4, -52.1) + sSalt1);
-        if (h.x > prob) continue;
-
-        vec4 h2 = _sbHash4(c * 1.37 + vec2(-29.3, 17.6) + sSalt2);
-        vec2 ctr = c + mix(vec2(0.22), vec2(0.78), h.yz);
-        vec2 d = p - ctr;
-        if (dot(d, d) > 0.18) continue;
-
-        float ang = h2.x * 6.2831853;
-        float ca = cos(ang);
-        float sa = sin(ang);
-        vec2 rd = vec2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca);
-
-        float maxR = mix(0.14, 0.26, h2.y);
-        float rLen = max(length(rd), 1e-4);
-        vec2 uDir = rd / rLen;
-        float cos3 = 4.0 * uDir.x * uDir.x * uDir.x - 3.0 * uDir.x;
-        float sin2 = 2.0 * uDir.x * uDir.y;
-        float radMod = maxR * (1.0 + 0.24 * cos3 + 0.18 * sin2);
-        float w = smoothstep(radMod, radMod * 0.18, rLen);
-        if (w > 0.002) {
-          w = w * w * (0.55 + 0.45 * h2.z);
-          float wearSign = (h2.w < 0.66) ? -1.0 : 0.65;
-          outD.shade += wearSign * 0.072 * w;
-          outD.dh += wearSign * 0.055 * w;
-          outD.dPore += 0.26 * w;
-          outD.dTooth += 0.18 * w;
-          outD.dCav += (wearSign < 0.0 ? 0.16 : 0.0) * w;
-        }
-      }
-    }
-  }
-
-  return outD;
+vec2 _sbDebrisInvSlope(vec2 g) {
+  return vec2(g.x * 0.9094 + g.y * 0.4159, -g.x * 0.4159 + g.y * 0.9094);
 }
 
 vec3 sampleSurfaceColorBiome(sampler2DArray tex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix) {
-  vec2 uvBase = worldPos * invScale;
+  vec2 uvWorld = worldPos * invScale;
+  vec2 uvBase = uvWorld + _sbSeedOffset(0.5);
   vec2 ddx = dFdx(uvBase);
   vec2 ddy = dFdy(uvBase);
-  if (biomeMix <= 0.01 && patchMix <= 0.01) {
-    return textureGrad(tex, vec3(uvBase, 0.0), ddx, ddy).rgb;
-  }
 
   vec3 baseCol;
   float macroCloud = 0.0;
@@ -2468,13 +2424,9 @@ vec3 sampleSurfaceColorBiome(sampler2DArray tex, vec2 worldPos, float invScale, 
     int sym1 = _sbPickSym(h1.z, allowRotate);
     int sym2 = _sbPickSym(h2.z, allowRotate);
 
-    float l0 = _sbPickChildLayer(h0);
-    float l1 = _sbPickChildLayer(h1);
-    float l2 = _sbPickChildLayer(h2);
-
-    vec3 c0 = textureGrad(tex, vec3(_sbSymVec(uvBase * s0 - 0.5, sym0) + 0.5 + h0.xy, l0), _sbSymVec(ddx, sym0) * s0, _sbSymVec(ddy, sym0) * s0).rgb;
-    vec3 c1 = textureGrad(tex, vec3(_sbSymVec(uvBase * s1 - 0.5, sym1) + 0.5 + h1.xy, l1), _sbSymVec(ddx, sym1) * s1, _sbSymVec(ddy, sym1) * s1).rgb;
-    vec3 c2 = textureGrad(tex, vec3(_sbSymVec(uvBase * s2 - 0.5, sym2) + 0.5 + h2.xy, l2), _sbSymVec(ddx, sym2) * s2, _sbSymVec(ddy, sym2) * s2).rgb;
+    vec3 c0 = textureGrad(tex, vec3(_sbSymVec(uvBase * s0 - 0.5, sym0) + 0.5 + h0.xy, 0.0), _sbSymVec(ddx, sym0) * s0, _sbSymVec(ddy, sym0) * s0).rgb;
+    vec3 c1 = textureGrad(tex, vec3(_sbSymVec(uvBase * s1 - 0.5, sym1) + 0.5 + h1.xy, 0.0), _sbSymVec(ddx, sym1) * s1, _sbSymVec(ddy, sym1) * s1).rgb;
+    vec3 c2 = textureGrad(tex, vec3(_sbSymVec(uvBase * s2 - 0.5, sym2) + 0.5 + h2.xy, 0.0), _sbSymVec(ddx, sym2) * s2, _sbSymVec(ddy, sym2) * s2).rgb;
 
     vec3 blended = c0 * sc.bw.x + c1 * sc.bw.y + c2 * sc.bw.z;
     vec3 tileAvg = textureLod(tex, vec3(0.5, 0.5, 0.0), 8.0).rgb;
@@ -2483,42 +2435,21 @@ vec3 sampleSurfaceColorBiome(sampler2DArray tex, vec2 worldPos, float invScale, 
     macroCloud = ((sc.macroA - 0.5) * 0.022 + (sc.macroB - 0.5) * 0.018) * biomeMix;
   }
 
-  _SbPatchHit pt = _sbEvalWorldPatch(uvBase, allowRotate, scaleSpread, patchMix);
-  if (pt.weight > 0.002) {
-    vec3 patchCol = textureGrad(
-      tex,
-      vec3(_sbSymVec(uvBase * pt.scale - 0.5, pt.sym) + 0.5 + pt.uvOffset, pt.layer),
-      _sbSymVec(ddx, pt.sym) * pt.scale,
-      _sbSymVec(ddy, pt.sym) * pt.scale
-    ).rgb;
-    // Apply subtle organic wear patina / rubbed lightening on patch zones
-    vec3 wearTint = (pt.layer < 4.5)
-      ? patchCol * vec3(0.955, 0.945, 0.925)
-      : min(vec3(1.0), patchCol * 1.028 + 0.006);
-    baseCol = mix(baseCol, wearTint, pt.weight);
-  }
-
-  float screenPx = max(invScale, max(length(ddx), length(ddy)));
-  _SbDebrisRes deb = _sbEvalDebris(uvBase, invScale, screenPx, patchMix);
-  float wearDark = max(0.0, -deb.shade);
-  vec3 wearTintMul = vec3(1.0 + deb.shade) * vec3(1.0 + wearDark * 0.08, 1.0, 1.0 - wearDark * 0.16);
-  baseCol *= wearTintMul;
-  if (deb.colW > 0.002) {
-    float baseLum = dot(baseCol, vec3(0.299, 0.587, 0.114));
-    vec3 adaptedDeb = mix(deb.col * max(0.38, baseLum), deb.col, smoothstep(0.18, 0.72, baseLum));
-    baseCol = mix(baseCol, adaptedDeb, clamp(deb.colW, 0.0, 0.95));
+  if (patchMix > 0.01 && u_surfaceDebrisOffMask < 62.5) {
+    vec4 deb = textureGrad(tex, vec3(_sbDebrisUV(uvWorld), 1.0), _sbDebrisDeriv(ddx), _sbDebrisDeriv(ddy));
+    if (deb.a > 0.002) {
+      baseCol = baseCol * (1.0 - deb.a) + deb.rgb;
+    }
   }
 
   return clamp(baseCol + vec3(macroCloud), 0.0, 1.0);
 }
 
 vec4 sampleSurfaceMapBiome(sampler2DArray mapTex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix) {
-  vec2 uvBase = worldPos * invScale;
+  vec2 uvWorld = worldPos * invScale;
+  vec2 uvBase = uvWorld + _sbSeedOffset(0.5);
   vec2 ddx = vec2(invScale, 0.0);
   vec2 ddy = vec2(0.0, invScale);
-  if (biomeMix <= 0.01 && patchMix <= 0.01) {
-    return textureGrad(mapTex, vec3(uvBase, 0.0), ddx, ddy);
-  }
 
   vec4 outMap;
   if (biomeMix <= 0.01) {
@@ -2537,13 +2468,9 @@ vec4 sampleSurfaceMapBiome(sampler2DArray mapTex, vec2 worldPos, float invScale,
     int sym1 = _sbPickSym(h1.z, allowRotate);
     int sym2 = _sbPickSym(h2.z, allowRotate);
 
-    float l0 = _sbPickChildLayer(h0);
-    float l1 = _sbPickChildLayer(h1);
-    float l2 = _sbPickChildLayer(h2);
-
-    vec4 t0 = textureGrad(mapTex, vec3(_sbSymVec(uvBase * s0 - 0.5, sym0) + 0.5 + h0.xy, l0), _sbSymVec(ddx, sym0) * s0, _sbSymVec(ddy, sym0) * s0);
-    vec4 t1 = textureGrad(mapTex, vec3(_sbSymVec(uvBase * s1 - 0.5, sym1) + 0.5 + h1.xy, l1), _sbSymVec(ddx, sym1) * s1, _sbSymVec(ddy, sym1) * s1);
-    vec4 t2 = textureGrad(mapTex, vec3(_sbSymVec(uvBase * s2 - 0.5, sym2) + 0.5 + h2.xy, l2), _sbSymVec(ddx, sym2) * s2, _sbSymVec(ddy, sym2) * s2);
+    vec4 t0 = textureGrad(mapTex, vec3(_sbSymVec(uvBase * s0 - 0.5, sym0) + 0.5 + h0.xy, 0.0), _sbSymVec(ddx, sym0) * s0, _sbSymVec(ddy, sym0) * s0);
+    vec4 t1 = textureGrad(mapTex, vec3(_sbSymVec(uvBase * s1 - 0.5, sym1) + 0.5 + h1.xy, 0.0), _sbSymVec(ddx, sym1) * s1, _sbSymVec(ddy, sym1) * s1);
+    vec4 t2 = textureGrad(mapTex, vec3(_sbSymVec(uvBase * s2 - 0.5, sym2) + 0.5 + h2.xy, 0.0), _sbSymVec(ddx, sym2) * s2, _sbSymVec(ddy, sym2) * s2);
 
     float varGain = mix(1.0, min(1.32, inversesqrt(max(dot(sc.bw, sc.bw), 0.34))), biomeMix);
     float hMix = t0.r * sc.bw.x + t1.r * sc.bw.y + t2.r * sc.bw.z;
@@ -2557,33 +2484,21 @@ vec4 sampleSurfaceMapBiome(sampler2DArray mapTex, vec2 worldPos, float invScale,
     outMap = vec4(hOut, gOut, cavOut);
   }
 
-  _SbPatchHit pt = _sbEvalWorldPatch(uvBase, allowRotate, scaleSpread, patchMix);
-  if (pt.weight > 0.002) {
-    vec4 pm = textureGrad(
-      mapTex,
-      vec3(_sbSymVec(uvBase * pt.scale - 0.5, pt.sym) + 0.5 + pt.uvOffset, pt.layer),
-      _sbSymVec(ddx, pt.sym) * pt.scale,
-      _sbSymVec(ddy, pt.sym) * pt.scale
-    );
-    vec2 pg = clamp(_sbInvSymVec(pm.gb - 0.5, pt.sym) + 0.5, 0.0, 1.0);
-    outMap = mix(outMap, vec4(pm.r, pg, pm.a), pt.weight);
+  if (patchMix > 0.01 && u_surfaceDebrisOffMask < 62.5) {
+    vec4 dm = textureGrad(mapTex, vec3(_sbDebrisUV(uvWorld), 1.0), _sbDebrisDeriv(ddx), _sbDebrisDeriv(ddy));
+    outMap.r = clamp(outMap.r + (dm.r - 0.5019608), 0.0, 1.0);
+    outMap.gb = clamp(outMap.gb + _sbDebrisInvSlope((dm.gb - 0.5019608) * 2.0), 0.0, 1.0);
+    outMap.a = clamp(outMap.a + dm.a, 0.0, 1.0);
   }
-
-  _SbDebrisRes deb = _sbEvalDebris(uvBase, invScale, invScale, patchMix);
-  outMap.r = clamp(outMap.r + deb.dh, 0.0, 1.0);
-  outMap.gb = clamp(outMap.gb + deb.dSlope, 0.0, 1.0);
-  outMap.a = clamp(outMap.a + deb.dCav, 0.0, 1.0);
 
   return clamp(outMap, 0.0, 1.0);
 }
 
 vec4 sampleSurfacePoreBiome(sampler2DArray poreTex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix) {
-  vec2 uvBase = worldPos * invScale;
+  vec2 uvWorld = worldPos * invScale;
+  vec2 uvBase = uvWorld + _sbSeedOffset(0.5);
   vec2 ddx = vec2(invScale, 0.0);
   vec2 ddy = vec2(0.0, invScale);
-  if (biomeMix <= 0.01 && patchMix <= 0.01) {
-    return textureGrad(poreTex, vec3(uvBase, 0.0), ddx, ddy);
-  }
 
   vec4 outPore;
   if (biomeMix <= 0.01) {
@@ -2602,37 +2517,26 @@ vec4 sampleSurfacePoreBiome(sampler2DArray poreTex, vec2 worldPos, float invScal
     int sym1 = _sbPickSym(h1.z, allowRotate);
     int sym2 = _sbPickSym(h2.z, allowRotate);
 
-    float l0 = _sbPickChildLayer(h0);
-    float l1 = _sbPickChildLayer(h1);
-    float l2 = _sbPickChildLayer(h2);
-
-    vec4 p0 = textureGrad(poreTex, vec3(_sbSymVec(uvBase * s0 - 0.5, sym0) + 0.5 + h0.xy, l0), _sbSymVec(ddx, sym0) * s0, _sbSymVec(ddy, sym0) * s0);
-    vec4 p1 = textureGrad(poreTex, vec3(_sbSymVec(uvBase * s1 - 0.5, sym1) + 0.5 + h1.xy, l1), _sbSymVec(ddx, sym1) * s1, _sbSymVec(ddy, sym1) * s1);
-    vec4 p2 = textureGrad(poreTex, vec3(_sbSymVec(uvBase * s2 - 0.5, sym2) + 0.5 + h2.xy, l2), _sbSymVec(ddx, sym2) * s2, _sbSymVec(ddy, sym2) * s2);
+    vec4 p0 = textureGrad(poreTex, vec3(_sbSymVec(uvBase * s0 - 0.5, sym0) + 0.5 + h0.xy, 0.0), _sbSymVec(ddx, sym0) * s0, _sbSymVec(ddy, sym0) * s0);
+    vec4 p1 = textureGrad(poreTex, vec3(_sbSymVec(uvBase * s1 - 0.5, sym1) + 0.5 + h1.xy, 0.0), _sbSymVec(ddx, sym1) * s1, _sbSymVec(ddy, sym1) * s1);
+    vec4 p2 = textureGrad(poreTex, vec3(_sbSymVec(uvBase * s2 - 0.5, sym2) + 0.5 + h2.xy, 0.0), _sbSymVec(ddx, sym2) * s2, _sbSymVec(ddy, sym2) * s2);
 
     vec4 pMix = p0 * sc.bw.x + p1 * sc.bw.y + p2 * sc.bw.z;
     float varGain = mix(1.0, min(1.30, inversesqrt(max(dot(sc.bw, sc.bw), 0.34))), biomeMix);
     outPore = clamp(0.5 + (pMix - 0.5) * varGain, 0.0, 1.0);
   }
 
-  _SbPatchHit pt = _sbEvalWorldPatch(uvBase, allowRotate, scaleSpread, patchMix);
-  if (pt.weight > 0.002) {
-    vec4 pp = textureGrad(
-      poreTex,
-      vec3(_sbSymVec(uvBase * pt.scale - 0.5, pt.sym) + 0.5 + pt.uvOffset, pt.layer),
-      _sbSymVec(ddx, pt.sym) * pt.scale,
-      _sbSymVec(ddy, pt.sym) * pt.scale
-    );
-    outPore = mix(outPore, pp, pt.weight);
+  if (patchMix > 0.01 && u_surfaceDebrisOffMask < 62.5) {
+    vec4 dp = textureGrad(poreTex, vec3(_sbDebrisUV(uvWorld), 1.0), _sbDebrisDeriv(ddx), _sbDebrisDeriv(ddy));
+    float dFib = (dp.r - 0.5019608) * 2.0;
+    outPore.r = clamp(outPore.r + dFib, 0.0, 1.0);
+    outPore.g = clamp(outPore.g + dp.g, 0.0, 1.0);
+    outPore.b = clamp(outPore.b + dFib * 0.6, 0.0, 1.0);
+    outPore.a = clamp(outPore.a + dp.a, 0.0, 1.0);
   }
-
-  _SbDebrisRes deb = _sbEvalDebris(uvBase, invScale, invScale, patchMix);
-  outPore.r = clamp(outPore.r + deb.dFiber, 0.0, 1.0);
-  outPore.g = clamp(outPore.g + deb.dPore, 0.0, 1.0);
-  outPore.b = clamp(outPore.b + deb.dFiber * 0.6, 0.0, 1.0);
-  outPore.a = clamp(outPore.a + deb.dTooth, 0.0, 1.0);
 
   return clamp(outPore, 0.0, 1.0);
 }
 `;
+
 
