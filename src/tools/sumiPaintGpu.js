@@ -2893,15 +2893,22 @@ export class GpuSumiSolver {
     const preferRaf = !!opts.preferRaf;
     let sliceStart = performance.now();
     for (let step = 0; step <= 17; step++) {
+      if (preferRaf) {
+        await yieldBrowserSlice(yieldMs, true);
+        if (!this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) {
+          this._restoreDefaultGlState();
+          return false;
+        }
+      }
       if (opts.shouldAbort?.() || gl.isContextLost()) {
         this._restoreDefaultGlState();
         return false;
       }
       this._runPrewarmStep(gl, step, engine);
       opts.onPipelineProgress?.(step + 1, 18);
-      if ((step + 1) % 3 === 0 || (performance.now() - sliceStart) >= 3.5) {
+      if (!preferRaf && ((step + 1) % 3 === 0 || (performance.now() - sliceStart) >= 3.5)) {
         this._restoreDefaultGlState();
-        await yieldBrowserSlice(yieldMs, preferRaf);
+        await yieldBrowserSlice(yieldMs, false);
         if (!this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) return false;
         sliceStart = performance.now();
       }

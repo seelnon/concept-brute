@@ -29,8 +29,9 @@ export function yieldBrowserSlice(ms = 14, preferRaf = false) {
         done = true;
         resolve();
       };
-      requestAnimationFrame(() => setTimeout(finish, 0));
-      setTimeout(finish, Math.max(24, ms * 2));
+      const gapMs = Math.max(6, Math.min(12, ms * 0.5));
+      requestAnimationFrame(() => setTimeout(finish, gapMs));
+      setTimeout(finish, Math.max(180, ms * 12));
     } else {
       setTimeout(resolve, Math.max(1, ms));
     }
@@ -63,11 +64,35 @@ export function startProgramCompile(gl, vsSrc, fsSrc) {
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
   gl.linkProgram(prog);
-  return { prog, vs, fs, polls: 0 };
+  return { prog, vs, fs, polls: 0, phase: 'link' };
 }
 
-export function finalizePendingProgram(gl, pending, label = '') {
+export function finalizePendingProgram(gl, pending, label = '', spec = null) {
   if (!pending || !gl || gl.isContextLost()) return null;
+  if (!pending.vs && spec) {
+    pending.vs = compileShaderRaw(gl, gl.VERTEX_SHADER, spec.vs);
+  }
+  if (!pending.fs && spec) {
+    pending.fs = compileShaderRaw(gl, gl.FRAGMENT_SHADER, spec.fs);
+  }
+  if (!pending.prog) {
+    if (!pending.vs || !pending.fs) {
+      if (pending.vs) gl.deleteShader(pending.vs);
+      if (pending.fs) gl.deleteShader(pending.fs);
+      return null;
+    }
+    const prog = gl.createProgram();
+    if (!prog) {
+      gl.deleteShader(pending.vs);
+      gl.deleteShader(pending.fs);
+      return null;
+    }
+    gl.attachShader(prog, pending.vs);
+    gl.attachShader(prog, pending.fs);
+    gl.linkProgram(prog);
+    pending.prog = prog;
+    pending.phase = 'link';
+  }
   const { prog, vs, fs } = pending;
   const linked = gl.getProgramParameter(prog, gl.LINK_STATUS);
   if (!linked) {
@@ -121,7 +146,7 @@ export function ensureSpecSync(gl, target, spec) {
   if (pendingMap && pendingMap.has(spec.prop)) {
     const pending = pendingMap.get(spec.prop);
     pendingMap.delete(spec.prop);
-    const prog = finalizePendingProgram(gl, pending, spec.label || spec.prop);
+    const prog = finalizePendingProgram(gl, pending, spec.label || spec.prop, spec);
     return attachLinkedProgram(gl, target, spec, prog);
   }
 
@@ -147,6 +172,7 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
   const concurrency = Math.max(1, Math.min(2, opts.concurrency || 1));
   const yieldMs = opts.yieldMs !== undefined ? opts.yieldMs : 14;
   const preferRaf = !!opts.preferRaf;
+  const splitCompile = opts.splitCompile !== undefined ? !!opts.splitCompile : (concurrency === 1 && preferRaf);
   const shouldAbort = opts.shouldAbort || null;
   const onProgress = opts.onProgress || null;
 
@@ -184,6 +210,7 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
     }
 
     // Fill sliding window up to `concurrency`
+    let didHeavyCompile = false;
     while (inFlight.length < concurrency && cursor < todo.length) {
       const spec = todo[cursor++];
       const label = spec.label || spec.prop;
@@ -194,11 +221,21 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
       }
       let pending = target._pendingProgs.get(spec.prop);
       if (!pending) {
-        pending = startProgramCompile(gl, spec.vs, spec.fs);
-        if (!pending) return false;
-        target._pendingProgs.set(spec.prop, pending);
+        if (splitCompile) {
+          const vs = compileShaderRaw(gl, gl.VERTEX_SHADER, spec.vs);
+          if (!vs) return false;
+          pending = { prog: null, vs, fs: null, polls: 0, phase: 'vs' };
+          target._pendingProgs.set(spec.prop, pending);
+          didHeavyCompile = true;
+        } else {
+          pending = startProgramCompile(gl, spec.vs, spec.fs);
+          if (!pending) return false;
+          target._pendingProgs.set(spec.prop, pending);
+          didHeavyCompile = true;
+        }
       }
       inFlight.push({ spec, pending });
+      if (didHeavyCompile && splitCompile) break;
     }
 
     if (inFlight.length === 0) break;
@@ -206,23 +243,26 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
     if (onProgress && inFlight.length > 0) {
       let inFlightFrac = 0;
       for (let i = 0; i < inFlight.length; i++) {
-        inFlightFrac += 0.08 + 0.78 * (1 - Math.exp(-inFlight[i].pending.polls * 0.16));
+        const p = inFlight[i].pending;
+        if (p.phase === 'vs') inFlightFrac += 0.12;
+        else if (p.phase === 'fs') inFlightFrac += 0.30;
+        else inFlightFrac += 0.42 + 0.46 * (1 - Math.exp(-p.polls * 0.16));
       }
       const activeSpec = inFlight[0].spec;
       emitProgress(
-        Math.min(total - 0.02, done + Math.min(inFlight.length * 0.85, inFlightFrac)),
+        Math.min(total - 0.02, done + Math.min(inFlight.length * 0.88, inFlightFrac)),
         activeSpec.label || activeSpec.prop
       );
     }
 
-    // Yield control so browser paint, UI updates, and other tabs run smoothly
+    // Yield control so browser paint, pointer cursor, and interactive canvas respond smoothly
     await yieldBrowserSlice(yieldMs, preferRaf);
 
     if (gl.isContextLost() || shouldAbort?.()) {
       return false;
     }
 
-    // Poll completion status without stalling the GPU/main thread
+    // Advance split stages or poll completion status
     for (let i = inFlight.length - 1; i >= 0; i--) {
       const item = inFlight[i];
       const { spec, pending } = item;
@@ -236,6 +276,25 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
         continue;
       }
 
+      if (pending.phase === 'vs') {
+        const fs = compileShaderRaw(gl, gl.FRAGMENT_SHADER, spec.fs);
+        if (!fs) return false;
+        pending.fs = fs;
+        pending.phase = 'fs';
+        continue;
+      }
+
+      if (pending.phase === 'fs') {
+        const prog = gl.createProgram();
+        if (!prog) return false;
+        gl.attachShader(prog, pending.vs);
+        gl.attachShader(prog, pending.fs);
+        gl.linkProgram(prog);
+        pending.prog = prog;
+        pending.phase = 'link';
+        continue;
+      }
+
       pending.polls++;
       let ready = true;
       if (ext && pending.polls < 120) {
@@ -243,12 +302,17 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
       }
       if (ready) {
         target._pendingProgs.delete(spec.prop);
-        const prog = finalizePendingProgram(gl, pending, label);
+        const prog = finalizePendingProgram(gl, pending, label, spec);
         inFlight.splice(i, 1);
         if (!prog) return false;
         attachLinkedProgram(gl, target, spec, prog);
         done++;
         emitProgress(done, label);
+        // Yield after finalizing a program so synchronous link never chains straight into the next compile
+        if (done < total && splitCompile) {
+          await yieldBrowserSlice(yieldMs, preferRaf);
+          if (gl.isContextLost() || shouldAbort?.()) return false;
+        }
       }
     }
   }

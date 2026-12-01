@@ -3010,6 +3010,11 @@ textarea::-moz-selection,
     display: block;
 }
 
+#loading-preview-canvas {
+    touch-action: none;
+    cursor: crosshair;
+}
+
 #loading-overlay-canvas {
     pointer-events: none;
 }

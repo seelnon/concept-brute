@@ -735,7 +735,9 @@ export async function runPhantomToolsPrewarm(app, {
   onProgress,
   shouldAbort,
   previewCanvas = null,
-  overlayCanvas = null
+  overlayCanvas = null,
+  initialSketchCanvas = null,
+  initialUserCursor = null
 } = {}) {
   const realEngine = app?.engine;
   if (!realEngine || app._isPrewarming) return false;
@@ -760,6 +762,11 @@ export async function runPhantomToolsPrewarm(app, {
   const prevSumiSolverQuality = realEngine.gpuRenderer?.sumiSolver?.solverQuality ?? snapSumi.solverQuality;
 
   const scratchChunk = createDetachedChunk(!!realEngine.gpuRenderer?.supported);
+  if (visualMode && initialSketchCanvas && scratchChunk.ctxs?.[1]) {
+    scratchChunk.ctxs[1].drawImage(initialSketchCanvas, 0, 0, VIEW_W, VIEW_H);
+    scratchChunk.isEmpty[1] = false;
+    if (scratchChunk.gpuDirty) scratchChunk.gpuDirty[1] = true;
+  }
   const gpuProxy = createIsolatedGpuProxy(realEngine.gpuRenderer);
   const scratchEngine = createScratchEngine(realEngine, app, scratchChunk, gpuProxy);
   const bristleTip = createPrewarmBristleTip();
@@ -768,6 +775,9 @@ export async function runPhantomToolsPrewarm(app, {
   const presenter = visualMode
     ? createPreviewPresenter(previewCanvas, overlayCanvas, scratchChunk, realEngine.gpuRenderer)
     : null;
+  if (visualMode && initialSketchCanvas) {
+    presenter?.present('auto');
+  }
 
   const lassoMaskCanvas = document.createElement('canvas');
   lassoMaskCanvas.width = SCRATCH_SIZE;
@@ -775,7 +785,15 @@ export async function runPhantomToolsPrewarm(app, {
   const lassoMaskCtx = lassoMaskCanvas.getContext('2d', { willReadFrequently: true });
 
   // Interactive user doodle support on the loading preview canvas
-  const userCursor = { x: VIEW_W * 0.5, y: VIEW_H * 0.5, inside: false, down: false, lastX: 0, lastY: 0, hueShift: 0 };
+  const userCursor = {
+    x: initialUserCursor?.x ?? VIEW_W * 0.5,
+    y: initialUserCursor?.y ?? VIEW_H * 0.5,
+    inside: !!initialUserCursor?.inside,
+    down: !!initialUserCursor?.down,
+    lastX: initialUserCursor?.lastX ?? VIEW_W * 0.5,
+    lastY: initialUserCursor?.lastY ?? VIEW_H * 0.5,
+    hueShift: initialUserCursor?.hueShift ?? 0
+  };
   let lastOverlayState = {};
   let canInteractivePaint = visualMode;
 
@@ -790,21 +808,31 @@ export async function runPhantomToolsPrewarm(app, {
 
   const paintUserSegment = (x0, y0, x1, y1) => {
     if (!canInteractivePaint || !scratchChunk?.ctxs?.[1]) return;
-    const ctx = scratchChunk.ctxs[1];
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = 7;
     userCursor.hueShift = (userCursor.hueShift + 9) % 360;
-    ctx.strokeStyle = `hsl(${userCursor.hueShift}, 82%, 45%)`;
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
-    ctx.stroke();
-    ctx.restore();
+    const strokeCol = `hsl(${userCursor.hueShift}, 82%, 45%)`;
+
+    const drawSeg = (targetCtx) => {
+      if (!targetCtx) return;
+      targetCtx.save();
+      targetCtx.lineCap = 'round';
+      targetCtx.lineJoin = 'round';
+      targetCtx.lineWidth = 7;
+      targetCtx.strokeStyle = strokeCol;
+      targetCtx.beginPath();
+      targetCtx.moveTo(x0, y0);
+      targetCtx.lineTo(x1, y1);
+      targetCtx.stroke();
+      targetCtx.restore();
+    };
+
+    const ctx = scratchChunk.ctxs[1];
+    drawSeg(ctx);
     scratchChunk.isEmpty[1] = false;
 
-    // If GPU texture is active right now, sync modified subrect directly so GPU tools react to user paint
+    // Paint directly onto previewCtx for zero-latency visual response without gl.readPixels stalls
+    drawSeg(presenter?.previewCtx);
+
+    // Sync modified subrect to GPU texture if active so GPU tools interact with user doodles
     if (scratchChunk.gpuTextures?.[1] && realEngine.gpuRenderer?.supported) {
       const rx0 = Math.max(0, Math.floor(Math.min(x0, x1) - 6));
       const ry0 = Math.max(0, Math.floor(Math.min(y0, y1) - 6));
@@ -814,13 +842,13 @@ export async function runPhantomToolsPrewarm(app, {
       const rh = ry1 - ry0;
       if (rw > 0 && rh > 0) {
         const subImg = ctx.getImageData(rx0, ry0, rw, rh);
+        const gl = realEngine.gpuRenderer.gl;
+        if (gl && !gl.isContextLost()) gl.activeTexture(gl.TEXTURE0);
         realEngine.gpuRenderer.updateChunkTextureSubRegion(scratchChunk, 1, rx0, ry0, rw, rh, subImg);
       }
     } else if (scratchChunk.gpuDirty) {
       scratchChunk.gpuDirty[1] = true;
     }
-
-    presenter?.present('auto');
   };
 
   const onPointerDown = (e) => {
@@ -867,6 +895,9 @@ export async function runPhantomToolsPrewarm(app, {
     previewCanvas.addEventListener('pointerup', onPointerUp);
     previewCanvas.addEventListener('pointercancel', onPointerUp);
     previewCanvas.addEventListener('pointerleave', onPointerLeave);
+    if (userCursor.inside) {
+      presenter?.renderOverlay({ ...lastOverlayState, userCursor });
+    }
   }
 
   const updateOverlay = (state) => {
@@ -1014,9 +1045,10 @@ export async function runPhantomToolsPrewarm(app, {
     scratchEngine.spacingAccumulator = 0;
 
     const baseCompileOpts = {
-      concurrency: 2,
-      yieldMs: 10,
+      concurrency: visualMode ? 1 : 2,
+      yieldMs: visualMode ? 12 : 4,
       preferRaf: visualMode,
+      splitCompile: visualMode,
       shouldAbort: isAborted
     };
     const makeStepCompileOpts = (stepIdx, label, detail, startFrac, endFrac) => {
