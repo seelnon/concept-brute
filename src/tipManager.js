@@ -5,6 +5,7 @@ const TIP_SETTING_KEYS = [
   'smudgeFlowBoost', '_smudgeCalibratedV2', 'smudgePickup', 'smudgeAlpha',
   'brushSharpen', 'wireDensity', 'wireRange', 'wireMinDist',
   'airWetness', 'airStreamFlow', 'airBloom', 'airEdge', 'airGranulation',
+  'airBackrunEnabled', 'airBackrun', 'airGravityDripEnabled', 'airGravityDrip', 'airWaterTension',
   'airTipPour', 'airFollowStroke', 'airTipAngle', 'airTipHardness',
   'airPressureFlow', 'airUseHeightmap', 'airHeightSource',
   'speedHeight', 'speedWater', 'fluidHeightShield',
@@ -66,6 +67,11 @@ export class TipManager {
     t.airBloom = saved.airBloom ?? 50;
     t.airEdge = saved.airEdge ?? 30;
     t.airGranulation = saved.airGranulation ?? 30;
+    t.airBackrunEnabled = saved.airBackrunEnabled ?? false;
+    t.airBackrun = saved.airBackrun ?? 55;
+    t.airGravityDripEnabled = saved.airGravityDripEnabled ?? false;
+    t.airGravityDrip = saved.airGravityDrip ?? 50;
+    t.airWaterTension = saved.airWaterTension ?? 55;
     t.airTipPour = saved.airTipPour ?? 100;
     t.airFollowStroke = saved.airFollowStroke ?? false;
     t.airTipAngle = saved.airTipAngle ?? 0;

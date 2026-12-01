@@ -1895,6 +1895,27 @@ export function setupUI(app) {
     bindAirSlider('adv-air-bloom', 'adv-air-bloom-val', 'airBloom', '%');
     bindAirSlider('adv-air-edge', 'adv-air-edge-val', 'airEdge', '%');
     bindAirSlider('adv-air-granulation', 'adv-air-granulation-val', 'airGranulation', '%');
+    bindAirSlider('adv-air-backrun', 'adv-air-backrun-val', 'airBackrun', '%');
+    bindAirSlider('adv-air-gravity-drip', 'adv-air-gravity-drip-val', 'airGravityDrip', '%');
+    bindAirSlider('adv-air-water-tension', 'adv-air-water-tension-val', 'airWaterTension', '%');
+
+    const bindAirEffectToggle = (chkId, sliderId, settingKey, extraSliderIds = []) => {
+        const chk = document.getElementById(chkId);
+        if (!chk) return;
+        chk.onchange = (e) => {
+            const checked = !!e.target.checked;
+            app.updateActiveSetting(settingKey, checked);
+            const slider = document.getElementById(sliderId);
+            if (slider) slider.style.opacity = checked ? '1' : '0.45';
+            for (let i = 0; i < extraSliderIds.length; i++) {
+                const ex = document.getElementById(extraSliderIds[i]);
+                if (ex) ex.style.opacity = checked ? '1' : '0.45';
+            }
+            syncAirLive();
+        };
+    };
+    bindAirEffectToggle('chk-air-backruns', 'adv-air-backrun', 'airBackrunEnabled');
+    bindAirEffectToggle('chk-air-gravity-drip', 'adv-air-gravity-drip', 'airGravityDripEnabled', ['adv-air-water-tension']);
 
     const applyAirTipPour = (rawVal) => {
         const val = Math.max(0, Math.min(100, Math.round(parseFloat(rawVal) || 0)));

@@ -144,6 +144,17 @@ vec2 encodeVel(vec2 vel, int isFloat, float maxVel) {
   float zeroPt = 127.0 / 255.0;
   return clamp(cv / (2.0 * maxVel) + zeroPt, 0.0, 1.0);
 }
+
+vec3 concentratePigmentCol(vec3 col, float amt) {
+  float a = clamp(amt, 0.0, 1.5);
+  float maxC = max(0.004, max(col.r, max(col.g, col.b)));
+  float minC = min(col.r, min(col.g, col.b));
+  float sat = clamp((maxC - minC) / maxC, 0.0, 1.0);
+  vec3 normC = col / maxC;
+  vec3 absorbed = pow(max(normC, vec3(0.005)), vec3(1.0 + a * 1.9));
+  float peakKeep = maxC * (1.0 - a * mix(0.48, 0.10, smoothstep(0.0, 0.50, sat)));
+  return clamp(absorbed * peakKeep, vec3(0.0), vec3(1.0));
+}
 `;
 
 // Pass 1 (MRT): Inject capsule brush pigment, Beer-Lambert optical glazing, meniscus edge, velocity & water
@@ -386,8 +397,10 @@ void main() {
 
     float waterScale = ((u_hasTip == 1) ? mix(0.24, 1.0, u_tipPour) : 1.0) * (0.35 + 0.65 * toothCatch);
     float tipWaterMass = (u_hasTip == 1) ? mix(maxTipA, max(maxTipA * 0.6, maxTipBump), u_tipPour) : meniscus;
-    float injWater = clamp(tipWaterMass * (0.30 + 0.70 * u_wetness) * (0.50 + 0.50 * u_flow) * waterScale, 0.0, 1.0);
-    if (injWater > water) water = injWater;
+    float baseInjW = clamp(tipWaterMass * (0.24 + 0.56 * u_wetness) * (0.48 + 0.52 * u_flow) * waterScale, 0.0, 0.78);
+    float rewetRoom = 1.0 - 0.65 * smoothstep(0.10, 0.65, prevCov);
+    float accumW = (water > 0.05) ? min(1.0, water + baseInjW * 0.24 * rewetRoom * u_wetness) : baseInjW;
+    water = max(water, max(baseInjW, accumW));
 
     if (u_alphaLock == 1 && pig.a <= 0.004) {
       outPigment = pig;
@@ -414,15 +427,17 @@ void main() {
 
     if (stepA > 0.002) {
       vec3 srcCol = u_color;
-      float rimDark = 1.0 - rimMask * u_edge * 0.11 - u_granulation * 0.055 * (1.0 - tooth);
-      srcCol *= max(0.82, rimDark);
+      float rimConc = clamp(rimMask * u_edge * 0.14 + u_granulation * 0.08 * (1.0 - tooth), 0.0, 0.24);
+      if (rimConc > 0.002) {
+        srcCol = concentratePigmentCol(srcCol, rimConc);
+      }
 
       vec3 mixedCol = srcCol;
       if (pig.a > 0.015) {
         vec3 dstCol = pig.rgb / max(0.001, pig.a);
         float optW = clamp(0.28 + 0.44 * u_wetness, 0.0, 1.0);
         if (u_physicalMix == 1) {
-          vec3 pigMix = mixPaintCol(dstCol, srcCol, 0.55, 1) * 0.94;
+          vec3 pigMix = concentratePigmentCol(mixPaintCol(dstCol, srcCol, 0.55, 1), 0.08);
           mixedCol = mixPaintCol(srcCol, pigMix, optW, 1);
         } else {
           vec3 multCol = dstCol * srcCol;
@@ -580,6 +595,9 @@ uniform float u_streamFlow;
 uniform float u_bloom;
 uniform float u_edge;
 uniform float u_granulation;
+uniform float u_backrun;
+uniform float u_gravityDrip;
+uniform float u_waterTension;
 uniform float u_maxVel;
 uniform float u_dt;
 uniform int u_isFloat;
@@ -616,6 +634,121 @@ bool inSelWorld(vec2 wp) {
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
   if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
   return texture(u_selMask, mUv).a >= 0.5;
+}
+
+// Evaluate discrete least-resistance paper/layer channels (fixed line width, analytical meander slope, threshold & funnel target)
+void evalDripChannels(
+  vec2 wp,
+  float gDrip,
+  float wTension,
+  float tooth,
+  float surfCavity,
+  float surfResist,
+  out float bestWallMask,
+  out float bestSlopeX,
+  out float bestThresh,
+  out float bestSiteRun,
+  out float nearChanX,
+  out float nearChanThresh,
+  out float nearChanDist,
+  out float nearChanHalfW,
+  out float nearChanSiteRun,
+  out float nearChanSlopeX
+) {
+  bestWallMask = 0.0;
+  bestSlopeX = 0.0;
+  bestThresh = 0.5;
+  bestSiteRun = 0.5;
+  nearChanX = wp.x;
+  nearChanThresh = 1.0;
+  nearChanDist = 999.0;
+  nearChanHalfW = 2.4;
+  nearChanSiteRun = 0.5;
+  nearChanSlopeX = 0.0;
+
+  float bestScore = 999.0;
+  float resistBias = surfResist * 0.14 + (tooth - 0.5) * 0.08 - surfCavity * 0.08;
+  float gRelief = (0.5 - gDrip) * 0.14;
+  float tensionCurve = wTension * wTension * 0.45 + wTension * 0.55;
+  float tensionBase = mix(0.20, 1.18, tensionCurve);
+
+  // Tier 1: Primary lowest-resistance paths (~72px spacing — waits for bottom-rim water head to overcome water tension)
+  float W1 = 72.0;
+  float cid1 = floor(wp.x / W1);
+  for (int k = -1; k <= 1; k++) {
+    float id = cid1 + float(k);
+    float baseX = (id + 0.5 + (hash21(vec2(id, 13.7)) - 0.5) * 0.62) * W1;
+    float ph1 = hash21(vec2(id, 73.1)) * 6.28318;
+    float ph2 = hash21(vec2(id, 191.3)) * 6.28318;
+    float y1 = wp.y * 0.0085 + ph1;
+    float y2 = wp.y * 0.023 + ph2;
+    float y3 = wp.y * 0.049 + ph1 * 0.7;
+    float cx = baseX + sin(y1) * 3.6 + sin(y2) * 1.7 + sin(y3) * 0.65;
+    float sl = cos(y1) * (3.6 * 0.0085) + cos(y2) * (1.7 * 0.023) + cos(y3) * (0.65 * 0.049);
+    float halfW = mix(1.75, 2.95, hash21(vec2(id, 47.3))) * (0.86 + 0.22 * gDrip) + sin(wp.y * 0.037 + ph2) * 0.22;
+    float chanVar = mix(-0.06, 0.14, hash21(vec2(id, 91.1)));
+    float thresh = clamp(tensionBase + chanVar + gRelief + resistBias, 0.14, 1.42);
+    float siteRun = mix(0.30, 1.0, hash21(vec2(id, 311.9)));
+    float dPx = abs(wp.x - cx);
+    float wm = smoothstep(halfW + 1.20, max(0.25, halfW - 1.05), dPx);
+    if (wm > bestWallMask) {
+      bestWallMask = wm;
+      bestSlopeX = sl;
+      bestThresh = thresh;
+      bestSiteRun = siteRun;
+    }
+    if (dPx < 28.0) {
+      float sc = thresh + dPx * 0.006;
+      if (sc < bestScore) {
+        bestScore = sc;
+        nearChanX = cx;
+        nearChanThresh = thresh;
+        nearChanDist = dPx;
+        nearChanHalfW = halfW;
+        nearChanSiteRun = siteRun;
+        nearChanSlopeX = sl;
+      }
+    }
+  }
+
+  // Tier 2: Secondary overflow paths (~42px spacing — only break when primary drains congest & water tension fails)
+  float W2 = 42.0;
+  float cid2 = floor((wp.x + 11.7) / W2);
+  for (int k = -1; k <= 1; k++) {
+    float id = cid2 + float(k);
+    float baseX = (id + 0.5 + (hash21(vec2(id, 203.9)) - 0.5) * 0.60) * W2 - 11.7;
+    float ph1 = hash21(vec2(id, 251.1)) * 6.28318;
+    float ph2 = hash21(vec2(id, 389.7)) * 6.28318;
+    float y1 = wp.y * 0.010 + ph1;
+    float y2 = wp.y * 0.027 + ph2;
+    float y3 = wp.y * 0.055 + ph2 * 0.6;
+    float cx = baseX + sin(y1) * 2.8 + sin(y2) * 1.3 + sin(y3) * 0.55;
+    float sl = cos(y1) * (2.8 * 0.010) + cos(y2) * (1.3 * 0.027) + cos(y3) * (0.55 * 0.055);
+    float halfW = mix(1.35, 2.25, hash21(vec2(id, 317.5))) * (0.86 + 0.18 * gDrip) + sin(wp.y * 0.043 + ph1) * 0.18;
+    float chanVar2 = mix(-0.04, 0.12, hash21(vec2(id, 419.2)));
+    float thresh = clamp(tensionBase + 0.14 + chanVar2 + gRelief + resistBias, 0.22, 1.52);
+    float siteRun = mix(0.20, 0.88, hash21(vec2(id, 509.3)));
+    float dPx = abs(wp.x - cx);
+    float wm = smoothstep(halfW + 1.10, max(0.25, halfW - 1.00), dPx);
+    if (wm > bestWallMask) {
+      bestWallMask = wm;
+      bestSlopeX = sl;
+      bestThresh = thresh;
+      bestSiteRun = siteRun;
+    }
+    if (dPx < 28.0) {
+      float sc = thresh + dPx * 0.006;
+      if (sc < bestScore) {
+        bestScore = sc;
+        nearChanX = cx;
+        nearChanThresh = thresh;
+        nearChanDist = dPx;
+        nearChanHalfW = halfW;
+        nearChanSiteRun = siteRun;
+        nearChanSlopeX = sl;
+      }
+    }
+  }
 }
 
 void main() {
@@ -663,13 +796,28 @@ void main() {
   bool inAdvVel = inSelWorld(u_simOrigin + advVelUv * 1024.0);
   vec2 velNext = (inAdvVel ? decodeVel(texture(u_vel, advVelUv), u_isFloat, u_maxVel) : vel) * damp;
 
-  float wL = inL ? texture(u_vel, uvL).z : 0.0;
-  float wR = inR ? texture(u_vel, uvR).z : 0.0;
-  float wT = inT ? texture(u_vel, uvT).z : 0.0;
-  float wB = inB ? texture(u_vel, uvB).z : 0.0;
+  vec4 vL_tex = inL ? texture(u_vel, uvL) : vec4(0.0);
+  vec4 vR_tex = inR ? texture(u_vel, uvR) : vec4(0.0);
+  vec4 vT_tex = inT ? texture(u_vel, uvT) : vec4(0.0);
+  vec4 vB_tex = inB ? texture(u_vel, uvB) : vec4(0.0);
+  float wL = vL_tex.z;
+  float wR = vR_tex.z;
+  float wT = vT_tex.z;
+  float wB = vB_tex.z;
   float maxNbW = max(water, max(max(wL, wR), max(wT, wB)));
+  float maxCheckW = maxNbW;
+  vec2 dripUv1 = clamp(v_uv - vec2(0.0, u_texel.y * 2.0), u_uvClamp.xy, u_uvClamp.zw);
+  vec2 dripUv2 = clamp(v_uv - vec2(0.0, u_texel.y * 4.0), u_uvClamp.xy, u_uvClamp.zw);
+  vec2 dripUvL3 = clamp(v_uv - vec2(u_texel.x * 3.0, 0.0), u_uvClamp.xy, u_uvClamp.zw);
+  vec2 dripUvR3 = clamp(v_uv + vec2(u_texel.x * 3.0, 0.0), u_uvClamp.xy, u_uvClamp.zw);
+  if (u_gravityDrip > 0.01) {
+    if (inSelWorld(u_simOrigin + dripUv1 * 1024.0)) maxCheckW = max(maxCheckW, texture(u_vel, dripUv1).z);
+    if (inSelWorld(u_simOrigin + dripUv2 * 1024.0)) maxCheckW = max(maxCheckW, texture(u_vel, dripUv2).z);
+    if (inSelWorld(u_simOrigin + dripUvL3 * 1024.0)) maxCheckW = max(maxCheckW, texture(u_vel, dripUvL3).z);
+    if (inSelWorld(u_simOrigin + dripUvR3 * 1024.0)) maxCheckW = max(maxCheckW, texture(u_vel, dripUvR3).z);
+  }
 
-  if (maxNbW <= 0.015) {
+  if (maxCheckW <= 0.015) {
     outPigment = pigC;
     outVel = vec4(encodeVel(velNext, u_isFloat, u_maxVel), 0.0, strokeCov);
     return;
@@ -714,17 +862,203 @@ void main() {
       velNext = clamp(velNext + grainForce * u_dt, vec2(-u_maxVel), vec2(u_maxVel));
     }
   }
+
+  // Pre-evaluate discrete drip channels & wide smooth paper-wall confinement below the wash.
+  // Inside the wet wash footprint (where water continues below), water settles uniformly and is unaware of channels.
+  float chWallMask = 0.0;
+  float chSlopeX = 0.0;
+  float chThresh = 0.5;
+  float chSiteRun = 0.5;
+  float nearChanX = worldPos.x;
+  float nearChanThresh = 1.0;
+  float nearChanDist = 999.0;
+  float nearChanHalfW = 2.4;
+  float nearChanSiteRun = 0.5;
+  float nearChanSlopeX = 0.0;
+  float effChannelMask = 0.0;
+  float isBeadZone = 0.0;
+  float teardropZone = 0.0;
+  float slowOrStopped = 0.0;
+  float paperResist = 0.22;
+  float inDripLine = 0.0;
+  float dryFlankBarrier = 0.0;
+  vec2 dn3Uv = clamp(v_uv + vec2(0.0, u_texel.y * 3.0), u_uvClamp.xy, u_uvClamp.zw);
+  vec2 dn6Uv = clamp(v_uv + vec2(0.0, u_texel.y * 6.0), u_uvClamp.xy, u_uvClamp.zw);
+  float wDn3 = inSelWorld(u_simOrigin + dn3Uv * 1024.0) ? texture(u_vel, dn3Uv).z : 0.0;
+  float wDn6 = inSelWorld(u_simOrigin + dn6Uv * 1024.0) ? texture(u_vel, dn6Uv).z : 0.0;
+  float inWashFootprint = smoothstep(0.012, 0.07, strokeCov);
+  float outsideWash = 1.0 - inWashFootprint;
+  float dryBelow = smoothstep(0.14, 0.03, min(wB, min(wDn3, wDn6)));
+
+  float nearChanW = 0.0;
+  float nearChanVelY = 0.0;
+  float nearChanDnW = 0.0;
+  float nearChanDnVelY = 0.0;
+  float nearChanUp3W = 0.0;
+  float nearChanUp3VelY = 0.0;
+  float nearChanUp6W = 0.0;
+  float nearChanBroken = 0.0;
+  float nearChanDomeW = 0.0;
+  float distFromBottom = 20.0;
+  float teardropEffHalfW = 2.4;
+  if (u_gravityDrip > 0.01) {
+    evalDripChannels(
+      worldPos, u_gravityDrip, u_waterTension, tooth, surfCavity, (u_hasSurface == 1) ? u_surfResist : 0.0,
+      chWallMask, chSlopeX, chThresh, chSiteRun,
+      nearChanX, nearChanThresh, nearChanDist, nearChanHalfW, nearChanSiteRun, nearChanSlopeX
+    );
+    effChannelMask = chWallMask;
+    teardropEffHalfW = nearChanHalfW;
+    float chanTooth = samplePaperTooth(vec2(nearChanX, worldPos.y));
+    paperResist = clamp(
+      0.24 + (1.0 - u_gravityDrip) * 0.12 +
+      ((u_hasSurface == 1) ? (u_surfResist * 0.12 + u_surfAbsorb * 0.07) : 0.0) +
+      (1.0 - nearChanSiteRun) * 0.10 + (chanTooth - 0.5) * 0.04,
+      0.20, 0.54
+    );
+
+    if (nearChanDist < 28.0) {
+      vec2 nearChanUv = clamp(v_uv + vec2(nearChanX - worldPos.x, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+      vec2 nearChanDnUv = clamp(nearChanUv + vec2(nearChanSlopeX * 3.0, 3.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+      vec2 nearChanUp3Uv = clamp(nearChanUv - vec2(nearChanSlopeX * 3.0, 3.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+      vec2 nearChanUp6Uv = clamp(nearChanUv - vec2(nearChanSlopeX * 6.0, 6.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+      vec2 nearChanL4Uv = clamp(nearChanUv - vec2(4.0, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+      vec2 nearChanR4Uv = clamp(nearChanUv + vec2(4.0, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+
+      vec4 nearChanTex = inSelWorld(u_simOrigin + nearChanUv * 1024.0) ? texture(u_vel, nearChanUv) : vec4(0.0);
+      vec4 nearChanDnTex = inSelWorld(u_simOrigin + nearChanDnUv * 1024.0) ? texture(u_vel, nearChanDnUv) : vec4(0.0);
+      vec4 nearChanUp3Tex = inSelWorld(u_simOrigin + nearChanUp3Uv * 1024.0) ? texture(u_vel, nearChanUp3Uv) : vec4(0.0);
+      nearChanW = nearChanTex.z;
+      nearChanVelY = max(0.0, decodeVel(nearChanTex, u_isFloat, u_maxVel).y);
+      nearChanDnW = nearChanDnTex.z;
+      nearChanDnVelY = max(0.0, decodeVel(nearChanDnTex, u_isFloat, u_maxVel).y);
+      nearChanUp3W = nearChanUp3Tex.z;
+      nearChanUp3VelY = max(0.0, decodeVel(nearChanUp3Tex, u_isFloat, u_maxVel).y);
+      nearChanUp6W = inSelWorld(u_simOrigin + nearChanUp6Uv * 1024.0) ? texture(u_vel, nearChanUp6Uv).z : 0.0;
+      vec2 nearChanUp14Uv = clamp(nearChanUv - vec2(nearChanSlopeX * 14.0, 14.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+      vec2 nearChanUp24Uv = clamp(nearChanUv - vec2(nearChanSlopeX * 24.0, 24.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+      float nearChanUp14W = inSelWorld(u_simOrigin + nearChanUp14Uv * 1024.0) ? texture(u_vel, nearChanUp14Uv).z : 0.0;
+      float nearChanUp24W = inSelWorld(u_simOrigin + nearChanUp24Uv * 1024.0) ? texture(u_vel, nearChanUp24Uv).z : 0.0;
+      float nearChanL4W = inSelWorld(u_simOrigin + nearChanL4Uv * 1024.0) ? texture(u_vel, nearChanL4Uv).z : nearChanW;
+      float nearChanR4W = inSelWorld(u_simOrigin + nearChanR4Uv * 1024.0) ? texture(u_vel, nearChanR4Uv).z : nearChanW;
+      nearChanDomeW = (nearChanW + nearChanL4W + nearChanR4W) / 3.0;
+
+      float chanColDepth = 0.25 * (
+        smoothstep(0.18, 0.82, nearChanUp3W) +
+        smoothstep(0.18, 0.82, nearChanUp6W) +
+        smoothstep(0.18, 0.82, nearChanUp14W) +
+        smoothstep(0.18, 0.82, nearChanUp24W)
+      );
+      float chanPoolW = mix(nearChanW, min(nearChanW, nearChanDomeW + 0.05), 0.40 * u_waterTension);
+      float nearChanHead = chanPoolW * 0.72 + chanColDepth * 0.40 + smoothstep(0.84, 1.0, chanPoolW) * 0.16;
+
+      float snapH = mix(0.055, 0.015, u_waterTension);
+      float breachMouth = smoothstep(nearChanThresh - snapH, nearChanThresh + snapH * 1.3, nearChanHead);
+      nearChanBroken = clamp(max(
+        breachMouth * 0.90,
+        max(smoothstep(0.08, 0.20, nearChanDnW), smoothstep(0.32, 0.70, nearChanDnVelY) * smoothstep(0.06, 0.16, nearChanDnW))
+      ), 0.0, 1.0);
+
+      // Continuous downward scan along centerline gives true distance to drip tip (for rounded teardrop arc, never square slab)
+      float wetBelow = 0.0;
+      if (max(nearChanW, nearChanUp3W) > 0.04 && outsideWash > 0.06) {
+        for (int dy = 1; dy <= 14; dy++) {
+          vec2 dUv = clamp(nearChanUv + vec2(nearChanSlopeX * float(dy), float(dy)) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+          float dw = inSelWorld(u_simOrigin + dUv * 1024.0) ? texture(u_vel, dUv).z : 0.0;
+          wetBelow += smoothstep(0.04, 0.16, dw);
+        }
+      } else {
+        wetBelow = 14.0;
+      }
+      distFromBottom = wetBelow + smoothstep(0.04, 0.16, nearChanW) * 0.5;
+
+      float chanSupply = max(nearChanW, max(nearChanUp3W, nearChanUp6W * 0.96));
+      float chanHeadV = max(nearChanVelY, nearChanUp3VelY);
+      float chanDrive = chanSupply + clamp(chanHeadV * 0.09, 0.0, 0.12) + u_gravityDrip * 0.06;
+      float frontPresence = smoothstep(0.05, 0.16, max(nearChanW, nearChanUp3W));
+      teardropZone = clamp(outsideWash * frontPresence * smoothstep(14.5, 2.0, distFromBottom), 0.0, 1.0);
+
+      float slowingAtTip = smoothstep(paperResist + 0.20, paperResist - 0.02, chanDrive) * smoothstep(paperResist - 0.12, paperResist + 0.02, chanDrive);
+      float stalledFront = smoothstep(0.58, 0.08, chanHeadV) * frontPresence;
+      slowOrStopped = clamp(max(slowingAtTip, 0.65 * stalledFront), 0.0, 1.0);
+      isBeadZone = clamp(teardropZone * (0.42 + 0.58 * slowOrStopped), 0.0, 1.0);
+
+      // True teardrop radius profile: rounded semicircular nose (∪) swelling into belly then tapering smoothly into stem
+      float rStem = nearChanHalfW;
+      float rBulb = rStem * mix(1.16, 1.62, slowOrStopped);
+      float capHalfW = rBulb;
+      if (distFromBottom < rBulb) {
+        float dyCirc = max(0.0, rBulb - (distFromBottom + 0.22));
+        capHalfW = sqrt(max(0.16, rBulb * rBulb - dyCirc * dyCirc));
+      } else {
+        capHalfW = mix(rBulb, rStem, smoothstep(rBulb, 13.5, distFromBottom));
+      }
+      teardropEffHalfW = mix(rStem, capHalfW, outsideWash * frontPresence);
+      float beadMask = smoothstep(teardropEffHalfW + 0.85, max(0.15, teardropEffHalfW - 0.65), nearChanDist);
+      float headBlend = smoothstep(14.5, 2.0, distFromBottom) * outsideWash * frontPresence;
+      if (headBlend > 0.02) {
+        effChannelMask = mix(chWallMask, beadMask, headBlend);
+        if (effChannelMask > chWallMask) {
+          chSlopeX = nearChanSlopeX;
+          chSiteRun = nearChanSiteRun;
+          chThresh = nearChanThresh;
+        }
+      }
+    }
+
+    float vLy = inL ? max(0.0, decodeVel(vL_tex, u_isFloat, u_maxVel).y) : 0.0;
+    float vRy = inR ? max(0.0, decodeVel(vR_tex, u_isFloat, u_maxVel).y) : 0.0;
+    float vTy = inT ? max(0.0, decodeVel(vT_tex, u_isFloat, u_maxVel).y) : 0.0;
+    float runningDripCol = max(
+      smoothstep(0.22, 0.54, max(vel.y, max(vTy, nearChanVelY))) * smoothstep(0.04, 0.14, max(water, max(wT, nearChanW))),
+      teardropZone * 0.90
+    );
+    if (effChannelMask > 0.02 && outsideWash > 0.15 && runningDripCol > 0.05) {
+      inDripLine = effChannelMask * outsideWash * runningDripCol;
+      velNext.x = mix(velNext.x, max(velNext.y, 0.0) * chSlopeX, 0.88 * inDripLine);
+    }
+
+    // Wide smooth dry-paper barrier hugs the curved teardrop silhouette so meniscus stays crisp
+    float adjFast = max(
+      smoothstep(0.24, 0.54, vLy) * smoothstep(0.04, 0.14, wL),
+      smoothstep(0.24, 0.54, vRy) * smoothstep(0.04, 0.14, wR)
+    );
+    float flankOuterR = teardropEffHalfW + 6.5;
+    float flankInnerR = teardropEffHalfW + 0.65;
+    float flankZone = smoothstep(0.16, 0.01, effChannelMask) * smoothstep(flankOuterR, flankInnerR, nearChanDist);
+    float dryMargin = smoothstep(0.16, 0.04, water) * outsideWash;
+    float tipPerimeterLock = max(nearChanBroken, max(adjFast, teardropZone * smoothstep(0.14, 0.01, effChannelMask)));
+    dryFlankBarrier = clamp(flankZone * tipPerimeterLock * dryMargin, 0.0, 1.0);
+    if (dryFlankBarrier > 0.05) {
+      velNext.x *= (1.0 - dryFlankBarrier);
+      vel.x *= (1.0 - dryFlankBarrier);
+    }
+  }
+  float dripWallSuppress = clamp(max(inDripLine * 0.86, max(dryFlankBarrier * 0.98, teardropZone * 0.84)), 0.0, 0.98);
+
   float mob = smoothstep(0.015, 0.40, maxNbW) * (0.20 + 0.80 * u_wetness) * ((u_hasSurface == 1) ? mix(0.75, 1.32, u_surfSlip) : 1.0);
 
   float spd = length(vel);
-  float advScale = min(3.5, (0.35 + 0.95 * u_streamFlow) * mob * u_dt);
-  vec2 backUv = clamp(v_uv - vel * u_texel * advScale, u_uvClamp.xy, u_uvClamp.zw);
+  float advScale = min(3.2, (0.35 + 0.95 * u_streamFlow) * mob * u_dt);
+  vec2 advVel = (inDripLine > 0.15 || dryFlankBarrier > 0.15) ? vec2(vel.y * chSlopeX * inDripLine, vel.y) : vel;
+  vec2 backUv = clamp(v_uv - advVel * u_texel * advScale, u_uvClamp.xy, u_uvClamp.zw);
   bool inBack = inSelWorld(u_simOrigin + backUv * 1024.0);
   vec4 pigAdv = inBack ? texture(u_pigment, backUv) : pigC;
   float waterAdv = inBack ? texture(u_vel, backUv).z : water;
 
-  float streamMix = clamp(spd * 0.34 * advScale, 0.0, 0.42);
-  vec4 pigOut = mixPremulPaint(pigC, pigAdv, streamMix, u_physicalMix);
+  float streamMix = clamp(spd * 0.34 * advScale, 0.0, 0.42) * (1.0 - dryFlankBarrier * 0.96);
+  vec4 pigOut = pigC;
+  if (pigAdv.a > 0.004 && streamMix > 0.002) {
+    vec4 advBlend = mixPremulPaint(pigC, pigAdv, streamMix, u_physicalMix);
+    if (pigC.a > 0.01 && advBlend.a < pigC.a) {
+      float keepA = max(pigC.a * 0.992, advBlend.a);
+      if (advBlend.a > 0.002) {
+        advBlend.rgb = clamp(advBlend.rgb * (keepA / advBlend.a), 0.0, keepA);
+      }
+      advBlend.a = keepA;
+    }
+    pigOut = advBlend;
+  }
   float waterOut = mix(water, waterAdv, streamMix);
 
   vec4 pL_c = inL ? texture(u_pigment, uvL) : pigOut;
@@ -732,42 +1066,459 @@ void main() {
   vec4 pT_c = inT ? texture(u_pigment, uvT) : pigOut;
   vec4 pB_c = inB ? texture(u_pigment, uvB) : pigOut;
 
+  // Left/right paper wall resistance blocks horizontal capillary leak out of narrow drip lines
+  float allowHorizWick = 1.0 - dripWallSuppress;
   float bestW = water;
   vec4 bestPig = pigOut;
-  if (inL && wL > bestW) { bestW = wL; bestPig = pL_c; }
-  if (inR && wR > bestW) { bestW = wR; bestPig = pR_c; }
-  if (inT && wT > bestW) { bestW = wT; bestPig = pT_c; }
-  if (inB && wB > bestW) { bestW = wB; bestPig = pB_c; }
+  if (allowHorizWick > 0.12 && inL && wL > bestW && pL_c.a > 0.004) { bestW = wL; bestPig = pL_c; }
+  if (allowHorizWick > 0.12 && inR && wR > bestW && pR_c.a > 0.004) { bestW = wR; bestPig = pR_c; }
+  if (inT && wT > bestW && pT_c.a > 0.004) { bestW = wT; bestPig = pT_c; }
+  if (inB && wB > bestW && pB_c.a > 0.004) { bestW = wB; bestPig = pB_c; }
 
   float poreOpen = (u_hasSurface == 1) ? mix(0.55, 1.25, u_surfAbsorb) * (0.75 + 0.65 * surfCavity + 0.35 * u_surfChannel) : 1.0;
   float channelOpen = smoothstep(0.22, 0.88, tooth + u_bloom * 0.32 - 0.15) * clamp(poreOpen, 0.25, 1.35);
   float grainDiff = 1.0 - (u_granulation + ((u_hasSurface == 1) ? u_surfResist * 0.25 : 0.0)) * 0.28 * (1.0 - tooth);
-  float wickAmt = clamp(u_bloom * 0.22 * mob * channelOpen * grainDiff * u_dt * max(0.0, (bestW - water) * 2.5 + 0.25), 0.0, 0.26);
-  if (wickAmt > 0.002 && bestPig.a > pigOut.a) {
-    pigOut = mixPremulPaint(pigOut, bestPig, wickAmt, u_physicalMix);
-    waterOut = mix(waterOut, bestW, wickAmt * 0.85);
+  float wickBase = clamp(u_bloom * 0.22 * mob * channelOpen * grainDiff * u_dt, 0.0, 0.24) * (1.0 - dripWallSuppress);
+  float wickAmt = wickBase * max(0.0, (bestW - water) * 2.2 + 0.20);
+  if (wickAmt > 0.002 && bestW > 0.04 && bestPig.a > 0.004) {
+    if (bestPig.a >= pigOut.a * 0.85) {
+      vec4 wMix = mixPremulPaint(pigOut, bestPig, wickAmt, u_physicalMix);
+      if (pigOut.a > 0.01 && wMix.a < pigOut.a) {
+        float keepA = max(pigOut.a * 0.992, wMix.a);
+        if (wMix.a > 0.002) wMix.rgb = clamp(wMix.rgb * (keepA / wMix.a), 0.0, keepA);
+        wMix.a = keepA;
+      }
+      pigOut = wMix;
+      waterOut = mix(waterOut, bestW, wickAmt * 0.85);
+    } else if (pigOut.a > 0.01 && bestW > water + 0.04) {
+      float edgeSoften = wickAmt * 0.50;
+      vec4 wMix = mixPremulPaint(pigOut, bestPig, edgeSoften, u_physicalMix);
+      float keepA = max(pigOut.a * 0.99, wMix.a);
+      if (wMix.a > 0.002) wMix.rgb = clamp(wMix.rgb * (keepA / wMix.a), 0.0, keepA);
+      wMix.a = keepA;
+      pigOut = wMix;
+      waterOut = mix(waterOut, bestW, wickAmt * 0.68);
+    }
+  }
+
+  // Wet-to-wet contact mixing: wherever neighboring pixels share live water, blend contacted pigments without losing richness
+  float maxShareW = max(
+    allowHorizWick * min(waterOut, inL ? wL : 0.0),
+    max(allowHorizWick * min(waterOut, inR ? wR : 0.0), max(min(waterOut, inT ? wT : 0.0), min(waterOut, inB ? wB : 0.0)))
+  );
+  if (maxShareW > 0.05 && dryFlankBarrier < 0.4) {
+    float wetMixW = 0.0;
+    vec4 wetNbSum = vec4(0.0);
+    if (allowHorizWick > 0.12 && inL && wL > 0.04 && pL_c.a > 0.003) { float ww = min(waterOut, wL) * allowHorizWick; wetNbSum += pL_c * ww; wetMixW += ww; }
+    if (allowHorizWick > 0.12 && inR && wR > 0.04 && pR_c.a > 0.003) { float ww = min(waterOut, wR) * allowHorizWick; wetNbSum += pR_c * ww; wetMixW += ww; }
+    if (inT && wT > 0.04 && pT_c.a > 0.003) { float ww = min(waterOut, wT); wetNbSum += pT_c * ww; wetMixW += ww; }
+    if (inB && wB > 0.04 && pB_c.a > 0.003) { float ww = min(waterOut, wB); wetNbSum += pB_c * ww; wetMixW += ww; }
+    if (wetMixW > 0.005) {
+      vec4 wetNbAvg = wetNbSum / wetMixW;
+      float contactBlend = clamp((0.06 + 0.14 * u_wetness + 0.10 * u_bloom) * smoothstep(0.05, 0.50, maxShareW) * u_dt, 0.0, 0.22);
+      vec4 cMix = mixPremulPaint(pigOut, wetNbAvg, contactBlend, u_physicalMix);
+      if (pigOut.a > 0.01 && cMix.a < pigOut.a) {
+        float keepA = max(pigOut.a * 0.992, cMix.a);
+        if (cMix.a > 0.002) cMix.rgb = clamp(cMix.rgb * (keepA / cMix.a), 0.0, keepA);
+        cMix.a = keepA;
+      }
+      pigOut = cMix;
+    }
   }
 
   float wL_edge = inL ? wL : water;
   float wR_edge = inR ? wR : water;
   float wT_edge = inT ? wT : water;
   float wB_edge = inB ? wB : water;
-  float gradW = length(vec2(wR_edge - wL_edge, wB_edge - wT_edge));
-  if (u_edge > 0.02 && gradW > 0.08 && pigOut.a > 0.02) {
+  float gradW = length(vec2((wR_edge - wL_edge) * allowHorizWick, wB_edge - wT_edge));
+  if (u_edge > 0.02 && gradW > 0.08 && pigOut.a > 0.02 && dryFlankBarrier < 0.25) {
     float rimStr = clamp(gradW * 0.12 * u_edge * mob * u_dt, 0.0, 0.024);
-    float newA = clamp(pigOut.a + rimStr * 0.22 * (1.0 - pigOut.a), 0.0, 1.0);
-    float colShade = 1.0 - rimStr * 0.08;
-    float ratio = (pigOut.a > 0.001) ? (newA / pigOut.a) : 1.0;
-    pigOut.rgb = clamp(pigOut.rgb * ratio * colShade, 0.0, 1.0);
-    pigOut.a = newA;
+    float dA = rimStr * 0.24 * (1.0 - pigOut.a);
+    if (dA > 0.0003) {
+      float newA = clamp(pigOut.a + dA, 0.0, 1.0);
+      vec3 straight = clamp(pigOut.rgb / max(0.001, pigOut.a), 0.0, 1.0);
+      vec3 richCol = concentratePigmentCol(straight, dA * 0.35);
+      pigOut.rgb = clamp(richCol * newA, 0.0, newA);
+      pigOut.a = newA;
+    }
+  }
+
+  // Backruns (Cauliflowers): strictly suppressed on drip walls/flanks so drips stay crisp without cauliflower halos
+  if (u_backrun > 0.01 && maxNbW > 0.06 && dripWallSuppress < 0.25 && inDripLine < 0.15) {
+    float brMask = 1.0 - max(dripWallSuppress, inDripLine);
+    vec2 brOffX = vec2(u_texel.x * 2.5, 0.0);
+    vec2 brOffY = vec2(0.0, u_texel.y * 2.5);
+    vec2 brUvL = clamp(v_uv - brOffX, u_uvClamp.xy, u_uvClamp.zw);
+    vec2 brUvR = clamp(v_uv + brOffX, u_uvClamp.xy, u_uvClamp.zw);
+    vec2 brUvT = clamp(v_uv - brOffY, u_uvClamp.xy, u_uvClamp.zw);
+    vec2 brUvB = clamp(v_uv + brOffY, u_uvClamp.xy, u_uvClamp.zw);
+    float wL2 = inSelWorld(u_simOrigin + brUvL * 1024.0) ? texture(u_vel, brUvL).z : waterOut;
+    float wR2 = inSelWorld(u_simOrigin + brUvR * 1024.0) ? texture(u_vel, brUvR).z : waterOut;
+    float wT2 = inSelWorld(u_simOrigin + brUvT * 1024.0) ? texture(u_vel, brUvT).z : waterOut;
+    float wB2 = inSelWorld(u_simOrigin + brUvB * 1024.0) ? texture(u_vel, brUvB).z : waterOut;
+    vec2 broadWGrad = vec2(wR2 - wL2, wB2 - wT2);
+    float broadLen = length(broadWGrad);
+
+    vec2 cfCurl = sampleCurl(worldPos, 1.35, 0.038);
+    float cfN1 = valueNoise(worldPos * 0.062 + cfCurl * 1.10);
+    float cfN2 = valueNoise(worldPos * 0.18 - cfCurl * 0.80 + vec2(11.4, 27.9));
+    float cfLobe = smoothstep(0.24, 0.85, cfN1 * 0.56 + cfN2 * 0.30 + tooth * 0.14 - surfCavity * 0.08);
+    float cfRimMask = smoothstep(0.32, 0.64, cfN1 * 0.65 + cfN2 * 0.35);
+    float wetMob = (0.18 + 0.82 * u_wetness) * smoothstep(0.05, 0.42, maxNbW);
+
+    if (broadLen > 0.015) {
+      vec2 pushDir = -broadWGrad / broadLen;
+      velNext = clamp(velNext + pushDir * (u_backrun * brMask * (0.35 + 0.95 * cfLobe) * wetMob * 0.68 * u_dt), vec2(-u_maxVel), vec2(u_maxVel));
+
+      float pullDist = (1.0 + 2.4 * u_backrun * cfLobe) * u_dt;
+      vec2 backCfUv = clamp(v_uv - pushDir * u_texel * pullDist, u_uvClamp.xy, u_uvClamp.zw);
+      if (inSelWorld(u_simOrigin + backCfUv * 1024.0)) {
+        vec4 pigIn = texture(u_pigment, backCfUv);
+        float waterIn = texture(u_vel, backCfUv).z;
+        float pushStrength = smoothstep(0.02, 0.24, broadLen) * u_backrun * brMask * (0.25 + 0.75 * cfLobe) * wetMob;
+        float sweepAmt = clamp(pushStrength * 0.42, 0.0, 0.48);
+        if (pigIn.a > 0.004 && waterIn >= waterOut * 0.88) {
+          vec4 swMix = mixPremulPaint(pigOut, pigIn, sweepAmt, u_physicalMix);
+          if (pigOut.a > 0.01 && swMix.a < pigOut.a) {
+            float keepA = max(pigOut.a * 0.992, swMix.a);
+            if (swMix.a > 0.002) swMix.rgb = clamp(swMix.rgb * (keepA / swMix.a), 0.0, keepA);
+            swMix.a = keepA;
+          }
+          pigOut = swMix;
+          waterOut = max(waterOut, mix(waterOut, waterIn, sweepAmt * 0.78));
+        }
+      }
+    }
+
+    float minW2 = min(min(wL2, wR2), min(wT2, wB2));
+    float minPigA = min(min(pL_c.a, pR_c.a), min(pT_c.a, pB_c.a));
+    float maxPigA = max(max(pL_c.a, pR_c.a), max(pT_c.a, pB_c.a));
+    float frontBoundary = max(smoothstep(0.05, 0.28, waterOut - minW2), smoothstep(0.04, 0.20, maxPigA - minPigA));
+    float avgW2 = 0.25 * (wL2 + wR2 + wT2 + wB2);
+    float tideSignal = smoothstep(0.03, 0.22, broadLen + abs(waterOut - avgW2) * 1.4) * frontBoundary;
+    if (pigOut.a > 0.16 && tideSignal > 0.01) {
+      if (dryBelow < 0.15) {
+        float flushZone = smoothstep(0.28, 0.82, waterOut) * (1.0 - tideSignal * 0.72) * u_backrun * brMask * (0.35 + 0.65 * cfLobe);
+        float flushAlpha = clamp(flushZone * 0.012 * u_dt, 0.0, 0.016) * smoothstep(0.22, 0.65, pigOut.a);
+        if (flushAlpha > 0.001) {
+          float keep = 1.0 - flushAlpha;
+          pigOut.rgb *= keep;
+          pigOut.a *= keep;
+        }
+      }
+      float rimBand = tideSignal * (0.30 + 0.70 * cfRimMask) * smoothstep(0.05, 0.42, maxNbW) * u_backrun * brMask;
+      float rimBoost = clamp(rimBand * 0.14 * u_dt, 0.0, 0.16);
+      float dA = rimBoost * 0.24 * (1.0 - pigOut.a);
+      if (dA > 0.0005 && pigOut.a > 0.004) {
+        float newA = clamp(pigOut.a + dA, 0.0, 1.0);
+        vec3 straight = clamp(pigOut.rgb / pigOut.a, 0.0, 1.0);
+        vec3 richCol = concentratePigmentCol(straight, dA * 0.35);
+        pigOut.rgb = clamp(richCol * newA, 0.0, newA);
+        pigOut.a = newA;
+      }
+    }
+  }
+
+  // Gravity Drips:
+  // 1) Wet wash interior: uniform sheet settling down (unaware of channels — never slices upper/middle wash).
+  // 2) Bottom rim: paper resistance holds water; open drains pull queued water through a tapered triangle funnel;
+  //    when traffic backs up and gravity overpowers resistance, nearby overflow sites open a new drip.
+  // 3) Below rim: smooth anti-aliased parallel-walled drips with continuous overlap and zero white outlines.
+  if (u_gravityDrip > 0.01) {
+    vec2 chanStepUv = vec2(chSlopeX, 1.0) * u_texel;
+    vec2 chUpUv1 = clamp(v_uv - chanStepUv * 1.6, u_uvClamp.xy, u_uvClamp.zw);
+    vec2 chUpUv2 = clamp(v_uv - chanStepUv * 3.2, u_uvClamp.xy, u_uvClamp.zw);
+    bool inUp1 = inSelWorld(u_simOrigin + chUpUv1 * 1024.0);
+    bool inUp2 = inSelWorld(u_simOrigin + chUpUv2 * 1024.0);
+    vec4 vUp1 = inUp1 ? texture(u_vel, chUpUv1) : vec4(0.0);
+    vec4 vUp2 = inUp2 ? texture(u_vel, chUpUv2) : vec4(0.0);
+    vec4 pUp1 = inUp1 ? texture(u_pigment, chUpUv1) : pigOut;
+    vec4 pUp2 = inUp2 ? texture(u_pigment, chUpUv2) : pigOut;
+
+    float upHead = max(wT, max(vUp1.z, vUp2.z * 0.97));
+    float dripSupplyW = max(waterOut, upHead);
+    float dripSupplyA = max(pigOut.a, max(pUp1.a, max(inT ? pT_c.a : 0.0, pUp2.a)));
+
+    if (dripSupplyW > 0.04 && dripSupplyA > 0.004) {
+      float upVel1Y = max(0.0, inUp1 ? decodeVel(vUp1, u_isFloat, u_maxVel).y : 0.0);
+      float upVelTY = max(0.0, inT ? decodeVel(vT_tex, u_isFloat, u_maxVel).y : 0.0);
+      float upDropVel = max(upVel1Y, max(upVelTY, max(nearChanVelY, nearChanUp3VelY)));
+      float belowVelY = max(0.0, inB ? decodeVel(vB_tex, u_isFloat, u_maxVel).y : 0.0);
+
+      float wetMob = (0.34 + 0.66 * u_wetness) * smoothstep(0.04, 0.28, max(dripSupplyW, nearChanUp3W));
+      float drainRate = u_gravityDrip * (0.085 + 0.145 * u_wetness) * clamp(u_dt, 0.25, 1.5);
+
+      float isDryBelowWash = outsideWash * smoothstep(0.16, 0.03, waterOut);
+      float isBottomRim = dryBelow * smoothstep(0.09, 0.22, waterOut) * (1.0 - smoothstep(0.30, 0.68, upDropVel) * outsideWash * smoothstep(0.15, 0.45, nearChanBroken));
+      float isAlreadyDrip = smoothstep(0.22, 0.58, upDropVel) * smoothstep(0.18, 0.55, outsideWash) * smoothstep(0.15, 0.45, nearChanBroken);
+
+      // Measure hydrostatic water column directly above this rim pixel
+      vec2 wUp8Uv = clamp(v_uv - chanStepUv * 8.0, u_uvClamp.xy, u_uvClamp.zw);
+      vec2 wUp18Uv = clamp(v_uv - chanStepUv * 18.0, u_uvClamp.xy, u_uvClamp.zw);
+      float wUp8 = inSelWorld(u_simOrigin + wUp8Uv * 1024.0) ? texture(u_vel, wUp8Uv).z : 0.0;
+      float wUp18 = inSelWorld(u_simOrigin + wUp18Uv * 1024.0) ? texture(u_vel, wUp18Uv).z : 0.0;
+      float localColDepth = 0.25 * (
+        smoothstep(0.18, 0.82, wT) +
+        smoothstep(0.18, 0.82, vUp2.z) +
+        smoothstep(0.18, 0.82, wUp8) +
+        smoothstep(0.18, 0.82, wUp18)
+      );
+
+      // Inside the wet wash interior: gentle uniform gravity settling (unaware of channels!)
+      if (inWashFootprint > 0.10 && dryBelow < 0.85) {
+        velNext.y = clamp(velNext.y + u_gravityDrip * 0.22 * wetMob * (1.0 - dryBelow) * u_dt, -u_maxVel, min(u_maxVel, 0.62));
+      }
+
+      // 1. Drain downward inside wet wash & stockpile against dry bottom rim surface-tension resistance
+      float belowWet = smoothstep(0.05, 0.16, wB) * (1.0 - 0.48 * smoothstep(0.76, 0.98, wB));
+      float belowStream = smoothstep(0.42, 1.10, belowVelY);
+      float drainOutOpen = max(belowWet, belowStream * 0.95);
+      float drainIn = (inT && wT > 0.06) ? max(0.0, wT - 0.06) * drainRate * smoothstep(1.0, 0.72, waterOut) : 0.0;
+      float drainOut = max(0.0, waterOut - 0.06) * drainRate * drainOutOpen;
+      waterOut = clamp(waterOut + drainIn - drainOut, 0.0, 1.0);
+
+      // 2. Bottom-rim surface tension: collects & pools water laterally in a cohesive dome ("water head") before snapping through
+      if (isBottomRim > 0.08 && nearChanBroken < 0.25 && u_waterTension > 0.05 && wL > 0.08 && wR > 0.08) {
+        float domeEq = clamp(u_waterTension * 0.14 * (1.0 - nearChanBroken * 4.0) * isBottomRim * clamp(u_dt, 0.25, 1.5), 0.0, 0.16);
+        waterOut = mix(waterOut, 0.5 * (wL + wR), domeEq);
+      }
+
+      float trafficRoom = smoothstep(0.95, 0.44, nearChanW);
+      float trafficCongestion = (1.0 - trafficRoom) * nearChanBroken;
+      if (isBottomRim > 0.08 && nearChanDist < 28.0) {
+        if (effChannelMask < 0.25 && waterOut > 0.10 && nearChanDist > 1.6) {
+          if (nearChanBroken > 0.05) {
+            float trafficQueue = nearChanBroken * smoothstep(0.18, 0.78, nearChanW);
+            float funnelW = mix(10.0, 26.0 + 16.0 * u_waterTension, max(trafficQueue, smoothstep(0.22, 0.72, waterOut)));
+            float fTri = clamp(1.0 - nearChanDist / funnelW, 0.0, 1.0);
+            float fShape = fTri * fTri * (3.0 - 2.0 * fTri);
+            float dirToChan = (nearChanX >= worldPos.x) ? 1.0 : -1.0;
+
+            if (trafficRoom > 0.04) {
+              float siphonGain = 0.75 + 0.75 * u_waterTension;
+              float funnelOutAmt = isBottomRim * nearChanBroken * trafficRoom * fShape * u_gravityDrip * 0.24 * siphonGain * clamp(u_dt, 0.25, 1.5);
+              float takeW = max(0.0, waterOut - 0.08) * min(0.52, funnelOutAmt);
+              waterOut = max(0.0, waterOut - takeW);
+              velNext.x = clamp(velNext.x + dirToChan * min(0.95, funnelOutAmt * 2.4) * wetMob, -u_maxVel, u_maxVel);
+            }
+
+            if (fShape > 0.05) {
+              float sagVel = u_gravityDrip * (0.28 + 0.58 * max(trafficQueue, 0.25)) * fShape * nearChanBroken * wetMob * u_dt;
+              velNext.y = clamp(velNext.y + sagVel, -u_maxVel, min(u_maxVel, 0.85));
+              if (wB < 0.14 && inT && wT > 0.10 && pT_c.a > 0.005) {
+                float pouchPull = clamp(fShape * nearChanBroken * u_gravityDrip * 0.20 * wetMob * u_dt, 0.0, 0.24);
+                pigOut = mixPremulPaint(pigOut, pT_c, pouchPull, u_physicalMix);
+                waterOut = max(waterOut, wT * (0.94 + 0.04 * fShape));
+              }
+            }
+          } else {
+            // Before any drain breaks open, rim tension slides pooled edge water gently toward the nearest pocket without over-inflating
+            float dirToChan = (nearChanX >= worldPos.x) ? 1.0 : -1.0;
+            float prePull = smoothstep(26.0, 3.0, nearChanDist) * smoothstep(0.22, 0.62, waterOut) * isBottomRim * u_gravityDrip * (0.05 + 0.06 * u_waterTension) * clamp(u_dt, 0.25, 1.5);
+            float takeRimW = max(0.0, waterOut - 0.16) * min(0.20, prePull);
+            waterOut = max(0.0, waterOut - takeRimW);
+            velNext.x = clamp(velNext.x + dirToChan * min(0.42, prePull * 2.0) * wetMob, -u_maxVel, u_maxVel);
+          }
+        }
+      }
+
+      if (isBottomRim > 0.08 && effChannelMask > 0.25 && nearChanBroken > 0.05 && waterOut < 0.98 && (wL > 0.10 || wR > 0.10)) {
+        vec2 bankL = clamp(v_uv - vec2(u_texel.x * 5.0, 0.0), u_uvClamp.xy, u_uvClamp.zw);
+        vec2 bankR = clamp(v_uv + vec2(u_texel.x * 5.0, 0.0), u_uvClamp.xy, u_uvClamp.zw);
+        float wBankL = inSelWorld(u_simOrigin + bankL * 1024.0) ? texture(u_vel, bankL).z : 0.0;
+        float wBankR = inSelWorld(u_simOrigin + bankR * 1024.0) ? texture(u_vel, bankR).z : 0.0;
+        if (strokeCov > 0.02 || (wBankL > 0.10 && wBankR > 0.10)) {
+          float rimSupply = max(max(wL, wR), max(wBankL, wBankR));
+          float feedCap = min(0.98, max(waterOut, rimSupply * 0.98));
+          float selfTrafficRoom = smoothstep(feedCap, 0.42, waterOut);
+          if (rimSupply > 0.14 && selfTrafficRoom > 0.04) {
+            float funnelFeed = clamp(rimSupply * (0.12 + 0.12 * u_waterTension) * nearChanBroken * isBottomRim * u_gravityDrip * selfTrafficRoom * clamp(u_dt, 0.25, 1.5), 0.0, 0.16);
+            waterOut = min(feedCap, waterOut + funnelFeed);
+          }
+        }
+      }
+
+      if (isBottomRim > 0.08 && effChannelMask < 0.15 && waterOut < 0.95) {
+        float funnelRelief = (nearChanBroken > 0.05 && nearChanDist < 18.0) ? smoothstep(18.0, 2.0, nearChanDist) * (0.35 + 0.20 * u_waterTension) : 0.0;
+        velNext.y *= (1.0 - clamp(0.84 + 0.10 * u_waterTension - funnelRelief, 0.28, 0.94) * isBottomRim);
+      }
+
+      float rimHold = smoothstep(0.16, 0.04, wB) * smoothstep(0.14, 0.56, waterOut);
+      if (rimHold > 0.02 && inT && wT > 0.10 && pT_c.a > 0.005) {
+        float rimMix = clamp(u_gravityDrip * 0.11 * rimHold * wetMob * u_dt, 0.0, 0.15);
+        pigOut = mixPremulPaint(pigOut, pT_c, rimMix, u_physicalMix);
+        waterOut = min(1.0, max(waterOut, wT * 0.96) + max(0.0, wT - 0.10) * 0.018 * rimHold * u_gravityDrip * clamp(u_dt, 0.25, 1.5));
+        float dA = rimMix * 0.18 * (1.0 - pigOut.a);
+        if (pigOut.a > 0.01 && dA > 0.0003) {
+          float beadA = clamp(pigOut.a + dA, 0.0, 1.0);
+          vec3 straight = clamp(pigOut.rgb / pigOut.a, 0.0, 1.0);
+          vec3 richCol = concentratePigmentCol(straight, dA * 0.28);
+          pigOut.rgb = clamp(richCol * beadA, 0.0, beadA);
+          pigOut.a = beadA;
+        }
+      }
+
+      // 3. Rim breakthrough against water tension (hydrostatic dome water head vs surface tension threshold)
+      float trScale = 0.14 + 0.24 * u_waterTension;
+      float tensionRelief = (nearChanBroken > 0.15 && nearChanDist > nearChanHalfW + 1.5 && trafficCongestion < 0.45)
+        ? nearChanBroken * (1.0 - trafficCongestion) * trScale * smoothstep(28.0 + 12.0 * u_waterTension, 4.0, nearChanDist)
+        : 0.0;
+      float openHysteresis = chThresh * (1.0 - 0.34 * u_waterTension * nearChanBroken);
+      float rimOverflowGate = (effChannelMask > 0.06) ? (openHysteresis + tensionRelief) : mix(0.92, 1.48, u_waterTension);
+      float effBreakThresh = mix(rimOverflowGate, paperResist, isAlreadyDrip);
+      float overflowBoost = trafficCongestion * smoothstep(0.32, 0.78, waterOut) * u_gravityDrip * 0.22;
+      float chanSupplyW = max(upHead, max(nearChanW, nearChanUp3W));
+      float localPoolW = (nearChanDist < 28.0) ? mix(waterOut, min(waterOut, nearChanDomeW + 0.05), 0.40 * u_waterTension * (1.0 - nearChanBroken)) : waterOut;
+      float rimHydroHead = localPoolW * 0.72 + localColDepth * 0.40 + smoothstep(0.84, 1.0, localPoolW) * 0.16;
+      float rimCollectedW = mix(rimHydroHead, chanSupplyW, isAlreadyDrip);
+      float headPressure = rimCollectedW + (clamp(upDropVel * 0.08, 0.0, 0.11) + u_gravityDrip * 0.05) * isAlreadyDrip + overflowBoost;
+      float snapHalf = mix(0.060, 0.015, u_waterTension);
+      float breakout = smoothstep(effBreakThresh - snapHalf, effBreakThresh + snapHalf * 1.4, headPressure);
+      float canRunDrip = max(
+        isBottomRim * smoothstep(openHysteresis + tensionRelief - snapHalf, openHysteresis + tensionRelief + snapHalf * 1.3, rimHydroHead + overflowBoost),
+        max(isDryBelowWash * isAlreadyDrip, outsideWash * isAlreadyDrip)
+      );
+      float activeGate = effChannelMask * breakout * canRunDrip;
+
+      // Pin downward momentum at the bottom rim until water tension actually snaps
+      if (isBottomRim > 0.08 && isAlreadyDrip < 0.25) {
+        float pinMin = mix(0.28, 0.04, u_waterTension);
+        velNext.y *= mix(pinMin, 1.0, breakout * effChannelMask);
+      }
+
+      if (activeGate > 0.04) {
+        float excessDrive = smoothstep(0.04, 0.88, breakout);
+        float tensionSurge = 1.0 + 0.55 * u_waterTension * nearChanBroken;
+        float streamDrive = u_gravityDrip * (0.80 + 1.45 * chSiteRun) * wetMob * excessDrive * tensionSurge * u_dt;
+        velNext.y = mix(velNext.y * 0.40, clamp(velNext.y + streamDrive, -u_maxVel, u_maxVel), breakout);
+        velNext.x = mix(velNext.x, velNext.y * chSlopeX, 0.90);
+
+        // Stride scales organically with excess weight above resistance & sudden dome burst
+        float dropPullPx = (0.75 + 1.65 * u_gravityDrip) * wetMob * excessDrive * tensionSurge * u_dt;
+        vec2 dropBackUv = clamp(v_uv - vec2(chSlopeX, 1.0) * dropPullPx * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+        vec2 chanBackUv = clamp(v_uv + vec2(nearChanX - worldPos.x - chSlopeX * dropPullPx, -dropPullPx) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+        if (inSelWorld(u_simOrigin + dropBackUv * 1024.0)) {
+          vec4 pigDrop = texture(u_pigment, dropBackUv);
+          float wDrop = texture(u_vel, dropBackUv).z;
+          if (wDrop < 0.05 && inT && wT > 0.05 && pT_c.a > 0.008) {
+            pigDrop = pT_c;
+            wDrop = wT;
+          }
+          if (nearChanDist < 12.0 && inSelWorld(u_simOrigin + chanBackUv * 1024.0)) {
+            vec4 pigChan = texture(u_pigment, chanBackUv);
+            float wChan = texture(u_vel, chanBackUv).z;
+            if (wChan > 0.05 && pigChan.a > 0.008) {
+              float edgeCohesion = 0.74 * outsideWash;
+              pigDrop = mix(pigDrop, pigChan, edgeCohesion);
+              wDrop = mix(wDrop, wChan, edgeCohesion);
+            }
+          }
+
+          float wallMix = clamp(effChannelMask * smoothstep(0.05, 0.10, wDrop), 0.0, 0.98);
+          if (wallMix > 0.004 && pigDrop.a > 0.008 && wDrop > 0.05) {
+            float absPenalty = (u_hasSurface == 1) ? clamp(u_surfAbsorb * 0.012, 0.0, 0.018) : 0.0;
+            float carryDecay = mix(0.958, 0.988, clamp(chSiteRun * 0.65 + u_gravityDrip * 0.35, 0.0, 1.0)) - absPenalty;
+            if (pigOut.a <= 0.018) {
+              pigOut = mixPremulPaint(pigOut, pigDrop, wallMix, u_physicalMix);
+              waterOut = max(waterOut, wDrop * carryDecay);
+            } else {
+              // Inside the pigment-collecting teardrop, never dilute existing rich pigment back down toward lighter stem alpha
+              float hueMix = clamp(wallMix * (teardropZone > 0.1 ? 0.32 : 0.68), 0.0, 0.66);
+              vec4 blended = mixPremulPaint(pigOut, pigDrop, hueMix, u_physicalMix);
+              float keepA = max(pigOut.a * 0.994, blended.a);
+              if (blended.a > 0.002 && keepA > blended.a) {
+                blended.rgb = clamp(blended.rgb * (keepA / blended.a), 0.0, keepA);
+                blended.a = keepA;
+              }
+              pigOut = blended;
+              waterOut = max(waterOut, wDrop * carryDecay);
+            }
+          }
+        }
+      }
+
+      // Teardrop droplet head & capillary rim: stacks optical pigment concentration & saturation without black multiply
+      if (teardropZone > 0.04 && effChannelMask > 0.06 && max(waterOut, nearChanW) > 0.05) {
+        if (pigOut.a <= 0.025 && nearChanDist < 12.0 && nearChanW > 0.06) {
+          vec2 beadCenterUv = clamp(v_uv + vec2(nearChanX - worldPos.x, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+          if (inSelWorld(u_simOrigin + beadCenterUv * 1024.0)) {
+            vec4 pBeadCenter = texture(u_pigment, beadCenterUv);
+            if (pBeadCenter.a > 0.012) {
+              float swellMix = clamp(effChannelMask * max(isBeadZone, teardropZone * 0.75) * 0.82, 0.0, 0.96);
+              pigOut = mixPremulPaint(pigOut, pBeadCenter, swellMix, u_physicalMix);
+              waterOut = max(waterOut, nearChanW * 0.94);
+            }
+          }
+        }
+        if (waterOut > 0.04 && pigOut.a > 0.012) {
+          float edgeBand = smoothstep(0.96, 0.36, effChannelMask) * smoothstep(0.06, 0.44, effChannelMask);
+          float bottomMeniscus = smoothstep(2.2, 0.3, distFromBottom) * smoothstep(0.04, 0.14, max(nearChanW, nearChanUp3W));
+          float capRim = clamp(max(edgeBand, bottomMeniscus * 0.92), 0.0, 1.0);
+          float beadStrength = teardropZone * (0.44 + 0.56 * slowOrStopped);
+          float poolAmt = clamp((0.12 * beadStrength + 0.22 * capRim * teardropZone) * (0.55 + 0.45 * u_gravityDrip) * clamp(u_dt, 0.25, 1.5), 0.0, 0.28);
+          float dA = poolAmt * 0.78 * max(0.0, 0.97 - pigOut.a);
+          if (poolAmt > 0.004) {
+            float nA = clamp(pigOut.a + dA, 0.0, 1.0);
+            vec3 straight = clamp(pigOut.rgb / max(0.004, pigOut.a), 0.0, 1.0);
+            // Reference unmodified upstream stem centerline pigment & concentrate chromatically (preserve peak channel -> "more pigment", zero black!)
+            vec2 chanBaseUv = clamp(v_uv + vec2(nearChanX - worldPos.x, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+            vec2 stemUp16Uv = clamp(chanBaseUv - vec2(nearChanSlopeX * 16.0, 16.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+            vec2 stemUp8Uv = clamp(chanBaseUv - vec2(nearChanSlopeX * 8.0, 8.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+            vec4 pRef = inSelWorld(u_simOrigin + stemUp16Uv * 1024.0) ? texture(u_pigment, stemUp16Uv) : vec4(0.0);
+            if (pRef.a <= 0.04 && inSelWorld(u_simOrigin + stemUp8Uv * 1024.0)) pRef = texture(u_pigment, stemUp8Uv);
+            if (pRef.a <= 0.04 && inSelWorld(u_simOrigin + chanBaseUv * 1024.0)) pRef = texture(u_pigment, chanBaseUv);
+            vec3 nextCol = straight;
+            if (pRef.a > 0.04) {
+              vec3 refCol = clamp(pRef.rgb / pRef.a, 0.0, 1.0);
+              float maxCh = max(0.004, max(refCol.r, max(refCol.g, refCol.b)));
+              vec3 normC = refCol / maxCh;
+              float concBoost = 0.24 * beadStrength + 0.42 * capRim * teardropZone;
+              vec3 absorbedNorm = pow(max(normC, vec3(0.005)), vec3(1.0 + concBoost));
+              float peakKeep = maxCh * (1.0 - 0.07 * clamp(concBoost, 0.0, 1.0));
+              vec3 targetDeep = clamp(absorbedNorm * peakKeep, refCol * 0.66, refCol);
+              nextCol = clamp(mix(straight, targetDeep, clamp(poolAmt * 0.72, 0.05, 0.25)), refCol * 0.66, vec3(1.0));
+            }
+            pigOut.rgb = clamp(nextCol * nA, 0.0, nA);
+            pigOut.a = nA;
+          }
+        }
+      } else if (inDripLine > 0.12 && effChannelMask > 0.06 && waterOut > 0.05 && pigOut.a > 0.015) {
+        // Crisp capillary boundary along stem walls: pure chromatic concentration anchored to centerline
+        float stemEdge = smoothstep(0.96, 0.40, effChannelMask) * smoothstep(0.06, 0.45, effChannelMask);
+        if (stemEdge > 0.05) {
+          float sPool = clamp(stemEdge * inDripLine * 0.075 * clamp(u_dt, 0.25, 1.5), 0.0, 0.08);
+          float dA = sPool * 0.44 * max(0.0, 0.93 - pigOut.a);
+          float nA = clamp(pigOut.a + dA, 0.0, 1.0);
+          vec3 straight = clamp(pigOut.rgb / max(0.004, pigOut.a), 0.0, 1.0);
+          vec2 chanCenterUv = clamp(v_uv + vec2(nearChanX - worldPos.x, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+          vec4 pStemCenter = inSelWorld(u_simOrigin + chanCenterUv * 1024.0) ? texture(u_pigment, chanCenterUv) : vec4(0.0);
+          vec3 nextCol = straight;
+          if (pStemCenter.a > 0.04) {
+            vec3 stemCol = clamp(pStemCenter.rgb / pStemCenter.a, 0.0, 1.0);
+            float maxCh = max(0.004, max(stemCol.r, max(stemCol.g, stemCol.b)));
+            vec3 normC = stemCol / maxCh;
+            vec3 stemTarget = clamp(pow(max(normC, vec3(0.005)), vec3(1.24)) * (maxCh * 0.96), stemCol * 0.74, stemCol);
+            nextCol = clamp(mix(straight, stemTarget, clamp(sPool * 1.4, 0.03, 0.14)), stemCol * 0.74, vec3(1.0));
+          }
+          pigOut.rgb = clamp(nextCol * nA, 0.0, nA);
+          pigOut.a = nA;
+        }
+      }
+    }
   }
 
   float effGran = clamp(u_granulation + ((u_hasSurface == 1) ? u_surfRelief * 0.35 : 0.0), 0.0, 1.25);
-  if (effGran > 0.02 && pigOut.a > 0.04) {
-    vec4 avgNbP = (pL_c + pR_c + pT_c + pB_c) * 0.25;
-    float valleyBias = clamp(((0.52 - tooth) + surfCavity * 0.35) * effGran * 0.025 * mob, -0.015, 0.02);
-    pigOut.a = clamp(pigOut.a + valleyBias * pigOut.a * (1.0 - pigOut.a), 0.0, 1.0);
-    pigOut.rgb = mix(pigOut.rgb, min(pigOut.rgb, avgNbP.rgb * 0.98 + pigOut.rgb * 0.02), effGran * 0.04 * (1.0 - tooth + surfCavity * 0.35));
+  if (effGran > 0.02 && pigOut.a > 0.04 && mob > 0.002) {
+    float valleyWeight = clamp((0.52 - tooth) + surfCavity * 0.35, -0.45, 0.85);
+    float valleyBias = clamp(valleyWeight * effGran * 0.025 * mob, -0.015, 0.02);
+    vec3 gStraight = clamp(pigOut.rgb / max(0.004, pigOut.a), 0.0, 1.0);
+    float nextGranA = clamp(pigOut.a + valleyBias * pigOut.a * (1.0 - pigOut.a), 0.0, 1.0);
+    if (valleyWeight > 0.0) {
+      float gConc = clamp(valleyWeight * effGran * 0.032 * mob, 0.0, 0.05);
+      gStraight = mix(gStraight, concentratePigmentCol(gStraight, gConc), 0.85);
+    }
+    pigOut.rgb = clamp(gStraight * nextGranA, 0.0, nextGranA);
+    pigOut.a = nextGranA;
   }
 
   if (u_alphaLock == 1) {
@@ -792,12 +1543,15 @@ uniform vec2 u_texel;
 uniform vec4 u_uvClamp;
 uniform float u_edge;
 uniform float u_wetness;
+uniform float u_backrun;
 uniform sampler2D u_selMask;
 uniform int u_hasSelMask;
 uniform vec4 u_selMaskRect;
 
 layout(location = 0) out vec4 outPigment;
 layout(location = 1) out vec4 outVel;
+
+${WATERCOLOR_GLSL_COMMON}
 
 bool inSelWorld(vec2 wp) {
   if (u_hasSelMask == 0) return true;
@@ -827,21 +1581,31 @@ void main() {
   vec4 pT = inSelWorld(u_simOrigin + uvT * 1024.0) ? texture(u_pigment, uvT) : c;
   vec4 pB = inSelWorld(u_simOrigin + uvB * 1024.0) ? texture(u_pigment, uvB) : c;
 
-  vec3 cStraight = c.rgb / max(0.001, c.a);
+  float minA = min(c.a, min(min(pL.a, pR.a), min(pT.a, pB.a)));
+  float validEdge = smoothstep(0.03, 0.16, minA);
+  vec3 cStraight = c.rgb / max(0.004, c.a);
   vec3 avgStraight = (
-    (pL.a > 0.004 ? pL.rgb / pL.a : cStraight) +
-    (pR.a > 0.004 ? pR.rgb / pR.a : cStraight) +
-    (pT.a > 0.004 ? pT.rgb / pT.a : cStraight) +
-    (pB.a > 0.004 ? pB.rgb / pB.a : cStraight)
+    (pL.a > 0.04 ? pL.rgb / pL.a : cStraight) +
+    (pR.a > 0.04 ? pR.rgb / pR.a : cStraight) +
+    (pT.a > 0.04 ? pT.rgb / pT.a : cStraight) +
+    (pB.a > 0.04 ? pB.rgb / pB.a : cStraight)
   ) * 0.25;
 
-  float sharpAmt = 0.08 + 0.14 * u_edge;
-  vec3 sharpStraight = clamp(cStraight + (cStraight - avgStraight) * sharpAmt, 0.0, 1.0);
+  // Chromatic pigment-preserving edge finish without greyscale luminance offset
+  float lumC = dot(cStraight, vec3(0.299, 0.587, 0.114));
+  float lumAvg = dot(avgStraight, vec3(0.299, 0.587, 0.114));
+  float sharpAmt = (0.06 + 0.10 * u_edge + 0.12 * u_backrun) * validEdge;
+  float dLum = clamp((lumC - lumAvg) * sharpAmt, -0.06, 0.06);
+  vec3 sharpStraight = cStraight;
+  if (dLum < 0.0) {
+    sharpStraight = concentratePigmentCol(cStraight, (-dLum) * 2.2);
+  } else if (dLum > 0.0) {
+    sharpStraight = clamp(cStraight * (1.0 + dLum * 0.65), 0.0, 1.0);
+  }
   vec4 sharp = vec4(sharpStraight * c.a, c.a);
 
-  float nextWater = min(1.0, water * (0.45 + 0.45 * u_wetness));
   outPigment = sharp;
-  outVel = vec4(vTex.xy, nextWater, 0.0);
+  outVel = vec4(vTex.xy, 0.0, 0.0);
 }
 `;
 
@@ -857,6 +1621,32 @@ void main() {
   } else {
     outRgba = vec4(clamp(p.rgb / p.a, 0.0, 1.0), p.a);
   }
+}
+`;
+
+const PROBE_BOTTOM_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_vel;
+uniform sampler2D u_pigment;
+uniform vec4 u_probeRect;
+out vec4 outProbe;
+void main() {
+  float maxW = 0.0;
+  float maxA = 0.0;
+  for (int iy = 0; iy < 3; iy++) {
+    float fy = (float(iy) + 0.5) / 3.0;
+    float v = u_probeRect.y + fy * u_probeRect.w;
+    for (int ix = 0; ix < 64; ix++) {
+      float fx = (float(ix) + 0.5) / 64.0;
+      float u = u_probeRect.x + fx * u_probeRect.z;
+      float w = texture(u_vel, vec2(u, v)).z;
+      float a = texture(u_pigment, vec2(u, v)).a;
+      maxW = max(maxW, w);
+      if (w > 0.03) maxA = max(maxA, a);
+    }
+  }
+  outProbe = vec4(maxW, maxA, 0.0, 1.0);
 }
 `;
 
@@ -985,7 +1775,7 @@ export class GpuWatercolorSolver {
         tier: 'core',
         uniforms: [
           'u_pigment', 'u_vel', 'u_press', 'u_texel', 'u_uvClamp', 'u_simOrigin',
-          'u_wetness', 'u_streamFlow', 'u_bloom', 'u_edge', 'u_granulation',
+          'u_wetness', 'u_streamFlow', 'u_bloom', 'u_edge', 'u_granulation', 'u_backrun', 'u_gravityDrip', 'u_waterTension',
           'u_maxVel', 'u_dt', 'u_isFloat', 'u_alphaLock', 'u_physicalMix',
           'u_surfaceMap', 'u_poreMap', 'u_hasSurface', 'u_useHeightmap', 'u_heightSource',
           'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
@@ -1002,7 +1792,7 @@ export class GpuWatercolorSolver {
         label: 'Air:drySharpen',
         tier: 'core',
         uniforms: [
-          'u_pigment', 'u_vel', 'u_simOrigin', 'u_texel', 'u_uvClamp', 'u_edge', 'u_wetness',
+          'u_pigment', 'u_vel', 'u_simOrigin', 'u_texel', 'u_uvClamp', 'u_edge', 'u_wetness', 'u_backrun',
           'u_selMask', 'u_hasSelMask', 'u_selMaskRect'
         ]
       },
@@ -1014,6 +1804,15 @@ export class GpuWatercolorSolver {
         label: 'Air:unpremult',
         tier: 'core',
         uniforms: ['u_tex']
+      },
+      {
+        prop: 'progProbeBottom',
+        locsProp: 'probeBottomLocs',
+        vs: QUAD_UNIT_VS,
+        fs: PROBE_BOTTOM_FS,
+        label: 'Air:probeBottom',
+        tier: 'core',
+        uniforms: ['u_vel', 'u_pigment', 'u_probeRect']
       }
     ];
     return this._programSpecs;
@@ -1090,10 +1889,12 @@ export class GpuWatercolorSolver {
     this.workPressA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
     this.workPressB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
     this.workCurl = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
+    this.probe1x1 = this._makeTexFBO(1, 1, false, false);
+    this._probeBuf = new Uint8Array(4);
     this.chunkBlitFbo = gl.createFramebuffer();
 
     if (!this.workVelA || !this.workVelB || !this.workVelTmp || !this.workPigA || !this.workPigB ||
-        !this.workDiv || !this.workPressA || !this.workPressB || !this.workCurl || !this.chunkBlitFbo) {
+        !this.workDiv || !this.workPressA || !this.workPressB || !this.workCurl || !this.probe1x1 || !this.chunkBlitFbo) {
       this.dispose();
       return false;
     }
@@ -1367,6 +2168,9 @@ export class GpuWatercolorSolver {
       gl.uniform1f(this.flowEdgeLocs.u_bloom, 0.3);
       gl.uniform1f(this.flowEdgeLocs.u_edge, 0.3);
       gl.uniform1f(this.flowEdgeLocs.u_granulation, 0.2);
+      gl.uniform1f(this.flowEdgeLocs.u_backrun, 0.0);
+      gl.uniform1f(this.flowEdgeLocs.u_gravityDrip, 0.0);
+      gl.uniform1f(this.flowEdgeLocs.u_waterTension, 0.55);
       gl.uniform1f(this.flowEdgeLocs.u_maxVel, this.maxVel);
       gl.uniform1f(this.flowEdgeLocs.u_dt, 1.0);
       gl.uniform1i(this.flowEdgeLocs.u_isFloat, this.isFloatVel ? 1 : 0);
@@ -1413,6 +2217,7 @@ export class GpuWatercolorSolver {
       gl.uniform4f(this.drySharpenLocs.u_uvClamp, 0.001, 0.001, 0.999, 0.999);
       gl.uniform1f(this.drySharpenLocs.u_edge, 0.3);
       gl.uniform1f(this.drySharpenLocs.u_wetness, 0.5);
+      gl.uniform1f(this.drySharpenLocs.u_backrun, 0.0);
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
       gl.uniform1i(this.drySharpenLocs.u_selMask, 2);
@@ -1425,6 +2230,19 @@ export class GpuWatercolorSolver {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.workPigB.tex);
       gl.uniform1i(this.unpremultLocs.u_tex, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else if (stepIdx === 10 && this.probe1x1 && this.progProbeBottom) {
+      gl.disable(gl.SCISSOR_TEST);
+      gl.viewport(0, 0, 1, 1);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.probe1x1.fbo);
+      gl.useProgram(this.progProbeBottom);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.workVelA.tex);
+      gl.uniform1i(this.probeBottomLocs.u_vel, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.workPigA.tex);
+      gl.uniform1i(this.probeBottomLocs.u_pigment, 1);
+      gl.uniform4f(this.probeBottomLocs.u_probeRect, 0, 0, 0.01, 0.01);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
   }
@@ -1442,7 +2260,7 @@ export class GpuWatercolorSolver {
     }
 
     this._runPrewarmClear(gl);
-    for (let s = 0; s < 10; s++) {
+    for (let s = 0; s < 11; s++) {
       this._runPrewarmStep(gl, s);
     }
     this._restoreDefaultGlState();
@@ -1466,12 +2284,12 @@ export class GpuWatercolorSolver {
     this._runPrewarmClear(gl);
     this._restoreDefaultGlState();
 
-    for (let s = 0; s < 10; s++) {
+    for (let s = 0; s < 11; s++) {
       await yieldBrowserSlice(yieldMs, preferRaf);
       if (!this.ready || gl.isContextLost() || opts.shouldAbort?.()) return false;
       this._runPrewarmStep(gl, s);
       this._restoreDefaultGlState();
-      opts.onPipelineProgress?.(s + 1, 10);
+      opts.onPipelineProgress?.(s + 1, 11);
     }
     this._pipelinesWarmed = true;
     return true;
@@ -1656,33 +2474,11 @@ export class GpuWatercolorSolver {
     gl.bindVertexArray(this.gpuRenderer.vao);
     gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
 
-    // Seed or restore decayed wet-on-wet velocity film
-    const wKey = `${this.activeProj}:${layer}:${tx},${ty}`;
-    const wetEntry = this.wetCache.get(wKey);
-    if (wetEntry && this.strokeStartTime > 0 && wetEntry.updatedAt > 0) {
-      const dtSec = Math.max(0, (this.strokeStartTime - wetEntry.updatedAt) * 0.001);
-      const decay = Math.exp(-dtSec / this.dryHorizon);
-      if (decay > 0.04) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, tile.vel.fbo);
-        gl.useProgram(this.progPrep);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, wetEntry.vel.tex);
-        gl.uniform1i(this.prepLocs.u_vel, 0);
-        gl.uniform1f(this.prepLocs.u_decay, decay);
-        gl.uniform1i(this.prepLocs.u_isFloat, this.isFloatVel ? 1 : 0);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-      } else {
-        const clearZ = this.isFloatVel ? 0.0 : (127.0 / 255.0);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, tile.vel.fbo);
-        gl.clearColor(clearZ, clearZ, 0.0, 0.0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-      }
-    } else {
-      const clearZ = this.isFloatVel ? 0.0 : (127.0 / 255.0);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, tile.vel.fbo);
-      gl.clearColor(clearZ, clearZ, 0.0, 0.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
+    // Each stroke starts on cleanly baked dry chunks (zero lingering water/velocity)
+    const clearZ = this.isFloatVel ? 0.0 : (127.0 / 255.0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, tile.vel.fbo);
+    gl.clearColor(clearZ, clearZ, 0.0, 0.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
 
     // Seed tile.pig directly from chunk GPU textures (zero readback)
     gl.bindFramebuffer(gl.FRAMEBUFFER, tile.pig.fbo);
@@ -2126,14 +2922,14 @@ export class GpuWatercolorSolver {
     }
   }
 
-  solveAndFlowStep(engine, minX, minY, maxX, maxY, params, dt = 1.0) {
-    if (!this.ready || !this.active || !this.gl || this.gl.isContextLost()) return;
+  solveAndFlowStep(engine, minX, minY, maxX, maxY, params, dt = 1.0, opts = null) {
+    if (!this.ready || !this.active || !this.gl || this.gl.isContextLost()) return null;
     if (this.batchAbortedOutside) {
       this.batchAbortedOutside = false;
       this.batchActive = false;
       this.batchTiles = [];
       this.batchSelInfo = null;
-      return;
+      return null;
     }
 
     let workX = this.batchWorkX;
@@ -2157,7 +2953,7 @@ export class GpuWatercolorSolver {
       workX = spanX > WORK_SIZE ? Math.floor((rawMinX + rawMaxX - boxW) * 0.5) : rawMinX;
       workY = spanY > WORK_SIZE ? Math.floor((rawMinY + rawMaxY - boxH) * 0.5) : rawMinY;
       selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
-      if (selInfo.mode === 'allOutside') return;
+      if (selInfo.mode === 'allOutside') return null;
       tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH);
     }
 
@@ -2165,7 +2961,7 @@ export class GpuWatercolorSolver {
     this.batchAbortedOutside = false;
     this.batchTiles = [];
     this.batchSelInfo = null;
-    if (!tiles || tiles.length === 0) return;
+    if (!tiles || tiles.length === 0) return null;
 
     const hasSelMask = (selInfo && selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
     const selTex = hasSelMask ? selInfo.tex : this.tipTex;
@@ -2180,7 +2976,7 @@ export class GpuWatercolorSolver {
     const layerSet = engine.layerSettings ? engine.layerSettings[engine.activeLayer] : null;
     const alphaLock = (layerSet && layerSet.alphaLock) ? 1 : 0;
 
-    if (params.streamFlow > 0.02 || params.wetness > 0.15) {
+    if (params.streamFlow > 0.02 || params.wetness > 0.15 || params.backrun > 0.01 || params.gravityDrip > 0.01) {
       gl.disable(gl.BLEND);
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(0, 0, boxW, boxH);
@@ -2268,6 +3064,9 @@ export class GpuWatercolorSolver {
       gl.uniform1f(this.flowEdgeLocs.u_bloom, params.bloom);
       gl.uniform1f(this.flowEdgeLocs.u_edge, params.edge);
       gl.uniform1f(this.flowEdgeLocs.u_granulation, params.granulation);
+      gl.uniform1f(this.flowEdgeLocs.u_backrun, params.backrun || 0.0);
+      gl.uniform1f(this.flowEdgeLocs.u_gravityDrip, params.gravityDrip || 0.0);
+      gl.uniform1f(this.flowEdgeLocs.u_waterTension, params.waterTension ?? 0.55);
       gl.uniform1f(this.flowEdgeLocs.u_maxVel, this.maxVel);
       gl.uniform1f(this.flowEdgeLocs.u_dt, dt);
       gl.uniform1i(this.flowEdgeLocs.u_isFloat, this.isFloatVel ? 1 : 0);
@@ -2311,8 +3110,39 @@ export class GpuWatercolorSolver {
       this._swapWork();
     }
 
+    let probeRes = null;
+    if (opts && opts.probeBottom && this.probe1x1 && this.progProbeBottom) {
+      const stripH = Math.min(34, Math.max(4, boxH - apron * 2));
+      const u0 = apron * texel;
+      const v0 = Math.max(apron, boxH - apron - stripH) * texel;
+      const uW = Math.max(1, boxW - apron * 2) * texel;
+      const vH = stripH * texel;
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindVertexArray(this.gpuRenderer.vao);
+      gl.viewport(0, 0, 1, 1);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.probe1x1.fbo);
+      gl.useProgram(this.progProbeBottom);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this._srcVel().tex);
+      gl.uniform1i(this.probeBottomLocs.u_vel, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this._srcPig().tex);
+      gl.uniform1i(this.probeBottomLocs.u_pigment, 1);
+      gl.uniform4f(this.probeBottomLocs.u_probeRect, u0, v0, uW, vH);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this._probeBuf);
+      gl.activeTexture(gl.TEXTURE0);
+      probeRes = {
+        bottomHit: this._probeBuf[0] > 10 && this._probeBuf[1] > 4,
+        maxWater: this._probeBuf[0] / 255.0,
+        bottomY: workY + boxH - apron
+      };
+    }
+
     this._storeTilesAndUpdateChunks(engine, tiles, workX, workY, boxW, boxH, Math.min(apron, 2));
     this.gpuRenderer.requestRender();
+    return probeRes;
   }
 
   _commitTilesToChunks(engine, params) {
@@ -2322,7 +3152,6 @@ export class GpuWatercolorSolver {
     const layer = engine.activeLayer;
     const layerSet = engine.layerSettings ? engine.layerSettings[layer] : null;
     const alphaLock = !!(layerSet && layerSet.alphaLock);
-    const now = performance.now();
 
     if (!this._commitCanvas) {
       this._commitCanvas = document.createElement('canvas');
@@ -2418,6 +3247,7 @@ export class GpuWatercolorSolver {
       gl.uniform4f(this.drySharpenLocs.u_uvClamp, 0.5 * texel, 0.5 * texel, (boxW - 0.5) * texel, (boxH - 0.5) * texel);
       gl.uniform1f(this.drySharpenLocs.u_edge, params ? params.edge : 0.30);
       gl.uniform1f(this.drySharpenLocs.u_wetness, params ? params.wetness : 1.0);
+      gl.uniform1f(this.drySharpenLocs.u_backrun, params ? (params.backrun || 0.0) : 0.0);
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, selTex);
       gl.uniform1i(this.drySharpenLocs.u_selMask, 2);
@@ -2426,19 +3256,7 @@ export class GpuWatercolorSolver {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.activeTexture(gl.TEXTURE0);
 
-      // Update tile.vel from workVelB and snapshot into wetCache for next stroke's wet-on-wet!
-      gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
-      gl.scissor(rx0, ry0, rw, rh);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, t.vel.fbo);
-      gl.useProgram(this.progRectMap);
-      gl.uniform4f(this.rectLocs.u_srcRect, workX, workY, WORK_SIZE, WORK_SIZE);
-      gl.uniform4f(this.rectLocs.u_dstRect, t.wx, t.wy, TILE_SIZE, TILE_SIZE);
-      gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
-      gl.uniform1i(this.rectLocs.u_tex, 0);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.workVelB.tex);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-      this._saveWetTile(this.activeProj, layer, t, now);
+      // Finished stroke bakes directly into layer pigment (no cross-stroke wet cache)
 
       // Unpremultiply sharpened pigment 1:1 into workPigA at [1, 1, rw, rh]
       gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
@@ -2662,8 +3480,10 @@ export class GpuWatercolorSolver {
     };
     [
       this.workVelA, this.workVelB, this.workVelTmp, this.workPigA, this.workPigB,
-      this.workDiv, this.workPressA, this.workPressB, this.workCurl
+      this.workDiv, this.workPressA, this.workPressB, this.workCurl, this.probe1x1
     ].forEach(delTexFbo);
+    this.probe1x1 = null;
+    this._probeBuf = null;
     if (this.tipTex) {
       gl.deleteTexture(this.tipTex);
       this.tipTex = null;
@@ -2673,7 +3493,8 @@ export class GpuWatercolorSolver {
     });
     [
       this.progRectMap, this.progBlit, this.progPrep, this.progInject, this.progVort,
-      this.progConfDiv, this.progJacobi, this.progFlowEdge, this.progDrySharpen, this.progUnpremult
+      this.progConfDiv, this.progJacobi, this.progFlowEdge, this.progDrySharpen, this.progUnpremult,
+      this.progProbeBottom
     ].forEach(p => {
       if (p) gl.deleteProgram(p);
     });

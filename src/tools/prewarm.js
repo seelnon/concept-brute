@@ -320,6 +320,9 @@ function createScratchEngine(realEngine, app, scratchChunk, gpuProxy) {
       fluidHeightShield: realBrush.fluidHeightShield ?? 65,
       airUseHeightmap: false,
       airHeightSource: 'surface',
+      airBackrunEnabled: false,
+      airGravityDripEnabled: false,
+      airWaterTension: 55,
       sumiUseHeightmap: false,
       sumiHeightSource: 'surface',
       sumiQuality: realBrush.sumiQuality ?? sumiSettings.solverQuality ?? 3,
@@ -1294,7 +1297,12 @@ export async function runPhantomToolsPrewarm(app, {
       tipHardness: 45,
       pressureFlow: 30,
       useHeightmap: false,
-      heightSource: 'surface'
+      heightSource: 'surface',
+      backrunEnabled: false,
+      backrun: 0,
+      gravityDripEnabled: false,
+      gravityDrip: 0,
+      waterTension: 55
     });
 
     await warmAirSolverAsync(

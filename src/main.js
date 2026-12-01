@@ -149,6 +149,11 @@ class App {
                 this.engine.brush.sumiHeightSource = ((tipSettings.sumiHeightSource || currentSettings.sumiHeightSource) === 'layer') ? 'layer' : 'surface';
                 this.engine.brush.airUseHeightmap = !!(tipSettings.airUseHeightmap ?? currentSettings.airUseHeightmap);
                 this.engine.brush.airHeightSource = ((tipSettings.airHeightSource || currentSettings.airHeightSource) === 'layer') ? 'layer' : 'surface';
+                this.engine.brush.airBackrunEnabled = !!(tipSettings.airBackrunEnabled ?? currentSettings.airBackrunEnabled);
+                this.engine.brush.airBackrun = tipSettings.airBackrun ?? currentSettings.airBackrun ?? 55;
+                this.engine.brush.airGravityDripEnabled = !!(tipSettings.airGravityDripEnabled ?? currentSettings.airGravityDripEnabled);
+                this.engine.brush.airGravityDrip = tipSettings.airGravityDrip ?? currentSettings.airGravityDrip ?? 50;
+                this.engine.brush.airWaterTension = tipSettings.airWaterTension ?? currentSettings.airWaterTension ?? 55;
                 
                 // Sensitivity
                 this.engine.brush.speedSize = tipSettings.speedSize ?? currentSettings.speedSize ?? 0;
@@ -533,6 +538,11 @@ class App {
             airBloom: 50,
             airEdge: 30,
             airGranulation: 30,
+            airBackrunEnabled: false,
+            airBackrun: 55,
+            airGravityDripEnabled: false,
+            airGravityDrip: 50,
+            airWaterTension: 55,
             airTipPour: 100,
             airFollowStroke: false,
             airTipAngle: 0,
@@ -622,6 +632,11 @@ class App {
     map[TOOLS.AIR].airBloom = 50;
     map[TOOLS.AIR].airEdge = 30;
     map[TOOLS.AIR].airGranulation = 30;
+    map[TOOLS.AIR].airBackrunEnabled = false;
+    map[TOOLS.AIR].airBackrun = 55;
+    map[TOOLS.AIR].airGravityDripEnabled = false;
+    map[TOOLS.AIR].airGravityDrip = 50;
+    map[TOOLS.AIR].airWaterTension = 55;
     map[TOOLS.AIR].airTipPour = 100;
     map[TOOLS.AIR].airFollowStroke = false;
     map[TOOLS.AIR].airTipAngle = 0;
@@ -2132,6 +2147,11 @@ class App {
                                 if (obj.speedWater === undefined) obj.speedWater = 0;
                                 if (obj.airUseHeightmap === undefined) obj.airUseHeightmap = false;
                                 if (!obj.airHeightSource) obj.airHeightSource = 'surface';
+                                if (obj.airBackrunEnabled === undefined) obj.airBackrunEnabled = false;
+                                if (obj.airBackrun === undefined) obj.airBackrun = 55;
+                                if (obj.airGravityDripEnabled === undefined) obj.airGravityDripEnabled = false;
+                                if (obj.airGravityDrip === undefined) obj.airGravityDrip = 50;
+                                if (obj.airWaterTension === undefined) obj.airWaterTension = 55;
                             };
                             patchAirV5(migrated);
                             if (migrated.tips) {
@@ -3358,6 +3378,25 @@ class App {
         syncAirUi('adv-air-edge', 'adv-air-edge-val', 'airEdge', 30);
         syncAirUi('adv-air-granulation', 'adv-air-granulation-val', 'airGranulation', 30);
 
+        const airBackrunOn = !!getVal('airBackrunEnabled', false);
+        const chkAirBackrun = el('chk-air-backruns');
+        if (chkAirBackrun) chkAirBackrun.checked = airBackrunOn;
+        syncAirUi('adv-air-backrun', 'adv-air-backrun-val', 'airBackrun', 55);
+        const sliderAirBackrun = el('adv-air-backrun');
+        if (sliderAirBackrun) sliderAirBackrun.style.opacity = airBackrunOn ? '1' : '0.45';
+        if (this.engine?.brush) this.engine.brush.airBackrunEnabled = airBackrunOn;
+
+        const airDripOn = !!getVal('airGravityDripEnabled', false);
+        const chkAirDrip = el('chk-air-gravity-drip');
+        if (chkAirDrip) chkAirDrip.checked = airDripOn;
+        syncAirUi('adv-air-gravity-drip', 'adv-air-gravity-drip-val', 'airGravityDrip', 50);
+        syncAirUi('adv-air-water-tension', 'adv-air-water-tension-val', 'airWaterTension', 55);
+        const sliderAirDrip = el('adv-air-gravity-drip');
+        if (sliderAirDrip) sliderAirDrip.style.opacity = airDripOn ? '1' : '0.45';
+        const sliderAirTension = el('adv-air-water-tension');
+        if (sliderAirTension) sliderAirTension.style.opacity = airDripOn ? '1' : '0.45';
+        if (this.engine?.brush) this.engine.brush.airGravityDripEnabled = airDripOn;
+
         const airPourVal = getVal('airTipPour', 100);
         setValSlider('adv-air-tip-pour', 'adv-air-tip-pour-val', airPourVal, (v) => `${Math.round(v)}%`);
         setValSlider('slider-air-tip-pour', 'air-tip-pour-val', airPourVal, (v) => `${Math.round(v)}%`);
@@ -3655,6 +3694,11 @@ class App {
             airBloom: settings.airBloom ?? 50,
             airEdge: settings.airEdge ?? 30,
             airGranulation: settings.airGranulation ?? 30,
+            airBackrunEnabled: settings.airBackrunEnabled ?? false,
+            airBackrun: settings.airBackrun ?? 55,
+            airGravityDripEnabled: settings.airGravityDripEnabled ?? false,
+            airGravityDrip: settings.airGravityDrip ?? 50,
+            airWaterTension: settings.airWaterTension ?? 55,
             airTipPour: settings.airTipPour ?? 100,
             airFollowStroke: settings.airFollowStroke ?? false,
             airTipAngle: settings.airTipAngle ?? 0,
@@ -4386,6 +4430,11 @@ class App {
             settings.airBloom = 50;
             settings.airEdge = 30;
             settings.airGranulation = 30;
+            settings.airBackrunEnabled = false;
+            settings.airBackrun = 55;
+            settings.airGravityDripEnabled = false;
+            settings.airGravityDrip = 50;
+            settings.airWaterTension = 55;
             settings.airTipPour = 100;
             settings.airFollowStroke = false;
             settings.airTipAngle = 0;

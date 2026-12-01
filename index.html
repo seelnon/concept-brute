@@ -2464,6 +2464,35 @@
             <input type="range" id="adv-air-granulation" min="0" max="100" value="30" class="brutal-range">
           </div>
 
+          <!-- BACKRUNS (CAULIFLOWERS) -->
+          <div style="border: 1px solid black; padding: 5px 6px; background: white; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
+              <label for="chk-air-backruns" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Wet water pushes pigment outward into scalloped cauliflower backrun rims">BACKRUNS (CAULIFLOWERS)</label>
+              <div style="display: flex; align-items: center; gap: 4px;">
+                <span id="adv-air-backrun-val" class="slider-value" style="font-size: 8px; font-weight: bold;">55%</span>
+                <input type="checkbox" id="chk-air-backruns" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+              </div>
+            </div>
+            <input type="range" id="adv-air-backrun" min="0" max="100" value="55" class="brutal-range" style="opacity: 0.45;">
+          </div>
+
+          <!-- GRAVITY DRIPS (GOING DOWN STREAKS) -->
+          <div style="border: 1px solid black; padding: 5px 6px; background: white; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
+              <label for="chk-air-gravity-drip" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Gravity pulls wet paint into downward vertical streaks &amp; droplets">GRAVITY DRIPS</label>
+              <div style="display: flex; align-items: center; gap: 4px;">
+                <span id="adv-air-gravity-drip-val" class="slider-value" style="font-size: 8px; font-weight: bold;">50%</span>
+                <input type="checkbox" id="chk-air-gravity-drip" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+              </div>
+            </div>
+            <input type="range" id="adv-air-gravity-drip" min="0" max="100" value="50" class="brutal-range" style="opacity: 0.45;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 2px;">
+              <span style="font-size: 7px; font-weight: bold; letter-spacing: 0.2px;" title="Surface tension holds pooled water together in a dome before suddenly snapping into a drip">WATER TENSION</span>
+              <span id="adv-air-water-tension-val" class="slider-value" style="font-size: 7px; font-weight: bold;">55%</span>
+            </div>
+            <input type="range" id="adv-air-water-tension" min="0" max="100" value="55" class="brutal-range" style="opacity: 0.45;">
+          </div>
+
           <!-- TIP POUR / DRAW -->
           <div class="slider-container">
             <div class="slider-header">

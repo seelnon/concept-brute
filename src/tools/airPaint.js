@@ -34,6 +34,25 @@ function mixPremul01Ryb(prA, pgA, pbA, aA, prB, pgB, pbB, aB, t, outArr) {
   outArr[3] = outA;
 }
 
+const _airConcTmp = new Float32Array(3);
+function concentratePigmentRgb255(r, g, b, amt, outArr = _airConcTmp) {
+  const a = amt < 0 ? 0 : (amt > 1.5 ? 1.5 : amt);
+  const r0 = Math.max(0.0, Math.min(1.0, r / 255.0));
+  const g0 = Math.max(0.0, Math.min(1.0, g / 255.0));
+  const b0 = Math.max(0.0, Math.min(1.0, b / 255.0));
+  const maxC = Math.max(0.004, r0, g0, b0);
+  const minC = Math.min(r0, g0, b0);
+  const sat = Math.max(0.0, Math.min(1.0, (maxC - minC) / maxC));
+  const sT = Math.max(0.0, Math.min(1.0, sat / 0.50));
+  const sS = sT * sT * (3.0 - 2.0 * sT);
+  const pExp = 1.0 + a * 1.9;
+  const peakKeep = maxC * (1.0 - a * (0.48 * (1.0 - sS) + 0.10 * sS));
+  outArr[0] = Math.min(255.0, Math.pow(Math.max(0.005, r0 / maxC), pExp) * peakKeep * 255.0);
+  outArr[1] = Math.min(255.0, Math.pow(Math.max(0.005, g0 / maxC), pExp) * peakKeep * 255.0);
+  outArr[2] = Math.min(255.0, Math.pow(Math.max(0.005, b0 / maxC), pExp) * peakKeep * 255.0);
+  return outArr;
+}
+
 /**
  * Air Paint — Incompressible Navier-Stokes Watercolor Wash Engine
  * - Abstract 2D incompressible Navier-Stokes solver (vorticity confinement + Poisson pressure projection + semi-Lagrangian advection)
@@ -55,6 +74,11 @@ export const airSettings = {
   bloom: 50,        // 0..100
   edge: 30,         // 0..100
   granulation: 30,  // 0..100
+  backrunEnabled: false,
+  backrun: 55,      // 0..100
+  gravityDripEnabled: false,
+  gravityDrip: 50,  // 0..100
+  waterTension: 55, // 0..100
   tipPour: 100,     // 0..100 (0 = crisp Draw silhouette, 100 = wet Pour puddle)
   followStroke: false,
   tipAngle: 0,      // -180..180 deg
@@ -71,6 +95,11 @@ export function syncAirSettingsFromTip(tipSettings) {
   airSettings.bloom = tipSettings.airBloom ?? 50;
   airSettings.edge = tipSettings.airEdge ?? 30;
   airSettings.granulation = tipSettings.airGranulation ?? 30;
+  airSettings.backrunEnabled = !!tipSettings.airBackrunEnabled;
+  airSettings.backrun = tipSettings.airBackrun ?? 55;
+  airSettings.gravityDripEnabled = !!tipSettings.airGravityDripEnabled;
+  airSettings.gravityDrip = tipSettings.airGravityDrip ?? 50;
+  airSettings.waterTension = tipSettings.airWaterTension ?? 55;
   airSettings.tipPour = tipSettings.airTipPour ?? 100;
   airSettings.followStroke = !!tipSettings.airFollowStroke;
   airSettings.tipAngle = tipSettings.airTipAngle ?? 0;
@@ -422,29 +451,6 @@ function ensureAirTile(engine, ab, tx, ty) {
   lastDist.fill(-1e9);
   const lastCover = new Float32Array(len);
 
-  // Restore lingering wet paper film where live canvas pigment still exists (safe across Undo!)
-  const wetKey = getWetCacheKey(engine, tx, ty);
-  const cachedWet = _paperWetTiles.get(wetKey);
-  if (cachedWet && hasAnyPixels) {
-    const now = performance.now();
-    const dtSec = Math.max(0, (now - cachedWet.updatedAt) * 0.001);
-    const wetnessNorm = (airSettings.wetness || 0) / 100.0;
-    const dryHorizon = 4.0 + wetnessNorm * 22.0;
-    const decay = Math.exp(-dtSec / dryHorizon);
-    if (decay > 0.03) {
-      const cw = cachedWet.water;
-      const cvx = cachedWet.vx;
-      const cvy = cachedWet.vy;
-      for (let i = 0; i < len; i++) {
-        if (pixels[i * 4 + 3] > 2 && cw[i] > 0.01) {
-          water[i] = cw[i] * decay;
-          vx[i] = cvx[i] * decay * 0.6;
-          vy[i] = cvy[i] * decay * 0.6;
-        }
-      }
-    }
-  }
-
   tile = { tx, ty, wx, wy, pixels, water, vx, vy, lastDist, lastCover };
   ab.tiles.set(key, tile);
   return tile;
@@ -739,6 +745,11 @@ function syncAirSettingsFromEngine(engine) {
   if (b.airBloom !== undefined) airSettings.bloom = b.airBloom;
   if (b.airEdge !== undefined) airSettings.edge = b.airEdge;
   if (b.airGranulation !== undefined) airSettings.granulation = b.airGranulation;
+  if (b.airBackrunEnabled !== undefined) airSettings.backrunEnabled = !!b.airBackrunEnabled;
+  if (b.airBackrun !== undefined) airSettings.backrun = b.airBackrun;
+  if (b.airGravityDripEnabled !== undefined) airSettings.gravityDripEnabled = !!b.airGravityDripEnabled;
+  if (b.airGravityDrip !== undefined) airSettings.gravityDrip = b.airGravityDrip;
+  if (b.airWaterTension !== undefined) airSettings.waterTension = b.airWaterTension;
   if (b.airTipPour !== undefined) airSettings.tipPour = b.airTipPour;
   if (b.airFollowStroke !== undefined) airSettings.followStroke = !!b.airFollowStroke;
   if (b.airTipAngle !== undefined) airSettings.tipAngle = b.airTipAngle;
@@ -888,6 +899,9 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
   const bloomRatio = Math.max(0.0, Math.min(1.0, airSettings.bloom / 100.0));
   const edgeRatio = Math.max(0.0, Math.min(1.0, airSettings.edge / 100.0));
   const granRatio = Math.max(0.0, Math.min(1.0, airSettings.granulation / 100.0));
+  const backrunRatio = airSettings.backrunEnabled ? Math.max(0.0, Math.min(1.0, (airSettings.backrun ?? 55) / 100.0)) : 0.0;
+  const dripRatio = airSettings.gravityDripEnabled ? Math.max(0.0, Math.min(1.0, (airSettings.gravityDrip ?? 50) / 100.0)) : 0.0;
+  const tensionRatio = Math.max(0.0, Math.min(1.0, (airSettings.waterTension ?? 55) / 100.0));
 
   const effPressure = engine?.brush?.pressureEnabled ? pressure : 1.0;
   const pFlowInf = (airSettings.pressureFlow ?? 35) / 100.0;
@@ -917,10 +931,11 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
   const bleedR = radius * (1.18 + bloomRatio * 0.34 + streamRatio * 0.22);
   const patchPad = Math.ceil(Math.max(18, bleedR * 0.25)) + 10 + simStep * 2;
 
+  const dripDownPad = dripRatio > 0.01 ? Math.ceil(36 + dripRatio * (76 + radius * 0.45)) : 0;
   let minX = Math.min(from.x, to.x) - bleedR;
   let maxX = Math.max(from.x, to.x) + bleedR;
   let minY = Math.min(from.y, to.y) - bleedR;
-  let maxY = Math.max(from.y, to.y) + bleedR;
+  let maxY = Math.max(from.y, to.y) + bleedR + dripDownPad;
 
   // Include active Navier-Stokes streamers gently in bbox
   for (let i = 0; i < ab.streamers.length; i++) {
@@ -996,7 +1011,6 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
   const jetScale = (0.35 + 1.35 * streamRatio) * (0.35 + 0.65 * wetnessRatio);
   const pushSpeed = Math.min(2.2, (dist / simStep) * 0.32) * jetScale;
   const curlSwirl = (0.28 + 0.95 * streamRatio) * (0.4 + 0.6 * wetnessRatio);
-  const inputWaterLevel = 0.22 + 0.78 * wetnessRatio;
 
   const dirAngle = computeAirTipAngle(engine, dirX, dirY, pointAngle);
   const rotCos = dirAngle.cosR;
@@ -1060,8 +1074,11 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
               u += (dirX * pushSpeed * prox * tipMask + curl.vx * curlSwirl * lobe * 0.45 * tipMask + pourOutX);
               v += (dirY * pushSpeed * prox * tipMask + curl.vy * curlSwirl * lobe * 0.45 * tipMask + pourOutY);
               const waterScale = 0.24 + 0.76 * tipPourRatio;
-              const injW = Math.min(1.0, Math.max(tipSample.a, tipSample.bump * tipPourRatio) * inputWaterLevel * (0.45 + 0.55 * flowFactor) * waterScale);
-              if (injW > w) w = injW;
+              const baseInjW = Math.min(0.78, Math.max(tipSample.a, tipSample.bump * tipPourRatio) * (0.24 + 0.56 * wetnessRatio) * (0.48 + 0.52 * flowFactor) * waterScale);
+              const covT = Math.max(0.0, Math.min(1.0, (_nsCov[gIdx] - 0.10) / 0.55));
+              const rewetRoom = 1.0 - 0.65 * (covT * covT * (3.0 - 2.0 * covT));
+              const accumW = w > 0.05 ? Math.min(1.0, w + baseInjW * 0.24 * rewetRoom * wetnessRatio) : baseInjW;
+              w = Math.max(w, baseInjW, accumW);
             }
           } else {
             if (prox > 0.01) {
@@ -1069,8 +1086,11 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
               v += (dirY * pushSpeed * prox + curl.vy * curlSwirl * lobe * 0.45);
             }
             const puddleProfile = dNorm < 1.05 ? Math.max(0.0, 1.0 - (dNorm / 1.05) * (dNorm / 1.05)) : 0.0;
-            const injW = Math.min(1.0, Math.sqrt(puddleProfile) * inputWaterLevel * (0.45 + 0.55 * flowFactor));
-            if (injW > w) w = injW;
+            const baseInjW = Math.min(0.78, Math.sqrt(puddleProfile) * (0.24 + 0.56 * wetnessRatio) * (0.48 + 0.52 * flowFactor));
+            const covT = Math.max(0.0, Math.min(1.0, (_nsCov[gIdx] - 0.10) / 0.55));
+            const rewetRoom = 1.0 - 0.65 * (covT * covT * (3.0 - 2.0 * covT));
+            const accumW = w > 0.05 ? Math.min(1.0, w + baseInjW * 0.24 * rewetRoom * wetnessRatio) : baseInjW;
+            w = Math.max(w, baseInjW, accumW);
           }
         }
       }
@@ -1097,7 +1117,7 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
   // -----------------------------------------------------------------
   // 2. INCOMPRESSIBLE NAVIER-STOKES: VORTICITY + PRESSURE PROJECTION
   // -----------------------------------------------------------------
-  if (streamRatio > 0.02 || wetnessRatio > 0.15) {
+  if (streamRatio > 0.02 || wetnessRatio > 0.15 || backrunRatio > 0.01 || dripRatio > 0.01) {
     // 2a. Compute vorticity omega = dv/dx - du/dy
     _nsOmega.fill(0, 0, numCells);
     for (let gy = 1; gy < rows - 1; gy++) {
@@ -1326,7 +1346,15 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
       const wR = inR ? _nsW0[i + 1] : 0;
       const wT = inT ? _nsW0[i - cols] : 0;
       const wB = inB ? _nsW0[i + cols] : 0;
-      const maxNbW = Math.max(wHere, wL, wR, wT, wB);
+      let maxNbW = Math.max(wHere, wL, wR, wT, wB);
+      if (dripRatio > 0.01) {
+        const l3Gx = Math.max(0, gx - Math.max(1, Math.round(3.0 / simStep)));
+        const r3Gx = Math.min(cols - 1, gx + Math.max(1, Math.round(3.0 / simStep)));
+        const wL3 = (!hasSel || _nsSel[row + l3Gx]) ? _nsW0[row + l3Gx] : 0;
+        const wR3 = (!hasSel || _nsSel[row + r3Gx]) ? _nsW0[row + r3Gx] : 0;
+        if (wL3 > maxNbW) maxNbW = wL3;
+        if (wR3 > maxNbW) maxNbW = wR3;
+      }
       if (maxNbW <= 0.008) continue;
 
       const wetMobility = Math.min(0.85, Math.max(0.0, (maxNbW - 0.008) * 2.4));
@@ -1359,38 +1387,319 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
 
       const worldX = rawX0 + gx * simStep;
       const tooth = samplePaperTooth(worldX, worldY);
-      const grainDiff = 1.0 - granRatio * 0.35 * (1.0 - tooth);
-      const diffRate = Math.min(0.42, diffBase * wetMobility * grainDiff);
 
-      // 4-neighbor capillary bleed (substitute center pigment/water outside selection wall)
-      const nbPR = ((inL ? _nsPR0[i - 1] : _nsPR0[i]) + (inR ? _nsPR0[i + 1] : _nsPR0[i]) + (inT ? _nsPR0[i - cols] : _nsPR0[i]) + (inB ? _nsPR0[i + cols] : _nsPR0[i])) * 0.25;
-      const nbPG = ((inL ? _nsPG0[i - 1] : _nsPG0[i]) + (inR ? _nsPG0[i + 1] : _nsPG0[i]) + (inT ? _nsPG0[i - cols] : _nsPG0[i]) + (inB ? _nsPG0[i + cols] : _nsPG0[i])) * 0.25;
-      const nbPB = ((inL ? _nsPB0[i - 1] : _nsPB0[i]) + (inR ? _nsPB0[i + 1] : _nsPB0[i]) + (inT ? _nsPB0[i - cols] : _nsPB0[i]) + (inB ? _nsPB0[i + cols] : _nsPB0[i])) * 0.25;
-      const nbA = ((inL ? _nsA0[i - 1] : _nsA0[i]) + (inR ? _nsA0[i + 1] : _nsA0[i]) + (inT ? _nsA0[i - cols] : _nsA0[i]) + (inB ? _nsA0[i + cols] : _nsA0[i])) * 0.25;
-      const nbW = ((inL ? wL : wHere) + (inR ? wR : wHere) + (inT ? wT : wHere) + (inB ? wB : wHere)) * 0.25;
+      // Evaluate discrete smooth paper/layer drip channels & flanking paper resistance
+      let chWallMask = 0.0;
+      let chSlopeX = 0.0;
+      let chThresh = 0.5;
+      let chSiteRun = 0.5;
+      let nearChanX = worldX;
+      let nearChanThresh = 1.0;
+      let nearChanDist = 999.0;
+      let nearChanHalfW = 2.4;
+      let nearChanSiteRun = 0.5;
+      let nearChanSlopeX = 0.0;
+      let effChannelMask = 0.0;
+      let isBeadZone = 0.0;
+      let teardropZone = 0.0;
+      let slowOrStopped = 0.0;
+      let paperResist = 0.22;
+      let inDripLine = 0.0;
+      let dryFlankBarrier = 0.0;
+      let nearChanW = 0.0;
+      let nearChanVelY = 0.0;
+      let nearChanDnW = 0.0;
+      let nearChanDnVY = 0.0;
+      let nearChanUp3W = 0.0;
+      let nearChanUp3VelY = 0.0;
+      let nearChanUp6W = 0.0;
+      let nearChanBroken = 0.0;
+      let nearChanDomeW = 0.0;
+      let distFromBottom = 20.0;
+      let teardropEffHalfW = 2.4;
+      let ncI = i;
+      let ncGx = gx;
 
-      const advBlend = Math.min(0.45, streamRatio * 0.35 * wetMobility);
-      const physMix = (engine.physicalColorMix !== false);
-      let outPR, outPG, outPB, outA;
-      if (physMix) {
-        mixPremul01Ryb(
-          _nsPR0[i] / 255.0, _nsPG0[i] / 255.0, _nsPB0[i] / 255.0, _nsA0[i],
-          advPR / 255.0, advPG / 255.0, advPB / 255.0, advA,
-          advBlend, _airMixTmp
+      const dn1I = i + cols;
+      const dn2I = Math.min(rows - 1, gy + 2) * cols + gx;
+      const wDn = (!hasSel || _nsSel[dn1I]) ? _nsW0[dn1I] : 0;
+      const wDn2 = (!hasSel || _nsSel[dn2I]) ? _nsW0[dn2I] : 0;
+      const covHere = _nsCov ? _nsCov[i] : 0.0;
+      const inWashFootprint = Math.max(0.0, Math.min(1.0, (covHere - 0.012) / 0.058));
+      const outsideWash = 1.0 - inWashFootprint;
+      const dryBelow = Math.max(0.0, Math.min(1.0, (0.14 - Math.min(wDn, wDn2)) / 0.11));
+
+      if (dripRatio > 0.01) {
+        let bestScore = 999.0;
+        const resistBias = (tooth - 0.5) * 0.08;
+        const gRelief = (0.5 - dripRatio) * 0.14;
+        const tensionCurve = tensionRatio * tensionRatio * 0.45 + tensionRatio * 0.55;
+        const tensionBase = 0.20 + 0.98 * tensionCurve;
+
+        const cid1 = Math.floor(worldX / 72.0);
+        for (let k = -1; k <= 1; k++) {
+          const id = cid1 + k;
+          const h1 = Math.abs(Math.sin(id * 127.1 + 311.7) * 43758.5453) % 1;
+          const h2 = Math.abs(Math.sin(id * 269.5 + 183.3) * 43758.5453) % 1;
+          const h3 = Math.abs(Math.sin(id * 419.3 + 91.1) * 43758.5453) % 1;
+          const h4 = Math.abs(Math.sin(id * 311.9 + 57.7) * 43758.5453) % 1;
+          const hp1 = Math.abs(Math.sin(id * 73.1 + 19.3) * 43758.5453) % 1;
+          const hp2 = Math.abs(Math.sin(id * 191.3 + 83.7) * 43758.5453) % 1;
+          const y1 = worldY * 0.0085 + hp1 * 6.28318;
+          const y2 = worldY * 0.023 + hp2 * 6.28318;
+          const y3 = worldY * 0.049 + hp1 * 6.28318 * 0.7;
+          const cx = (id + 0.5 + (h1 - 0.5) * 0.62) * 72.0 + Math.sin(y1) * 3.6 + Math.sin(y2) * 1.7 + Math.sin(y3) * 0.65;
+          const sl = Math.cos(y1) * (3.6 * 0.0085) + Math.cos(y2) * (1.7 * 0.023) + Math.cos(y3) * (0.65 * 0.049);
+          const halfW = (1.75 + 1.20 * h2) * (0.86 + 0.22 * dripRatio) + Math.sin(worldY * 0.037 + hp2 * 6.28318) * 0.22;
+          const chanVar = -0.06 + 0.20 * h3;
+          const thresh = Math.max(0.14, Math.min(1.42, tensionBase + chanVar + gRelief + resistBias));
+          const siteRun = 0.30 + 0.70 * h4;
+          const dPx = Math.abs(worldX - cx);
+          const e0 = halfW + 1.20;
+          const e1 = Math.max(0.25, halfW - 1.05);
+          const wt = Math.max(0.0, Math.min(1.0, (e0 - dPx) / Math.max(0.05, e0 - e1)));
+          const wm = wt * wt * (3.0 - 2.0 * wt);
+          if (wm > chWallMask) {
+            chWallMask = wm; chSlopeX = sl; chThresh = thresh; chSiteRun = siteRun;
+          }
+          if (dPx < 28.0) {
+            const sc = thresh + dPx * 0.006;
+            if (sc < bestScore) {
+              bestScore = sc; nearChanX = cx; nearChanThresh = thresh; nearChanDist = dPx;
+              nearChanHalfW = halfW; nearChanSiteRun = siteRun; nearChanSlopeX = sl;
+            }
+          }
+        }
+
+        const cid2 = Math.floor((worldX + 11.7) / 42.0);
+        for (let k = -1; k <= 1; k++) {
+          const id = cid2 + k;
+          const h1 = Math.abs(Math.sin(id * 203.9 + 71.7) * 43758.5453) % 1;
+          const h2 = Math.abs(Math.sin(id * 317.5 + 19.3) * 43758.5453) % 1;
+          const h3 = Math.abs(Math.sin(id * 419.2 + 123.4) * 43758.5453) % 1;
+          const h4 = Math.abs(Math.sin(id * 509.3 + 41.1) * 43758.5453) % 1;
+          const hp1 = Math.abs(Math.sin(id * 251.1 + 41.3) * 43758.5453) % 1;
+          const hp2 = Math.abs(Math.sin(id * 389.7 + 99.1) * 43758.5453) % 1;
+          const y1 = worldY * 0.010 + hp1 * 6.28318;
+          const y2 = worldY * 0.027 + hp2 * 6.28318;
+          const y3 = worldY * 0.055 + hp2 * 6.28318 * 0.6;
+          const cx = (id + 0.5 + (h1 - 0.5) * 0.60) * 42.0 - 11.7 + Math.sin(y1) * 2.8 + Math.sin(y2) * 1.3 + Math.sin(y3) * 0.55;
+          const sl = Math.cos(y1) * (2.8 * 0.010) + Math.cos(y2) * (1.3 * 0.027) + Math.cos(y3) * (0.55 * 0.055);
+          const halfW = (1.35 + 0.90 * h2) * (0.86 + 0.18 * dripRatio) + Math.sin(worldY * 0.043 + hp1 * 6.28318) * 0.18;
+          const chanVar2 = -0.04 + 0.16 * h3;
+          const thresh = Math.max(0.22, Math.min(1.52, tensionBase + 0.14 + chanVar2 + gRelief + resistBias));
+          const siteRun = 0.20 + 0.68 * h4;
+          const dPx = Math.abs(worldX - cx);
+          const e0 = halfW + 1.10;
+          const e1 = Math.max(0.25, halfW - 1.00);
+          const wt = Math.max(0.0, Math.min(1.0, (e0 - dPx) / Math.max(0.05, e0 - e1)));
+          const wm = wt * wt * (3.0 - 2.0 * wt);
+          if (wm > chWallMask) {
+            chWallMask = wm; chSlopeX = sl; chThresh = thresh; chSiteRun = siteRun;
+          }
+          if (dPx < 28.0) {
+            const sc = thresh + dPx * 0.006;
+            if (sc < bestScore) {
+              bestScore = sc; nearChanX = cx; nearChanThresh = thresh; nearChanDist = dPx;
+              nearChanHalfW = halfW; nearChanSiteRun = siteRun; nearChanSlopeX = sl;
+            }
+          }
+        }
+
+        effChannelMask = chWallMask;
+        teardropEffHalfW = nearChanHalfW;
+        const chanTooth = samplePaperTooth(nearChanX, worldY);
+        paperResist = Math.max(0.20, Math.min(0.54,
+          0.24 + (1.0 - dripRatio) * 0.12 + (1.0 - nearChanSiteRun) * 0.10 + (chanTooth - 0.5) * 0.04
+        ));
+
+        if (nearChanDist < 28.0) {
+          ncGx = Math.max(0, Math.min(cols - 1, Math.round(gx + (nearChanX - worldX) / simStep)));
+          const ncDnGy = Math.min(rows - 1, gy + Math.max(1, Math.round(3.0 / simStep)));
+          const ncUp3Gy = Math.max(0, gy - Math.max(1, Math.round(3.0 / simStep)));
+          const ncUp6Gy = Math.max(0, gy - Math.max(2, Math.round(6.0 / simStep)));
+          const ncUp14Gy = Math.max(0, gy - Math.max(3, Math.round(14.0 / simStep)));
+          const ncUp24Gy = Math.max(0, gy - Math.max(4, Math.round(24.0 / simStep)));
+          ncI = gy * cols + ncGx;
+          const ncDnI = ncDnGy * cols + Math.max(0, Math.min(cols - 1, Math.round(ncGx + nearChanSlopeX * 3.0 / simStep)));
+          const ncUp3I = ncUp3Gy * cols + Math.max(0, Math.min(cols - 1, Math.round(ncGx - nearChanSlopeX * 3.0 / simStep)));
+          const ncUp6I = ncUp6Gy * cols + Math.max(0, Math.min(cols - 1, Math.round(ncGx - nearChanSlopeX * 6.0 / simStep)));
+          const ncUp14I = ncUp14Gy * cols + Math.max(0, Math.min(cols - 1, Math.round(ncGx - nearChanSlopeX * 14.0 / simStep)));
+          const ncUp24I = ncUp24Gy * cols + Math.max(0, Math.min(cols - 1, Math.round(ncGx - nearChanSlopeX * 24.0 / simStep)));
+
+          nearChanW = (!hasSel || _nsSel[ncI]) ? _nsW0[ncI] : 0;
+          nearChanVelY = (!hasSel || _nsSel[ncI]) ? Math.max(0, _nsV0[ncI]) : 0;
+          nearChanDnW = (!hasSel || _nsSel[ncDnI]) ? _nsW0[ncDnI] : 0;
+          nearChanDnVY = (!hasSel || _nsSel[ncDnI]) ? Math.max(0, _nsV0[ncDnI]) : 0;
+          nearChanUp3W = (!hasSel || _nsSel[ncUp3I]) ? _nsW0[ncUp3I] : 0;
+          nearChanUp3VelY = (!hasSel || _nsSel[ncUp3I]) ? Math.max(0, _nsV0[ncUp3I]) : 0;
+          nearChanUp6W = (!hasSel || _nsSel[ncUp6I]) ? _nsW0[ncUp6I] : 0;
+          const nearChanUp14W = (!hasSel || _nsSel[ncUp14I]) ? _nsW0[ncUp14I] : 0;
+          const nearChanUp24W = (!hasSel || _nsSel[ncUp24I]) ? _nsW0[ncUp24I] : 0;
+          const ncOff4 = Math.max(1, Math.round(4.0 / simStep));
+          const ncL4I = gy * cols + Math.max(0, ncGx - ncOff4);
+          const ncR4I = gy * cols + Math.min(cols - 1, ncGx + ncOff4);
+          const ncL4W = (!hasSel || _nsSel[ncL4I]) ? _nsW0[ncL4I] : nearChanW;
+          const ncR4W = (!hasSel || _nsSel[ncR4I]) ? _nsW0[ncR4I] : nearChanW;
+          nearChanDomeW = (nearChanW + ncL4W + ncR4W) / 3.0;
+
+          const ssCol = (val) => {
+            const t = Math.max(0.0, Math.min(1.0, (val - 0.18) / 0.64));
+            return t * t * (3.0 - 2.0 * t);
+          };
+          const chanColDepth = 0.25 * (ssCol(nearChanUp3W) + ssCol(nearChanUp6W) + ssCol(nearChanUp14W) + ssCol(nearChanUp24W));
+          const chanPoolW = nearChanW * (1.0 - 0.40 * tensionRatio) + Math.min(nearChanW, nearChanDomeW + 0.05) * (0.40 * tensionRatio);
+          const cpTail = Math.max(0.0, Math.min(1.0, (chanPoolW - 0.84) / 0.16));
+          const nearChanHead = chanPoolW * 0.72 + chanColDepth * 0.40 + (cpTail * cpTail * (3.0 - 2.0 * cpTail)) * 0.16;
+
+          const snapH = 0.055 - 0.040 * tensionRatio;
+          const bmT = Math.max(0.0, Math.min(1.0, (nearChanHead - (nearChanThresh - snapH)) / (snapH * 2.3)));
+          const breachMouth = bmT * bmT * (3.0 - 2.0 * bmT);
+          const dnVelGate = Math.max(0.0, Math.min(1.0, (nearChanDnVY - 0.32) / 0.38)) * Math.max(0.0, Math.min(1.0, (nearChanDnW - 0.06) / 0.10));
+          nearChanBroken = Math.min(1.0, Math.max(
+            breachMouth * 0.90,
+            Math.max(0.0, Math.min(1.0, (nearChanDnW - 0.08) / 0.12)),
+            dnVelGate
+          ));
+
+          let wetBelow = 0.0;
+          if (Math.max(nearChanW, nearChanUp3W) > 0.04 && outsideWash > 0.06) {
+            const maxStep = Math.max(1, Math.round(14.0 / simStep));
+            for (let dgy = 1; dgy <= maxStep; dgy++) {
+              const ty = Math.min(rows - 1, gy + dgy);
+              const tx = Math.max(0, Math.min(cols - 1, Math.round(ncGx + nearChanSlopeX * dgy)));
+              const ti = ty * cols + tx;
+              const dw = (!hasSel || _nsSel[ti]) ? _nsW0[ti] : 0;
+              const sw = Math.max(0.0, Math.min(1.0, (dw - 0.04) / 0.12));
+              wetBelow += (sw * sw * (3.0 - 2.0 * sw)) * simStep;
+            }
+          } else {
+            wetBelow = 14.0;
+          }
+          const hereSw = Math.max(0.0, Math.min(1.0, (nearChanW - 0.04) / 0.12));
+          distFromBottom = wetBelow + (hereSw * hereSw * (3.0 - 2.0 * hereSw)) * 0.5 * simStep;
+
+          const chanSupply = Math.max(nearChanW, nearChanUp3W, nearChanUp6W * 0.96);
+          const chanHeadV = Math.max(nearChanVelY, nearChanUp3VelY);
+          const chanDrive = chanSupply + Math.min(0.12, Math.max(0.0, chanHeadV * 0.09)) + dripRatio * 0.06;
+          const ssFront1 = Math.max(0.0, Math.min(1.0, (Math.max(nearChanW, nearChanUp3W) - 0.05) / 0.11));
+          const frontPresence = ssFront1 * ssFront1 * (3.0 - 2.0 * ssFront1);
+          const tdS = Math.max(0.0, Math.min(1.0, (14.5 - distFromBottom) / 12.5));
+          teardropZone = Math.min(1.0, outsideWash * frontPresence * (tdS * tdS * (3.0 - 2.0 * tdS)));
+
+          const slT0 = Math.max(0.0, Math.min(1.0, (paperResist + 0.20 - chanDrive) / 0.22));
+          const slT1 = Math.max(0.0, Math.min(1.0, (chanDrive - (paperResist - 0.12)) / 0.14));
+          const slowingAtTip = (slT0 * slT0 * (3.0 - 2.0 * slT0)) * (slT1 * slT1 * (3.0 - 2.0 * slT1));
+          const stT0 = Math.max(0.0, Math.min(1.0, (0.58 - chanHeadV) / 0.50));
+          const stalledFront = (stT0 * stT0 * (3.0 - 2.0 * stT0)) * frontPresence;
+          slowOrStopped = Math.min(1.0, Math.max(slowingAtTip, 0.65 * stalledFront));
+          isBeadZone = Math.min(1.0, teardropZone * (0.42 + 0.58 * slowOrStopped));
+
+          const rStem = nearChanHalfW;
+          const rBulb = rStem * (1.16 + 0.46 * slowOrStopped);
+          let capHalfW = rBulb;
+          if (distFromBottom < rBulb) {
+            const dyCirc = Math.max(0.0, rBulb - (distFromBottom + 0.22));
+            capHalfW = Math.sqrt(Math.max(0.16, rBulb * rBulb - dyCirc * dyCirc));
+          } else {
+            const nt = Math.max(0.0, Math.min(1.0, (distFromBottom - rBulb) / Math.max(0.5, 13.5 - rBulb)));
+            const nts = nt * nt * (3.0 - 2.0 * nt);
+            capHalfW = rBulb * (1.0 - nts) + rStem * nts;
+          }
+          const wpBlend = outsideWash * frontPresence;
+          teardropEffHalfW = rStem * (1.0 - wpBlend) + capHalfW * wpBlend;
+          const b0 = teardropEffHalfW + 0.85;
+          const b1 = Math.max(0.15, teardropEffHalfW - 0.65);
+          const bt = Math.max(0.0, Math.min(1.0, (b0 - nearChanDist) / Math.max(0.05, b0 - b1)));
+          const beadMask = bt * bt * (3.0 - 2.0 * bt);
+          const headBlend = (tdS * tdS * (3.0 - 2.0 * tdS)) * wpBlend;
+          if (headBlend > 0.02) {
+            effChannelMask = chWallMask * (1.0 - headBlend) + beadMask * headBlend;
+            if (effChannelMask > chWallMask) {
+              chSlopeX = nearChanSlopeX;
+              chSiteRun = nearChanSiteRun;
+              chThresh = nearChanThresh;
+            }
+          }
+        }
+
+        const vLy = inL ? Math.max(0.0, _nsV0[i - 1]) : 0.0;
+        const vRy = inR ? Math.max(0.0, _nsV0[i + 1]) : 0.0;
+        const vTy = inT ? Math.max(0.0, _nsV0[i - cols]) : 0.0;
+        const runningDripCol = Math.max(
+          Math.max(0.0, Math.min(1.0, (Math.max(v, vTy, nearChanVelY) - 0.22) / 0.32)) * Math.max(0.0, Math.min(1.0, (Math.max(wHere, wT, nearChanW) - 0.04) / 0.10)),
+          teardropZone * 0.90
         );
-        outPR = _airMixTmp[0] * 255.0;
-        outPG = _airMixTmp[1] * 255.0;
-        outPB = _airMixTmp[2] * 255.0;
-        outA = _airMixTmp[3];
-      } else {
-        outPR = _nsPR0[i] * (1.0 - advBlend) + advPR * advBlend;
-        outPG = _nsPG0[i] * (1.0 - advBlend) + advPG * advBlend;
-        outPB = _nsPB0[i] * (1.0 - advBlend) + advPB * advBlend;
-        outA = _nsA0[i] * (1.0 - advBlend) + advA * advBlend;
+        if (effChannelMask > 0.02 && outsideWash > 0.15 && runningDripCol > 0.05) {
+          inDripLine = effChannelMask * outsideWash * runningDripCol;
+          _nsU[i] = _nsU[i] * (1.0 - 0.88 * inDripLine) + Math.max(_nsV[i], 0.0) * chSlopeX * (0.88 * inDripLine);
+        }
+
+        const adjFast = Math.max(
+          Math.max(0.0, Math.min(1.0, (vLy - 0.24) / 0.30)) * Math.max(0.0, Math.min(1.0, (wL - 0.04) / 0.10)),
+          Math.max(0.0, Math.min(1.0, (vRy - 0.24) / 0.30)) * Math.max(0.0, Math.min(1.0, (wR - 0.04) / 0.10))
+        );
+        const flankOuterR = teardropEffHalfW + 6.5;
+        const flankInnerR = teardropEffHalfW + 0.65;
+        const flankZone = Math.max(0.0, Math.min(1.0, (0.16 - effChannelMask) / 0.15)) * Math.max(0.0, Math.min(1.0, (flankOuterR - nearChanDist) / Math.max(0.5, flankOuterR - flankInnerR)));
+        const dryMargin = Math.max(0.0, Math.min(1.0, (0.16 - wHere) / 0.12)) * outsideWash;
+        const tipPerimeterLock = Math.max(nearChanBroken, adjFast, teardropZone * Math.max(0.0, Math.min(1.0, (0.14 - effChannelMask) / 0.13)));
+        dryFlankBarrier = Math.min(1.0, flankZone * tipPerimeterLock * dryMargin);
+        if (dryFlankBarrier > 0.05) {
+          _nsU[i] *= (1.0 - dryFlankBarrier);
+        }
+      }
+      const dripWallSuppress = Math.min(0.98, Math.max(inDripLine * 0.86, dryFlankBarrier * 0.98, teardropZone * 0.84));
+      const allowHorizWick = 1.0 - dripWallSuppress;
+
+      const grainDiff = 1.0 - granRatio * 0.35 * (1.0 - tooth);
+      const diffRate = Math.min(0.42, diffBase * wetMobility * grainDiff) * allowHorizWick;
+
+      // 4-neighbor capillary bleed (left/right paper wall resistance blocks sideways bleed on running drips)
+      const wSideScale = allowHorizWick > 0.12 ? allowHorizWick : 0.0;
+      const nbW_wt = wSideScale * 2.0 + 2.0;
+      const nbPR = ((inL ? _nsPR0[i - 1] : _nsPR0[i]) * wSideScale + (inR ? _nsPR0[i + 1] : _nsPR0[i]) * wSideScale + (inT ? _nsPR0[i - cols] : _nsPR0[i]) + (inB ? _nsPR0[i + cols] : _nsPR0[i])) / nbW_wt;
+      const nbPG = ((inL ? _nsPG0[i - 1] : _nsPG0[i]) * wSideScale + (inR ? _nsPG0[i + 1] : _nsPG0[i]) * wSideScale + (inT ? _nsPG0[i - cols] : _nsPG0[i]) + (inB ? _nsPG0[i + cols] : _nsPG0[i])) / nbW_wt;
+      const nbPB = ((inL ? _nsPB0[i - 1] : _nsPB0[i]) * wSideScale + (inR ? _nsPB0[i + 1] : _nsPB0[i]) * wSideScale + (inT ? _nsPB0[i - cols] : _nsPB0[i]) + (inB ? _nsPB0[i + cols] : _nsPB0[i])) / nbW_wt;
+      const nbA = ((inL ? _nsA0[i - 1] : _nsA0[i]) * wSideScale + (inR ? _nsA0[i + 1] : _nsA0[i]) * wSideScale + (inT ? _nsA0[i - cols] : _nsA0[i]) + (inB ? _nsA0[i + cols] : _nsA0[i])) / nbW_wt;
+      const nbW = ((inL ? wL : wHere) * wSideScale + (inR ? wR : wHere) * wSideScale + (inT ? wT : wHere) + (inB ? wB : wHere)) / nbW_wt;
+
+      const advBlend = Math.min(0.45, streamRatio * 0.35 * wetMobility) * (1.0 - dryFlankBarrier * 0.96);
+      const physMix = (engine.physicalColorMix !== false);
+      let outPR = _nsPR0[i];
+      let outPG = _nsPG0[i];
+      let outPB = _nsPB0[i];
+      let outA = _nsA0[i];
+      if (advA > 0.004 && advBlend > 0.002) {
+        if (physMix) {
+          mixPremul01Ryb(
+            _nsPR0[i] / 255.0, _nsPG0[i] / 255.0, _nsPB0[i] / 255.0, _nsA0[i],
+            advPR / 255.0, advPG / 255.0, advPB / 255.0, advA,
+            advBlend, _airMixTmp
+          );
+          outPR = _airMixTmp[0] * 255.0;
+          outPG = _airMixTmp[1] * 255.0;
+          outPB = _airMixTmp[2] * 255.0;
+          outA = _airMixTmp[3];
+        } else {
+          outPR = _nsPR0[i] * (1.0 - advBlend) + advPR * advBlend;
+          outPG = _nsPG0[i] * (1.0 - advBlend) + advPG * advBlend;
+          outPB = _nsPB0[i] * (1.0 - advBlend) + advPB * advBlend;
+          outA = _nsA0[i] * (1.0 - advBlend) + advA * advBlend;
+        }
+        if (_nsA0[i] > 0.01 && outA < _nsA0[i]) {
+          const keepA = Math.max(_nsA0[i] * 0.992, outA);
+          if (outA > 0.002) {
+            const sc = keepA / outA;
+            outPR *= sc; outPG *= sc; outPB *= sc;
+          }
+          outA = keepA;
+        }
       }
       let outW = _nsW0[i] * (1.0 - advBlend) + advW * advBlend;
 
-      if (diffRate > 0.002) {
+      if (diffRate > 0.002 && nbA > 0.004) {
+        const prevDA = outA;
         if (physMix) {
           mixPremul01Ryb(
             outPR / 255.0, outPG / 255.0, outPB / 255.0, outA,
@@ -1407,7 +1716,424 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
           outPB = outPB * (1.0 - diffRate) + nbPB * diffRate;
           outA = outA * (1.0 - diffRate) + nbA * diffRate;
         }
+        if (prevDA > 0.01 && outA < prevDA) {
+          const keepA = Math.max(prevDA * 0.992, outA);
+          if (outA > 0.002) {
+            const sc = keepA / outA;
+            outPR *= sc; outPG *= sc; outPB *= sc;
+          }
+          outA = keepA;
+        }
         outW = outW * (1.0 - diffRate * 0.85) + nbW * (diffRate * 0.85);
+      }
+
+      // Wet-to-wet contact mixing across adjacent active moisture (respects side-wall resistance on drip lines)
+      const maxShareW = Math.max(
+        allowHorizWick * Math.min(outW, inL ? wL : 0),
+        allowHorizWick * Math.min(outW, inR ? wR : 0),
+        Math.min(outW, inT ? wT : 0),
+        Math.min(outW, inB ? wB : 0)
+      );
+      if (maxShareW > 0.05 && dryFlankBarrier < 0.4) {
+        let sumW = 0, sumPR = 0, sumPG = 0, sumPB = 0, sumA = 0;
+        if (allowHorizWick > 0.12 && inL && wL > 0.04 && _nsA0[i - 1] > 0.003) { const ww = Math.min(outW, wL) * allowHorizWick; sumPR += _nsPR0[i - 1] * ww; sumPG += _nsPG0[i - 1] * ww; sumPB += _nsPB0[i - 1] * ww; sumA += _nsA0[i - 1] * ww; sumW += ww; }
+        if (allowHorizWick > 0.12 && inR && wR > 0.04 && _nsA0[i + 1] > 0.003) { const ww = Math.min(outW, wR) * allowHorizWick; sumPR += _nsPR0[i + 1] * ww; sumPG += _nsPG0[i + 1] * ww; sumPB += _nsPB0[i + 1] * ww; sumA += _nsA0[i + 1] * ww; sumW += ww; }
+        if (inT && wT > 0.04 && _nsA0[i - cols] > 0.003) { const ww = Math.min(outW, wT); sumPR += _nsPR0[i - cols] * ww; sumPG += _nsPG0[i - cols] * ww; sumPB += _nsPB0[i - cols] * ww; sumA += _nsA0[i - cols] * ww; sumW += ww; }
+        if (inB && wB > 0.04 && _nsA0[i + cols] > 0.003) { const ww = Math.min(outW, wB); sumPR += _nsPR0[i + cols] * ww; sumPG += _nsPG0[i + cols] * ww; sumPB += _nsPB0[i + cols] * ww; sumA += _nsA0[i + cols] * ww; sumW += ww; }
+        if (sumW > 0.005) {
+          const invSW = 1.0 / sumW;
+          const prevCA = outA;
+          const cBlend = Math.min(0.22, (0.06 + 0.14 * wetnessRatio + 0.10 * bloomRatio) * Math.min(1.0, (maxShareW - 0.05) / 0.45));
+          if (physMix) {
+            mixPremul01Ryb(
+              outPR / 255.0, outPG / 255.0, outPB / 255.0, outA,
+              (sumPR * invSW) / 255.0, (sumPG * invSW) / 255.0, (sumPB * invSW) / 255.0, sumA * invSW,
+              cBlend, _airMixTmp
+            );
+            outPR = _airMixTmp[0] * 255.0;
+            outPG = _airMixTmp[1] * 255.0;
+            outPB = _airMixTmp[2] * 255.0;
+            outA = _airMixTmp[3];
+          } else {
+            outPR = outPR * (1.0 - cBlend) + sumPR * invSW * cBlend;
+            outPG = outPG * (1.0 - cBlend) + sumPG * invSW * cBlend;
+            outPB = outPB * (1.0 - cBlend) + sumPB * invSW * cBlend;
+            outA = outA * (1.0 - cBlend) + sumA * invSW * cBlend;
+          }
+          if (prevCA > 0.01 && outA < prevCA) {
+            const keepA = Math.max(prevCA * 0.992, outA);
+            if (outA > 0.002) {
+              const sc = keepA / outA;
+              outPR *= sc; outPG *= sc; outPB *= sc;
+            }
+            outA = keepA;
+          }
+        }
+      }
+
+      if (backrunRatio > 0.01 && maxNbW > 0.06 && dripWallSuppress < 0.25 && inDripLine < 0.15) {
+        const brMask = 1.0 - Math.max(dripWallSuppress, inDripLine);
+        const wGradX = wR - wL;
+        const wGradY = wB - wT;
+        const wGradLen = Math.hypot(wGradX, wGradY);
+        const cfWave = sampleCurl(worldX, worldY, 1.35, 0.042);
+        const cfLobe = Math.max(0.0, Math.min(1.0, 0.5 + 0.35 * cfWave.vx + 0.25 * (tooth - 0.5)));
+        if (wGradLen > 0.025) {
+          const px = -wGradX / wGradLen;
+          const py = -wGradY / wGradLen;
+          const bStep = backrunRatio * brMask * (0.28 + 0.72 * cfLobe) * (0.2 + 0.8 * wetnessRatio);
+          _nsU[i] += px * bStep * 0.65;
+          _nsV[i] += py * bStep * 0.65;
+          const bGx = Math.max(0, Math.min(cols - 1, Math.round(gx - px * (1.0 + 1.5 * backrunRatio))));
+          const bGy = Math.max(0, Math.min(rows - 1, Math.round(gy - py * (1.0 + 1.5 * backrunRatio))));
+          const bi = bGy * cols + bGx;
+          if ((!hasSel || _nsSel[bi]) && _nsA0[bi] > 0.004 && _nsW0[bi] >= wHere * 0.9) {
+            const prevBA = outA;
+            const sweep = Math.min(0.42, bStep * 0.45);
+            outPR = outPR * (1.0 - sweep) + _nsPR0[bi] * sweep;
+            outPG = outPG * (1.0 - sweep) + _nsPG0[bi] * sweep;
+            outPB = outPB * (1.0 - sweep) + _nsPB0[bi] * sweep;
+            outA = outA * (1.0 - sweep) + _nsA0[bi] * sweep;
+            if (prevBA > 0.01 && outA < prevBA) {
+              const keepA = Math.max(prevBA * 0.992, outA);
+              if (outA > 0.002) { const scK = keepA / outA; outPR *= scK; outPG *= scK; outPB *= scK; }
+              outA = keepA;
+            }
+          }
+          const minW = Math.min(wL, wR, wT, wB);
+          const minPA = Math.min(inL ? _nsA0[i - 1] : outA, inR ? _nsA0[i + 1] : outA, inT ? _nsA0[i - cols] : outA, inB ? _nsA0[i + cols] : outA);
+          const maxPA = Math.max(inL ? _nsA0[i - 1] : outA, inR ? _nsA0[i + 1] : outA, inT ? _nsA0[i - cols] : outA, inB ? _nsA0[i + cols] : outA);
+          const frontBound = Math.max(Math.max(0, Math.min(1, (outW - minW - 0.05) / 0.22)), Math.max(0, Math.min(1, (maxPA - minPA - 0.04) / 0.16)));
+          if (outA > 0.16 && frontBound > 0.01) {
+            const rimBoost = Math.min(0.14, wGradLen * 0.9 * backrunRatio * brMask * (0.35 + 0.65 * cfLobe) * frontBound);
+            const dA = rimBoost * 0.24 * (1.0 - outA);
+            if (dA > 0.0005) {
+              const nextA = Math.min(1.0, outA + dA);
+              const invOld = 1.0 / outA;
+              concentratePigmentRgb255(outPR * invOld, outPG * invOld, outPB * invOld, dA * 0.35, _airConcTmp);
+              outPR = Math.min(nextA * 255.0, _airConcTmp[0] * nextA);
+              outPG = Math.min(nextA * 255.0, _airConcTmp[1] * nextA);
+              outPB = Math.min(nextA * 255.0, _airConcTmp[2] * nextA);
+              outA = nextA;
+            }
+          }
+        }
+      }
+
+      if (dripRatio > 0.01 && gy > 1 && gy < rows - 1) {
+        const upGx = Math.max(0, Math.min(cols - 1, Math.round(gx - chSlopeX)));
+        const upI = (gy - 1) * cols + upGx;
+        const dnI = i + cols;
+        const wUp = (!hasSel || _nsSel[upI]) ? _nsW0[upI] : 0;
+        const vUpY = (!hasSel || _nsSel[upI]) ? Math.max(0, _nsV0[upI]) : 0;
+        const vDnY = (!hasSel || _nsSel[dnI]) ? Math.max(0, _nsV0[dnI]) : 0;
+        const upHead = Math.max(wT, wUp);
+
+        if (upHead > 0.04 && (!hasSel || _nsSel[upI]) && (_nsA0[upI] > 0.004 || outA > 0.004)) {
+          const dMob = (0.34 + 0.66 * wetnessRatio) * Math.min(1.0, Math.max(0.0, (Math.max(upHead, nearChanUp3W) - 0.04) / 0.24));
+          const combVelUp = Math.max(vUpY, nearChanVelY, nearChanUp3VelY);
+          const chanBrokenGate = Math.max(0.0, Math.min(1.0, (nearChanBroken - 0.15) / 0.30));
+          const brokenSmooth = chanBrokenGate * chanBrokenGate * (3.0 - 2.0 * chanBrokenGate);
+          const isDryBelowWash = outsideWash * Math.max(0.0, Math.min(1.0, (0.16 - outW) / 0.13));
+          const isBottomRim = dryBelow * Math.max(0.0, Math.min(1.0, (outW - 0.09) / 0.13)) * (1.0 - Math.max(0.0, Math.min(1.0, (combVelUp - 0.30) / 0.38)) * outsideWash * brokenSmooth);
+          const outW_t = Math.max(0.0, Math.min(1.0, (outsideWash - 0.18) / 0.37));
+          const isAlreadyDrip = Math.max(0.0, Math.min(1.0, (combVelUp - 0.22) / 0.36)) * (outW_t * outW_t * (3.0 - 2.0 * outW_t)) * brokenSmooth;
+
+          const up2Gy = Math.max(0, gy - Math.max(1, Math.round(3.2 / simStep)));
+          const up8Gy = Math.max(0, gy - Math.max(2, Math.round(8.0 / simStep)));
+          const up18Gy = Math.max(0, gy - Math.max(3, Math.round(18.0 / simStep)));
+          const up2Gx = Math.max(0, Math.min(cols - 1, Math.round(gx - chSlopeX * 3.2 / simStep)));
+          const up8Gx = Math.max(0, Math.min(cols - 1, Math.round(gx - chSlopeX * 8.0 / simStep)));
+          const up18Gx = Math.max(0, Math.min(cols - 1, Math.round(gx - chSlopeX * 18.0 / simStep)));
+          const up2I = up2Gy * cols + up2Gx;
+          const up8I = up8Gy * cols + up8Gx;
+          const up18I = up18Gy * cols + up18Gx;
+          const wUp2 = (!hasSel || _nsSel[up2I]) ? _nsW0[up2I] : 0;
+          const wUp8 = (!hasSel || _nsSel[up8I]) ? _nsW0[up8I] : 0;
+          const wUp18 = (!hasSel || _nsSel[up18I]) ? _nsW0[up18I] : 0;
+          const ssLocalCol = (val) => {
+            const t = Math.max(0.0, Math.min(1.0, (val - 0.18) / 0.64));
+            return t * t * (3.0 - 2.0 * t);
+          };
+          const localColDepth = 0.25 * (ssLocalCol(wT) + ssLocalCol(wUp2) + ssLocalCol(wUp8) + ssLocalCol(wUp18));
+
+          if (inWashFootprint > 0.10 && dryBelow < 0.85) {
+            _nsV[i] = Math.min(0.62, _nsV[i] + dripRatio * 0.22 * dMob * (1.0 - dryBelow));
+          }
+
+          const belowWet = Math.max(0.0, Math.min(1.0, (wDn - 0.05) / 0.11)) * (1.0 - 0.48 * Math.max(0.0, Math.min(1.0, (wDn - 0.76) / 0.22)));
+          const belowStream = Math.max(0.0, Math.min(1.0, (vDnY - 0.42) / 0.68));
+          const drainOpen = Math.max(belowWet, belowStream * 0.95);
+          const drainRate = dripRatio * (0.085 + 0.145 * wetnessRatio);
+          const drainIn = wUp > 0.06 ? Math.max(0.0, wUp - 0.06) * drainRate * Math.max(0.0, Math.min(1.0, (1.0 - outW) / 0.28)) : 0.0;
+          const drainOut = Math.max(0.0, outW - 0.06) * drainRate * drainOpen;
+          outW = Math.max(0.0, Math.min(1.0, outW + drainIn - drainOut));
+
+          // Bottom-rim surface tension: collects & pools water laterally in a cohesive dome ("water head") before snapping through
+          if (isBottomRim > 0.08 && nearChanBroken < 0.25 && tensionRatio > 0.05 && wL > 0.08 && wR > 0.08) {
+            const domeEq = Math.min(0.16, Math.max(0.0, tensionRatio * 0.14 * (1.0 - nearChanBroken * 4.0) * isBottomRim));
+            outW = outW * (1.0 - domeEq) + 0.5 * (wL + wR) * domeEq;
+          }
+
+          const trR = Math.max(0.0, Math.min(1.0, (0.95 - nearChanW) / 0.51));
+          const trafficRoom = trR * trR * (3.0 - 2.0 * trR);
+          const trafficCongestion = (1.0 - trafficRoom) * nearChanBroken;
+          if (isBottomRim > 0.08 && nearChanDist < 28.0) {
+            if (effChannelMask < 0.25 && outW > 0.10 && nearChanDist > 1.6) {
+              if (nearChanBroken > 0.05) {
+                const trafficQueue = nearChanBroken * Math.max(0.0, Math.min(1.0, (nearChanW - 0.18) / 0.60));
+                const wPct = Math.max(trafficQueue, Math.max(0.0, Math.min(1.0, (outW - 0.22) / 0.50)));
+                const funnelW = 10.0 + (16.0 + 16.0 * tensionRatio) * wPct;
+                const fTri = Math.max(0.0, Math.min(1.0, 1.0 - nearChanDist / funnelW));
+                const fShape = fTri * fTri * (3.0 - 2.0 * fTri);
+                const dirC = nearChanX >= worldX ? 1.0 : -1.0;
+
+                if (trafficRoom > 0.04) {
+                  const siphonGain = 0.75 + 0.75 * tensionRatio;
+                  const fAmt = isBottomRim * nearChanBroken * trafficRoom * fShape * dripRatio * 0.24 * siphonGain;
+                  const takeW = Math.max(0.0, outW - 0.08) * Math.min(0.52, fAmt);
+                  outW = Math.max(0.0, outW - takeW);
+                  _nsU[i] += dirC * Math.min(0.95, fAmt * 2.4) * dMob;
+                }
+                if (fShape > 0.05) {
+                  const sagVel = dripRatio * (0.28 + 0.58 * Math.max(trafficQueue, 0.25)) * fShape * nearChanBroken * dMob;
+                  _nsV[i] = Math.min(0.85, _nsV[i] + sagVel);
+                  if (wDn < 0.14 && inT && wT > 0.10 && _nsA0[i - cols] > 0.005) {
+                    const pouchPull = Math.min(0.24, fShape * nearChanBroken * dripRatio * 0.20 * dMob);
+                    outPR = outPR * (1.0 - pouchPull) + _nsPR0[i - cols] * pouchPull;
+                    outPG = outPG * (1.0 - pouchPull) + _nsPG0[i - cols] * pouchPull;
+                    outPB = outPB * (1.0 - pouchPull) + _nsPB0[i - cols] * pouchPull;
+                    outA = outA * (1.0 - pouchPull) + _nsA0[i - cols] * pouchPull;
+                    outW = Math.max(outW, wT * (0.94 + 0.04 * fShape));
+                  }
+                }
+              } else {
+                const dirC = nearChanX >= worldX ? 1.0 : -1.0;
+                const pdT = Math.max(0.0, Math.min(1.0, (26.0 - nearChanDist) / 23.0));
+                const pwT = Math.max(0.0, Math.min(1.0, (outW - 0.22) / 0.40));
+                const prePull = (pdT * pdT * (3.0 - 2.0 * pdT)) * (pwT * pwT * (3.0 - 2.0 * pwT)) * isBottomRim * dripRatio * (0.05 + 0.06 * tensionRatio);
+                const takeRimW = Math.max(0.0, outW - 0.16) * Math.min(0.20, prePull);
+                outW = Math.max(0.0, outW - takeRimW);
+                _nsU[i] += dirC * Math.min(0.42, prePull * 2.0) * dMob;
+              }
+            }
+          }
+
+          if (isBottomRim > 0.08 && effChannelMask > 0.25 && nearChanBroken > 0.05 && outW < 0.98 && (wL > 0.10 || wR > 0.10)) {
+            const bLx = Math.max(0, gx - Math.max(1, Math.round(5.0 / simStep)));
+            const bRx = Math.min(cols - 1, gx + Math.max(1, Math.round(5.0 / simStep)));
+            const wBL = (!hasSel || _nsSel[gy * cols + bLx]) ? _nsW0[gy * cols + bLx] : 0;
+            const wBR = (!hasSel || _nsSel[gy * cols + bRx]) ? _nsW0[gy * cols + bRx] : 0;
+            if ((_nsCov && _nsCov[i] > 0.02) || (wBL > 0.10 && wBR > 0.10)) {
+              const rimSup = Math.max(wL, wR, wBL, wBR);
+              const feedCap = Math.min(0.98, Math.max(outW, rimSup * 0.98));
+              const selfTrafficRoom = Math.max(0.0, Math.min(1.0, (feedCap - outW) / Math.max(0.1, feedCap - 0.42)));
+              if (rimSup > 0.14 && selfTrafficRoom > 0.04) {
+                const feed = Math.min(0.16, rimSup * (0.12 + 0.12 * tensionRatio) * nearChanBroken * isBottomRim * dripRatio * selfTrafficRoom);
+                outW = Math.min(feedCap, outW + feed);
+              }
+            }
+          }
+
+          if (isBottomRim > 0.08 && effChannelMask < 0.15 && outW < 0.95) {
+            const funnelRelief = (nearChanBroken > 0.05 && nearChanDist < 18.0) ? Math.max(0.0, Math.min(1.0, (18.0 - nearChanDist) / 16.0)) * (0.35 + 0.20 * tensionRatio) : 0.0;
+            _nsV[i] *= (1.0 - Math.max(0.28, Math.min(0.94, 0.84 + 0.10 * tensionRatio - funnelRelief)) * isBottomRim);
+          }
+
+          const rimHold = Math.max(0.0, Math.min(1.0, (0.16 - wDn) / 0.12)) * Math.max(0.0, Math.min(1.0, (outW - 0.14) / 0.42));
+          if (rimHold > 0.02 && inT && wT > 0.10 && _nsA0[i - cols] > 0.005) {
+            const rimMix = Math.min(0.15, dripRatio * 0.11 * rimHold * dMob);
+            if (physMix) {
+              mixPremul01Ryb(
+                outPR / 255.0, outPG / 255.0, outPB / 255.0, outA,
+                _nsPR0[i - cols] / 255.0, _nsPG0[i - cols] / 255.0, _nsPB0[i - cols] / 255.0, _nsA0[i - cols],
+                rimMix, _airMixTmp
+              );
+              outPR = _airMixTmp[0] * 255.0;
+              outPG = _airMixTmp[1] * 255.0;
+              outPB = _airMixTmp[2] * 255.0;
+              outA = _airMixTmp[3];
+            } else {
+              outPR = outPR * (1.0 - rimMix) + _nsPR0[i - cols] * rimMix;
+              outPG = outPG * (1.0 - rimMix) + _nsPG0[i - cols] * rimMix;
+              outPB = outPB * (1.0 - rimMix) + _nsPB0[i - cols] * rimMix;
+              outA = outA * (1.0 - rimMix) + _nsA0[i - cols] * rimMix;
+            }
+            outW = Math.min(1.0, Math.max(outW, wT * 0.96) + Math.max(0.0, wT - 0.10) * 0.018 * rimHold * dripRatio);
+          }
+
+          const trSpan = 24.0 + 12.0 * tensionRatio;
+          const trD = Math.max(0.0, Math.min(1.0, (28.0 + 12.0 * tensionRatio - nearChanDist) / trSpan));
+          const trScale = 0.14 + 0.24 * tensionRatio;
+          const tensionRelief = (nearChanBroken > 0.15 && nearChanDist > nearChanHalfW + 1.5 && trafficCongestion < 0.45)
+            ? nearChanBroken * (1.0 - trafficCongestion) * trScale * (trD * trD * (3.0 - 2.0 * trD))
+            : 0.0;
+          const openHysteresis = chThresh * (1.0 - 0.34 * tensionRatio * nearChanBroken);
+          const rimOverflowGate = (effChannelMask > 0.06) ? (openHysteresis + tensionRelief) : (0.92 + 0.56 * tensionRatio);
+          const effBreakThresh = rimOverflowGate * (1.0 - isAlreadyDrip) + paperResist * isAlreadyDrip;
+          const overflowBoost = trafficCongestion * Math.max(0.0, Math.min(1.0, (outW - 0.32) / 0.46)) * dripRatio * 0.22;
+          const chanSupplyW = Math.max(upHead, nearChanW, nearChanUp3W);
+          const rimDomeBlend = 0.40 * tensionRatio * (1.0 - nearChanBroken);
+          const localPoolW = (nearChanDist < 28.0) ? (outW * (1.0 - rimDomeBlend) + Math.min(outW, nearChanDomeW + 0.05) * rimDomeBlend) : outW;
+          const lpTail = Math.max(0.0, Math.min(1.0, (localPoolW - 0.84) / 0.16));
+          const rimHydroHead = localPoolW * 0.72 + localColDepth * 0.40 + (lpTail * lpTail * (3.0 - 2.0 * lpTail)) * 0.16;
+          const rimCollectedW = rimHydroHead * (1.0 - isAlreadyDrip) + chanSupplyW * isAlreadyDrip;
+          const headPressure = rimCollectedW + (Math.min(0.11, combVelUp * 0.08) + dripRatio * 0.05) * isAlreadyDrip + overflowBoost;
+          const snapHalf = 0.060 - 0.045 * tensionRatio;
+          const bkt = Math.max(0.0, Math.min(1.0, (headPressure - (effBreakThresh - snapHalf)) / (snapHalf * 2.4)));
+          const breakout = bkt * bkt * (3.0 - 2.0 * bkt);
+          const rbT = Math.max(0.0, Math.min(1.0, (rimHydroHead + overflowBoost - (openHysteresis + tensionRelief - snapHalf)) / (snapHalf * 2.3)));
+          const rimBreak = isBottomRim * (rbT * rbT * (3.0 - 2.0 * rbT));
+          const canRunDrip = Math.max(rimBreak, isDryBelowWash * isAlreadyDrip, outsideWash * isAlreadyDrip);
+          const activeGate = effChannelMask * breakout * canRunDrip;
+
+          if (isBottomRim > 0.08 && isAlreadyDrip < 0.25) {
+            const pinMin = 0.28 - 0.24 * tensionRatio;
+            _nsV[i] *= (pinMin + (1.0 - pinMin) * breakout * effChannelMask);
+          }
+
+          const chanUpGx = Math.max(0, Math.min(cols - 1, Math.round(gx + (nearChanX - worldX) / simStep - nearChanSlopeX)));
+          const chanUpI = (gy - 1) * cols + chanUpGx;
+          let srcPR = _nsPR0[upI], srcPG = _nsPG0[upI], srcPB = _nsPB0[upI], srcA = _nsA0[upI], srcW = wUp;
+          if (nearChanDist < 12.0 && (!hasSel || _nsSel[chanUpI]) && _nsW0[chanUpI] > 0.05 && _nsA0[chanUpI] > 0.008) {
+            const coh = 0.74 * outsideWash;
+            srcPR = srcPR * (1.0 - coh) + _nsPR0[chanUpI] * coh;
+            srcPG = srcPG * (1.0 - coh) + _nsPG0[chanUpI] * coh;
+            srcPB = srcPB * (1.0 - coh) + _nsPB0[chanUpI] * coh;
+            srcA = srcA * (1.0 - coh) + _nsA0[chanUpI] * coh;
+            srcW = srcW * (1.0 - coh) + _nsW0[chanUpI] * coh;
+          }
+
+          if (activeGate > 0.04 && srcA > 0.008 && srcW > 0.05) {
+            const edT = Math.max(0.0, Math.min(1.0, (breakout - 0.04) / 0.84));
+            const excessDrive = edT * edT * (3.0 - 2.0 * edT);
+            const tensionSurge = 1.0 + 0.55 * tensionRatio * nearChanBroken;
+            const streamDrive = dripRatio * (0.80 + 1.45 * chSiteRun) * dMob * excessDrive * tensionSurge;
+            _nsV[i] = _nsV[i] * 0.40 * (1.0 - breakout) + Math.min(2.4, _nsV[i] + streamDrive) * breakout;
+            _nsU[i] = _nsU[i] * 0.10 + _nsV[i] * chSlopeX * 0.90;
+            const wallMix = Math.min(0.98, effChannelMask * Math.min(1.0, Math.max(0.0, (srcW - 0.05) / 0.05)));
+            const carryDecay = 0.958 + (0.988 - 0.958) * Math.min(1.0, chSiteRun * 0.65 + dripRatio * 0.35);
+            if (outA <= 0.018) {
+              outPR = outPR * (1.0 - wallMix) + srcPR * wallMix;
+              outPG = outPG * (1.0 - wallMix) + srcPG * wallMix;
+              outPB = outPB * (1.0 - wallMix) + srcPB * wallMix;
+              outA = outA * (1.0 - wallMix) + srcA * wallMix;
+            } else {
+              const hMix = Math.min(0.66, wallMix * (teardropZone > 0.1 ? 0.32 : 0.68));
+              const prevA = outA;
+              if (physMix) {
+                mixPremul01Ryb(
+                  outPR / 255.0, outPG / 255.0, outPB / 255.0, outA,
+                  srcPR / 255.0, srcPG / 255.0, srcPB / 255.0, srcA,
+                  hMix, _airMixTmp
+                );
+                outPR = _airMixTmp[0] * 255.0;
+                outPG = _airMixTmp[1] * 255.0;
+                outPB = _airMixTmp[2] * 255.0;
+                outA = _airMixTmp[3];
+              } else {
+                outPR = outPR * (1.0 - hMix) + srcPR * hMix;
+                outPG = outPG * (1.0 - hMix) + srcPG * hMix;
+                outPB = outPB * (1.0 - hMix) + srcPB * hMix;
+                outA = outA * (1.0 - hMix) + srcA * hMix;
+              }
+              const keepA = Math.max(prevA * 0.994, outA);
+              if (outA > 0.002 && keepA > outA) {
+                const scK = keepA / outA;
+                outPR *= scK; outPG *= scK; outPB *= scK; outA = keepA;
+              }
+            }
+            outW = Math.max(outW, srcW * carryDecay);
+          }
+
+          if (teardropZone > 0.04 && effChannelMask > 0.06 && Math.max(outW, nearChanW) > 0.05) {
+            if (outA <= 0.025 && nearChanDist < 12.0 && nearChanW > 0.06 && (!hasSel || _nsSel[ncI]) && _nsA0[ncI] > 0.012) {
+              const swellMix = Math.min(0.96, effChannelMask * Math.max(isBeadZone, teardropZone * 0.75) * 0.82);
+              outPR = outPR * (1.0 - swellMix) + _nsPR0[ncI] * swellMix;
+              outPG = outPG * (1.0 - swellMix) + _nsPG0[ncI] * swellMix;
+              outPB = outPB * (1.0 - swellMix) + _nsPB0[ncI] * swellMix;
+              outA = outA * (1.0 - swellMix) + _nsA0[ncI] * swellMix;
+              outW = Math.max(outW, nearChanW * 0.94);
+            }
+            if (outW > 0.04 && outA > 0.012) {
+              const edgeBand = Math.max(0.0, Math.min(1.0, (0.96 - effChannelMask) / 0.60)) * Math.max(0.0, Math.min(1.0, (effChannelMask - 0.06) / 0.38));
+              const bmT = Math.max(0.0, Math.min(1.0, (2.2 - distFromBottom) / 1.9));
+              const bmW = Math.max(0.0, Math.min(1.0, (Math.max(nearChanW, nearChanUp3W) - 0.04) / 0.10));
+              const bottomMeniscus = (bmT * bmT * (3.0 - 2.0 * bmT)) * (bmW * bmW * (3.0 - 2.0 * bmW));
+              const capRim = Math.min(1.0, Math.max(edgeBand, bottomMeniscus * 0.92));
+              const beadStrength = teardropZone * (0.44 + 0.56 * slowOrStopped);
+              const poolAmt = Math.min(0.28, (0.12 * beadStrength + 0.22 * capRim * teardropZone) * (0.55 + 0.45 * dripRatio));
+              const dA = poolAmt * 0.78 * Math.max(0.0, 0.97 - outA);
+              if (poolAmt > 0.004) {
+                const nA = Math.min(1.0, outA + dA);
+                const invA = 1.0 / Math.max(0.004, outA);
+                let nextR = Math.max(0.0, Math.min(1.0, outPR * invA / 255.0));
+                let nextG = Math.max(0.0, Math.min(1.0, outPG * invA / 255.0));
+                let nextB = Math.max(0.0, Math.min(1.0, outPB * invA / 255.0));
+
+                const up16Gy = Math.max(0, gy - Math.max(2, Math.round(16.0 / simStep)));
+                const up16Gx = Math.max(0, Math.min(cols - 1, Math.round(ncGx - nearChanSlopeX * 16.0 / simStep)));
+                const up16I = up16Gy * cols + up16Gx;
+                const up8Gy = Math.max(0, gy - Math.max(1, Math.round(8.0 / simStep)));
+                const up8Gx = Math.max(0, Math.min(cols - 1, Math.round(ncGx - nearChanSlopeX * 8.0 / simStep)));
+                const up8I = up8Gy * cols + up8Gx;
+                let refI = (!hasSel || _nsSel[up16I]) && _nsA0[up16I] > 0.04 ? up16I : -1;
+                if (refI < 0 && (!hasSel || _nsSel[up8I]) && _nsA0[up8I] > 0.04) refI = up8I;
+                if (refI < 0 && (!hasSel || _nsSel[ncI]) && _nsA0[ncI] > 0.04) refI = ncI;
+                if (refI >= 0) {
+                  const rInvA = 1.0 / Math.max(0.004, _nsA0[refI]);
+                  const refR = Math.max(0.0, Math.min(1.0, _nsPR0[refI] * rInvA / 255.0));
+                  const refG = Math.max(0.0, Math.min(1.0, _nsPG0[refI] * rInvA / 255.0));
+                  const refB = Math.max(0.0, Math.min(1.0, _nsPB0[refI] * rInvA / 255.0));
+                  const maxCh = Math.max(0.004, refR, refG, refB);
+                  const concBoost = 0.24 * beadStrength + 0.42 * capRim * teardropZone;
+                  const peakKeep = maxCh * (1.0 - 0.07 * Math.min(1.0, concBoost));
+                  const tR = Math.max(refR * 0.66, Math.min(refR, Math.pow(Math.max(0.005, refR / maxCh), 1.0 + concBoost) * peakKeep));
+                  const tG = Math.max(refG * 0.66, Math.min(refG, Math.pow(Math.max(0.005, refG / maxCh), 1.0 + concBoost) * peakKeep));
+                  const tB = Math.max(refB * 0.66, Math.min(refB, Math.pow(Math.max(0.005, refB / maxCh), 1.0 + concBoost) * peakKeep));
+                  const mStep = Math.max(0.05, Math.min(0.25, poolAmt * 0.72));
+                  nextR = Math.max(refR * 0.66, Math.min(1.0, nextR * (1.0 - mStep) + tR * mStep));
+                  nextG = Math.max(refG * 0.66, Math.min(1.0, nextG * (1.0 - mStep) + tG * mStep));
+                  nextB = Math.max(refB * 0.66, Math.min(1.0, nextB * (1.0 - mStep) + tB * mStep));
+                }
+                outPR = Math.min(nA, nextR * nA) * 255.0;
+                outPG = Math.min(nA, nextG * nA) * 255.0;
+                outPB = Math.min(nA, nextB * nA) * 255.0;
+                outA = nA;
+              }
+            }
+          } else if (inDripLine > 0.12 && effChannelMask > 0.06 && outW > 0.05 && outA > 0.015) {
+            const stemEdge = Math.max(0.0, Math.min(1.0, (0.96 - effChannelMask) / 0.56)) * Math.max(0.0, Math.min(1.0, (effChannelMask - 0.06) / 0.39));
+            if (stemEdge > 0.05) {
+              const sPool = Math.min(0.08, stemEdge * inDripLine * 0.075);
+              const dA = sPool * 0.44 * Math.max(0.0, 0.93 - outA);
+              const nA = Math.min(1.0, outA + dA);
+              const invA = 1.0 / Math.max(0.004, outA);
+              let nextR = Math.max(0.0, Math.min(1.0, outPR * invA / 255.0));
+              let nextG = Math.max(0.0, Math.min(1.0, outPG * invA / 255.0));
+              let nextB = Math.max(0.0, Math.min(1.0, outPB * invA / 255.0));
+              if ((!hasSel || _nsSel[ncI]) && _nsA0[ncI] > 0.04) {
+                const sInvA = 1.0 / Math.max(0.004, _nsA0[ncI]);
+                const stR = Math.max(0.0, Math.min(1.0, _nsPR0[ncI] * sInvA / 255.0));
+                const stG = Math.max(0.0, Math.min(1.0, _nsPG0[ncI] * sInvA / 255.0));
+                const stB = Math.max(0.0, Math.min(1.0, _nsPB0[ncI] * sInvA / 255.0));
+                const maxCh = Math.max(0.004, stR, stG, stB);
+                const pk = maxCh * 0.96;
+                const tgR = Math.max(stR * 0.74, Math.min(stR, Math.pow(Math.max(0.005, stR / maxCh), 1.24) * pk));
+                const tgG = Math.max(stG * 0.74, Math.min(stG, Math.pow(Math.max(0.005, stG / maxCh), 1.24) * pk));
+                const tgB = Math.max(stB * 0.74, Math.min(stB, Math.pow(Math.max(0.005, stB / maxCh), 1.24) * pk));
+                const sStep = Math.max(0.03, Math.min(0.14, sPool * 1.4));
+                nextR = Math.max(stR * 0.74, Math.min(1.0, nextR * (1.0 - sStep) + tgR * sStep));
+                nextG = Math.max(stG * 0.74, Math.min(1.0, nextG * (1.0 - sStep) + tgG * sStep));
+                nextB = Math.max(stB * 0.74, Math.min(1.0, nextB * (1.0 - sStep) + tgB * sStep));
+              }
+              outPR = Math.min(nA, nextR * nA) * 255.0;
+              outPG = Math.min(nA, nextG * nA) * 255.0;
+              outPB = Math.min(nA, nextB * nA) * 255.0;
+              outA = nA;
+            }
+          }
+        }
       }
 
       _nsPR[i] = outPR;
@@ -1515,10 +2241,8 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
               const dstB = _nsPB[i] * invC;
               if (physMix) {
                 mixRgb255Ryb(dstR, dstG, dstB, baseColor.r, baseColor.g, baseColor.b, 0.55, _airMixTmp, 0);
-                const pmR = _airMixTmp[0] * 0.94;
-                const pmG = _airMixTmp[1] * 0.94;
-                const pmB = _airMixTmp[2] * 0.94;
-                mixRgb255Ryb(baseColor.r, baseColor.g, baseColor.b, pmR, pmG, pmB, opticalMultWeight, _airMixTmp, 0);
+                concentratePigmentRgb255(_airMixTmp[0], _airMixTmp[1], _airMixTmp[2], 0.08, _airConcTmp);
+                mixRgb255Ryb(baseColor.r, baseColor.g, baseColor.b, _airConcTmp[0], _airConcTmp[1], _airConcTmp[2], opticalMultWeight, _airMixTmp, 0);
                 paintR = _airMixTmp[0];
                 paintG = _airMixTmp[1];
                 paintB = _airMixTmp[2];
@@ -1532,12 +2256,15 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
               }
             }
 
-            // Slight mineral darkening inside paper valleys for cold-press granulation
+            // Chromatic pigment concentration inside paper valleys for cold-press granulation
             if (granRatio > 0.02) {
-              const gShade = Math.max(0.86, 1.0 - granRatio * 0.06 * (1.0 - tooth));
-              paintR *= gShade;
-              paintG *= gShade;
-              paintB *= gShade;
+              const gConc = Math.max(0.0, Math.min(0.14, granRatio * 0.09 * (1.0 - tooth)));
+              if (gConc > 0.001) {
+                concentratePigmentRgb255(paintR, paintG, paintB, gConc, _airConcTmp);
+                paintR = _airConcTmp[0];
+                paintG = _airConcTmp[1];
+                paintB = _airConcTmp[2];
+              }
             }
 
             const oneMinusStep = 1.0 - stepA;
@@ -1586,12 +2313,13 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
           const gW = Math.hypot(wR_e - wL_e, wB_e - wT_e);
           if (gW > 0.08) {
             const rimFactor = Math.min(0.032, gW * 0.14 * edgeStrength);
-            const shade = 1.0 - rimFactor * 0.10;
-            const newA = Math.min(1.0, _nsA[i] + rimFactor * 0.22 * (1.0 - _nsA[i]));
-            const scale = (_nsA[i] > 0.001 ? newA / _nsA[i] : 1.0) * shade;
-            _nsPR[i] *= scale;
-            _nsPG[i] *= scale;
-            _nsPB[i] *= scale;
+            const dA = rimFactor * 0.24 * (1.0 - _nsA[i]);
+            const newA = Math.min(1.0, _nsA[i] + dA);
+            const invA = 1.0 / Math.max(0.004, _nsA[i]);
+            concentratePigmentRgb255(_nsPR[i] * invA, _nsPG[i] * invA, _nsPB[i] * invA, dA * 0.35, _airConcTmp);
+            _nsPR[i] = Math.min(newA * 255.0, _airConcTmp[0] * newA);
+            _nsPG[i] = Math.min(newA * 255.0, _airConcTmp[1] * newA);
+            _nsPB[i] = Math.min(newA * 255.0, _airConcTmp[2] * newA);
             _nsA[i] = newA;
           }
         }
@@ -1732,10 +2460,26 @@ function getNormalizedAirParams(engine = null, vFactor = 0) {
     bloom: Math.max(0.0, Math.min(1.0, airSettings.bloom / 100.0)),
     edge: Math.max(0.0, Math.min(1.0, airSettings.edge / 100.0)),
     granulation: Math.max(0.0, Math.min(1.0, airSettings.granulation / 100.0)),
+    backrun: airSettings.backrunEnabled ? Math.max(0.0, Math.min(1.0, (airSettings.backrun ?? 55) / 100.0)) : 0.0,
+    gravityDrip: airSettings.gravityDripEnabled ? Math.max(0.0, Math.min(1.0, (airSettings.gravityDrip ?? 50) / 100.0)) : 0.0,
+    waterTension: Math.max(0.0, Math.min(1.0, (airSettings.waterTension ?? 55) / 100.0)),
     tipPour: Math.max(0.0, Math.min(1.0, (airSettings.tipPour ?? 100) / 100.0)),
     useHeightmap: !!airSettings.useHeightmap,
     heightSource: airSettings.heightSource === 'layer' ? 1 : 0
   };
+}
+
+function getAirDownPad(radius, params) {
+  if (!params || !(params.gravityDrip > 0.01)) return 0;
+  return Math.ceil(46 + params.gravityDrip * (92 + radius * 0.55));
+}
+
+function trackAirSimBounds(ab, minX, minY, maxX, maxY) {
+  if (!ab) return;
+  ab.simMinX = Math.min(ab.simMinX ?? Infinity, minX);
+  ab.simMinY = Math.min(ab.simMinY ?? Infinity, minY);
+  ab.simMaxX = Math.max(ab.simMaxX ?? -Infinity, maxX);
+  ab.simMaxY = Math.max(ab.simMaxY ?? -Infinity, maxY);
 }
 
 function buildTipInfo(engine, dirX, dirY, params, pointAngle = null, isDab = false, pressure = 1.0) {
@@ -1804,6 +2548,75 @@ export function clearAirWetCacheForProject(engine, projId) {
   }
 }
 
+function computeDripSimRange(ab, minX, minY, maxX, maxY, pad, params) {
+  const baseDown = getAirDownPad(ab.radius, params);
+  const dripSidePad = params.gravityDrip > 0.01 ? 28 : 0;
+  const bMinX = minX - pad - dripSidePad;
+  const bMinY = minY - pad;
+  const bMaxX = maxX + pad + dripSidePad;
+  const baseMaxY = maxY + pad + baseDown + (ab.dripExtraDown || 0);
+  const bMaxY = (params.gravityDrip > 0.01 && Number.isFinite(ab.dripReachY))
+    ? Math.max(baseMaxY, ab.dripReachY)
+    : baseMaxY;
+  const segMaxY = Math.min(bMaxY, bMinY + 960);
+  return { bMinX, bMinY, bMaxX, bMaxY, segMaxY };
+}
+
+function finishAirGpuStep(engine, solver, ab, bMinX, bMinY, bMaxX, bMaxY, segMaxY, params) {
+  const hasDrip = params.gravityDrip > 0.01;
+  let shouldProbe = false;
+  if (hasDrip) {
+    if ((ab.probeCooldown || 0) > 0) {
+      ab.probeCooldown--;
+    } else {
+      shouldProbe = true;
+    }
+  }
+
+  const passCount = hasDrip ? 2 : 1;
+  let lowestRes = null;
+  for (let pIdx = 0; pIdx < passCount; pIdx++) {
+    const passParams = pIdx === 0
+      ? params
+      : { ...params, bloom: params.bloom * 0.18, edge: params.edge * 0.25, streamFlow: params.streamFlow * 0.35 };
+    const isLastPass = pIdx === passCount - 1;
+    const hasTail = bMaxY > segMaxY + 4;
+    const firstRes = solver.solveAndFlowStep(engine, bMinX, bMinY, bMaxX, segMaxY, passParams, 1.0, {
+      probeBottom: isLastPass && shouldProbe && !hasTail
+    });
+
+    lowestRes = firstRes;
+    if (hasTail) {
+      const stepStride = 840;
+      const maxBlock = 960;
+      const tailParams = { ...passParams, bloom: passParams.bloom * 0.30 };
+      let curY = segMaxY - 120;
+      let blocksRun = 0;
+      while (curY < bMaxY && blocksRun < 4) {
+        const y1 = Math.min(bMaxY, curY + maxBlock);
+        const isLast = (y1 >= bMaxY - 1) || (blocksRun === 3);
+        const res = solver.solveAndFlowStep(engine, bMinX, curY, bMaxX, y1, tailParams, 1.0, {
+          probeBottom: isLastPass && shouldProbe && isLast
+        });
+        if (res) lowestRes = res;
+        if (y1 >= bMaxY) break;
+        curY += stepStride;
+        blocksRun++;
+      }
+    }
+  }
+
+  if (hasDrip && lowestRes && lowestRes.bottomHit) {
+    const grow = Math.max(112, Math.ceil(ab.radius * 0.90 + 72));
+    ab.dripExtraDown = Math.min(4096, (ab.dripExtraDown || 0) + grow);
+    ab.dripReachY = Math.max(ab.dripReachY || bMaxY, lowestRes.bottomY + grow);
+    ab.simMaxY = Math.max(ab.simMaxY ?? -Infinity, ab.dripReachY);
+    ab.probeCooldown = 2;
+  } else if (shouldProbe) {
+    ab.probeCooldown = 2;
+  }
+}
+
 function runGpuSmoothedBezier(engine, solver, ab, a, ctrl, b, radius, opacity, baseColor, flowFactor, params, timeSec, pointAngle = null, isDab = false, pressure = 1.0) {
   const dx1 = ctrl.x - a.x;
   const dy1 = ctrl.y - a.y;
@@ -1827,7 +2640,9 @@ function runGpuSmoothedBezier(engine, solver, ab, a, ctrl, b, radius, opacity, b
   let maxY = isDab ? b.y : Math.max(a.y, ctrl.y, b.y);
 
   const pad = Math.ceil(radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
-  solver.beginStepBatch(engine, minX - pad, minY - pad, maxX + pad, maxY + pad);
+  const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(ab, minX, minY, maxX, maxY, pad, params);
+  trackAirSimBounds(ab, bMinX, bMinY, bMaxX, bMaxY);
+  solver.beginStepBatch(engine, bMinX, bMinY, bMaxX, segMaxY);
 
   let prevPt = a;
   for (let i = 1; i <= subSteps; i++) {
@@ -1850,7 +2665,7 @@ function runGpuSmoothedBezier(engine, solver, ab, a, ctrl, b, radius, opacity, b
     prevPt = nextPt;
   }
 
-  solver.solveAndFlowStep(engine, minX - pad, minY - pad, maxX + pad, maxY + pad, params, 1.0);
+  finishAirGpuStep(engine, solver, ab, bMinX, bMinY, bMaxX, bMaxY, segMaxY, params);
   ab.time = timeSec + 0.06;
 }
 
@@ -1892,7 +2707,14 @@ export function startAirPaintStroke(engine) {
     lastOpacity: startP.opacity ?? engine.brush.opacity ?? 0.55,
     lastPressure: startP.pressure ?? 1.0,
     lastAngle: startP.angle ?? null,
-    vFactor: 0
+    vFactor: 0,
+    dripExtraDown: 0,
+    dripReachY: -Infinity,
+    probeCooldown: 0,
+    simMinX: Infinity,
+    simMinY: Infinity,
+    simMaxX: -Infinity,
+    simMaxY: -Infinity
   };
 }
 
@@ -1955,9 +2777,11 @@ export function paintAirIncrementally(engine, j) {
         ab.prevDir = { x: dirX, y: dirY };
         const tipInfo = buildTipInfo(engine, dirX, dirY, params, pointAngle, true, effPressure);
         const pad = Math.ceil(radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
-        solver.beginStepBatch(engine, p.x - pad, p.y - pad, p.x + pad, p.y + pad);
+        const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(ab, p.x, p.y, p.x, p.y, pad, params);
+        trackAirSimBounds(ab, bMinX, bMinY, bMaxX, bMaxY);
+        solver.beginStepBatch(engine, bMinX, bMinY, bMaxX, segMaxY);
         solver.injectSegment(engine, p, p, radius, baseColor, effOpacity, flowFactor, params, ab.time, tipInfo);
-        solver.solveAndFlowStep(engine, p.x - pad, p.y - pad, p.x + pad, p.y + pad, params, 1.0);
+        finishAirGpuStep(engine, solver, ab, bMinX, bMinY, bMaxX, bMaxY, segMaxY, params);
         ab.time += 0.04;
         ab.p0 = { x: p.x, y: p.y };
         ab.p1 = null;
@@ -1972,13 +2796,19 @@ export function paintAirIncrementally(engine, j) {
         ab.prevDir = { x: dirX, y: dirY };
         const tipInfo = buildTipInfo(engine, dirX, dirY, params, pointAngle, false, effPressure);
         const pad = Math.ceil(radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
-        const bMinX = Math.min(ab.p0.x, mid.x) - pad;
-        const bMinY = Math.min(ab.p0.y, mid.y) - pad;
-        const bMaxX = Math.max(ab.p0.x, mid.x) + pad;
-        const bMaxY = Math.max(ab.p0.y, mid.y) + pad;
-        solver.beginStepBatch(engine, bMinX, bMinY, bMaxX, bMaxY);
+        const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(
+          ab,
+          Math.min(ab.p0.x, mid.x),
+          Math.min(ab.p0.y, mid.y),
+          Math.max(ab.p0.x, mid.x),
+          Math.max(ab.p0.y, mid.y),
+          pad,
+          params
+        );
+        trackAirSimBounds(ab, bMinX, bMinY, bMaxX, bMaxY);
+        solver.beginStepBatch(engine, bMinX, bMinY, bMaxX, segMaxY);
         solver.injectSegment(engine, ab.p0, mid, radius, baseColor, effOpacity, flowFactor, params, ab.time, tipInfo);
-        solver.solveAndFlowStep(engine, bMinX, bMinY, bMaxX, bMaxY, params, 1.0);
+        finishAirGpuStep(engine, solver, ab, bMinX, bMinY, bMaxX, bMaxY, segMaxY, params);
         ab.time += 0.04;
         ab.p1 = { x: p.x, y: p.y };
         ab.midPrev = mid;
@@ -2040,7 +2870,9 @@ export function endAirPaintStroke(engine) {
         const dirY = ab.prevDir ? ab.prevDir.y : 0.0;
         const tipInfo = buildTipInfo(engine, dirX, dirY, params, pAng, true, effPressure);
         const pad = Math.ceil(ab.radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
-        solver.beginStepBatch(engine, p.x - pad, p.y - pad, p.x + pad, p.y + pad);
+        const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(ab, p.x, p.y, p.x, p.y, pad, params);
+        trackAirSimBounds(ab, bMinX, bMinY, bMaxX, bMaxY);
+        solver.beginStepBatch(engine, bMinX, bMinY, bMaxX, segMaxY);
         if (_hasAirTip) {
           solver.injectSegment(engine, p, p, ab.radius, ab.baseColor, effOpacity, flowFactor, params, ab.time, tipInfo);
         } else {
@@ -2049,7 +2881,7 @@ export function endAirPaintStroke(engine) {
           const dabTo = { x: p.x + Math.cos(dabAngle) * dabDist, y: p.y + Math.sin(dabAngle) * dabDist };
           solver.injectSegment(engine, p, dabTo, ab.radius, ab.baseColor, effOpacity, flowFactor, params, ab.time, tipInfo);
         }
-        solver.solveAndFlowStep(engine, p.x - pad, p.y - pad, p.x + pad, p.y + pad, params, 1.0);
+        finishAirGpuStep(engine, solver, ab, bMinX, bMinY, bMaxX, bMaxY, segMaxY, params);
       } else if (ab.p1 && ab.midPrev) {
         const sDx = ab.p1.x - ab.midPrev.x;
         const sDy = ab.p1.y - ab.midPrev.y;
@@ -2058,13 +2890,50 @@ export function endAirPaintStroke(engine) {
         const dirY = sL > 0.0001 ? sDy / sL : (ab.prevDir ? ab.prevDir.y : 0.0);
         const tipInfo = buildTipInfo(engine, dirX, dirY, params, pAng, false, effPressure);
         const pad = Math.ceil(ab.radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
-        const bMinX = Math.min(ab.midPrev.x, ab.p1.x) - pad;
-        const bMinY = Math.min(ab.midPrev.y, ab.p1.y) - pad;
-        const bMaxX = Math.max(ab.midPrev.x, ab.p1.x) + pad;
-        const bMaxY = Math.max(ab.midPrev.y, ab.p1.y) + pad;
-        solver.beginStepBatch(engine, bMinX, bMinY, bMaxX, bMaxY);
+        const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(
+          ab,
+          Math.min(ab.midPrev.x, ab.p1.x),
+          Math.min(ab.midPrev.y, ab.p1.y),
+          Math.max(ab.midPrev.x, ab.p1.x),
+          Math.max(ab.midPrev.y, ab.p1.y),
+          pad,
+          params
+        );
+        trackAirSimBounds(ab, bMinX, bMinY, bMaxX, bMaxY);
+        solver.beginStepBatch(engine, bMinX, bMinY, bMaxX, segMaxY);
         solver.injectSegment(engine, ab.midPrev, ab.p1, ab.radius, ab.baseColor, effOpacity, flowFactor, params, ab.time, tipInfo);
-        solver.solveAndFlowStep(engine, bMinX, bMinY, bMaxX, bMaxY, params, 1.0);
+        finishAirGpuStep(engine, solver, ab, bMinX, bMinY, bMaxX, bMaxY, segMaxY, params);
+      }
+
+      if (params.backrun > 0.01 && params.gravityDrip <= 0.01 && Number.isFinite(ab.simMinX) && Number.isFinite(ab.simMaxX)) {
+        const settleCount = Math.min(3, Math.max(1, Math.round(1 + params.backrun * 2.0)));
+        const settleParams = { ...params, bloom: params.bloom * 0.25, streamFlow: params.streamFlow * 0.35 };
+        const maxBlock = 840;
+        const stepStride = 780;
+        const sMinX = Math.floor(ab.simMinX);
+        const sMinY = Math.floor(ab.simMinY);
+        const sMaxX = Math.ceil(ab.simMaxX);
+        const sMaxY = Math.ceil(ab.simMaxY);
+        const settleBlocks = [];
+        for (let bx = sMinX; bx < sMaxX; bx += stepStride) {
+          const x1 = Math.min(sMaxX, bx + maxBlock);
+          for (let by = sMinY; by < sMaxY; by += stepStride) {
+            const y1 = Math.min(sMaxY, by + maxBlock);
+            let overlaps = false;
+            solver.activeTiles.forEach((t) => {
+              if (!overlaps && t.dirty && t.wx + t.maxX >= bx - 8 && t.wx + t.minX <= x1 + 8 && t.wy + t.maxY >= by - 8 && t.wy + t.minY <= y1 + 8) {
+                overlaps = true;
+              }
+            });
+            if (overlaps) settleBlocks.push([bx, by, x1, y1]);
+          }
+        }
+        for (let st = 0; st < settleCount; st++) {
+          for (let bi = 0; bi < settleBlocks.length; bi++) {
+            const blk = settleBlocks[bi];
+            solver.solveAndFlowStep(engine, blk[0], blk[1], blk[2], blk[3], settleParams, 1.0);
+          }
+        }
       }
 
       solver.endStroke(engine, params);
@@ -2089,23 +2958,13 @@ export function endAirPaintStroke(engine) {
     runAirStep(engine, ab, ab.midPrev, ab.p1, ab.radius, op, ab.baseColor, pr, false, pAng, false);
   }
 
-  // Smoothly coast & settle Navier-Stokes streams + wet capillary bleed without abrupt cuts
-  const settleSteps = Math.min(6, Math.max(2, Math.round((airSettings.wetness / 100) * 5)));
-  for (let s = 0; s < settleSteps; s++) {
-    runAirStep(engine, ab, ab.lastPos, ab.lastPos, ab.radius, op, ab.baseColor, 1.0, true, pAng, false);
+  // Smoothly coast & settle Navier-Stokes streams + wet capillary bleed without abrupt cuts (skip extra expansion on gravity drip)
+  if (!airSettings.gravityDripEnabled) {
+    const settleSteps = Math.min(6, Math.max(2, Math.round((airSettings.wetness / 100) * 5)));
+    for (let s = 0; s < settleSteps; s++) {
+      runAirStep(engine, ab, ab.lastPos, ab.lastPos, ab.radius, op, ab.baseColor, 1.0, true, pAng, false);
+    }
   }
-
-  // Persist wet paper film across strokes for true wet-on-wet watercolor bleeding
-  const now = performance.now();
-  ab.tiles.forEach((tile) => {
-    const key = getWetCacheKey(engine, tile.tx, tile.ty);
-    touchWetCacheEntry(key, {
-      water: new Float32Array(tile.water),
-      vx: new Float32Array(tile.vx),
-      vy: new Float32Array(tile.vy),
-      updatedAt: now
-    });
-  });
 
   ab.tiles.clear();
   ab.streamers = [];
