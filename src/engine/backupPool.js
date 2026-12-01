@@ -197,7 +197,7 @@ export function resolveBackupEntry(entry) {
     return entry;
 }
 
-export function restoreBackupToLayer(engine, chunk, id, data) {
+export function restoreBackupToLayer(engine, chunk, id, data, options = {}) {
     if (!engine || !chunk || !data) return;
     resolveBackupEntry(data);
     const layer = data.layer;
@@ -205,6 +205,7 @@ export function restoreBackupToLayer(engine, chunk, id, data) {
     const ctx = chunk.ctxs[layer];
     if (!dstCanvas || !ctx) return;
 
+    const fromOil = !!options.fromOil;
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     if (data.isPatchList && data.patches) {
@@ -219,16 +220,16 @@ export function restoreBackupToLayer(engine, chunk, id, data) {
             }
         });
         ctx.restore();
-        engine._markDirty(id, layer, false);
+        engine._markDirty(id, layer, false, false, fromOil);
     } else if (data.wasEmpty || !data.canvas) {
         ctx.clearRect(0, 0, dstCanvas.width, dstCanvas.height);
         ctx.restore();
-        engine._markDirty(id, layer, true);
+        engine._markDirty(id, layer, true, false, fromOil);
     } else {
         ctx.globalAlpha = 1.0;
         ctx.globalCompositeOperation = 'copy';
         ctx.drawImage(data.canvas, 0, 0);
         ctx.restore();
-        engine._markDirty(id, layer, false);
+        engine._markDirty(id, layer, false, false, fromOil);
     }
 }

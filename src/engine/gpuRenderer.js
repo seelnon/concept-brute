@@ -1,5 +1,5 @@
 import { LAYERS_COUNT, TOOLS } from '../constants.js';
-import { GLSL_SURFACE_BIOME_SAMPLER } from './canvasSurfaceGpu.js';
+import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from './canvasSurfaceGpu.js';
 import { SelectionGpuRenderer } from '../tools/selectionGpu.js';
 import {
   getCachedSelectionBounds,
@@ -68,6 +68,7 @@ void main() {
 
 const QUAD_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 
 in vec2 v_uv;
 in vec2 v_worldPos;
@@ -91,12 +92,14 @@ uniform float u_cosR;
 uniform float u_sinR;
 uniform float u_isMirrored;
 
+uniform sampler2DArray u_surfaceColorTex;
 uniform int u_useSurfaceBg;
 uniform float u_surfaceInvScale;
 uniform float u_surfaceBgOpacity;
 uniform float u_surfaceBiomeMix;
 uniform float u_surfaceAllowRotate;
 uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
 
 uniform sampler2D u_ccLut;
 uniform int u_ccActive;
@@ -137,12 +140,13 @@ void main() {
 
     if (u_useSurfaceBg == 1) {
         vec3 texCol = sampleSurfaceColorBiome(
-            u_tex,
+            u_surfaceColorTex,
             v_worldPos,
             u_surfaceInvScale,
             u_surfaceBiomeMix,
             u_surfaceAllowRotate,
-            u_surfaceScaleSpread
+            u_surfaceScaleSpread,
+            u_surfacePatchMix
         );
         // Blend cleanly with user's chosen canvasBg color while letting dark/bright bg tint grain
         vec3 baseBg = u_solidColor.rgb;
@@ -438,6 +442,10 @@ export class GPURenderer {
         this.fluidSolver.active = false;
         this.fluidSolver.ready = false;
       }
+      if (this.oilSolver) {
+        this.oilSolver.active = false;
+        this.oilSolver.ready = false;
+      }
       if (this.airSolver) {
         this.airSolver.active = false;
         this.airSolver.ready = false;
@@ -515,6 +523,7 @@ export class GPURenderer {
     this.airOverlay = null;
     this.fluidSolver = null;
     this.fluidOverlay = null;
+    this.oilSolver = null;
     this.smudgeSolver = null;
     this.smudgeOverlay = null;
     this.liquifySolver = null;
@@ -624,12 +633,16 @@ export class GPURenderer {
       u_excludeRect: gl.getUniformLocation(this.quadProgram, 'u_excludeRect'),
       u_uvClamp: gl.getUniformLocation(this.quadProgram, 'u_uvClamp'),
       u_invDpr: gl.getUniformLocation(this.quadProgram, 'u_invDpr'),
+      u_surfaceColorTex: gl.getUniformLocation(this.quadProgram, 'u_surfaceColorTex'),
       u_useSurfaceBg: gl.getUniformLocation(this.quadProgram, 'u_useSurfaceBg'),
       u_surfaceInvScale: gl.getUniformLocation(this.quadProgram, 'u_surfaceInvScale'),
       u_surfaceBgOpacity: gl.getUniformLocation(this.quadProgram, 'u_surfaceBgOpacity'),
       u_surfaceBiomeMix: gl.getUniformLocation(this.quadProgram, 'u_surfaceBiomeMix'),
       u_surfaceAllowRotate: gl.getUniformLocation(this.quadProgram, 'u_surfaceAllowRotate'),
       u_surfaceScaleSpread: gl.getUniformLocation(this.quadProgram, 'u_surfaceScaleSpread'),
+      u_surfacePatchMix: gl.getUniformLocation(this.quadProgram, 'u_surfacePatchMix'),
+      u_surfaceSeed: gl.getUniformLocation(this.quadProgram, 'u_surfaceSeed'),
+      u_surfaceDebrisOffMask: gl.getUniformLocation(this.quadProgram, 'u_surfaceDebrisOffMask'),
       u_ccLut: gl.getUniformLocation(this.quadProgram, 'u_ccLut'),
       u_ccActive: gl.getUniformLocation(this.quadProgram, 'u_ccActive'),
       u_ccLutSize: gl.getUniformLocation(this.quadProgram, 'u_ccLutSize')
@@ -1040,7 +1053,8 @@ export class GPURenderer {
     this.sumiOverlay = null;
     this._pendingSumiPores = null;
     if (this.airSolver?.resetProjectState) this.airSolver.resetProjectState(prevProjId);
-    if (this.fluidSolver?.resetProjectState) this.fluidSolver.resetProjectState();
+    if (this.fluidSolver?.resetProjectState) this.fluidSolver.resetProjectState(prevProjId);
+    if (this.oilSolver?.resetProjectState) this.oilSolver.resetProjectState(prevProjId);
     if (this.smudgeSolver?.resetProjectState) this.smudgeSolver.resetProjectState();
     if (this.liquifySolver?.resetProjectState) this.liquifySolver.resetProjectState();
     if (this.sumiSolver?.resetProjectState) this.sumiSolver.resetProjectState(prevProjId);
@@ -1099,6 +1113,10 @@ export class GPURenderer {
       this.fluidSolver = null;
     }
     this.fluidOverlay = null;
+    if (this.oilSolver) {
+      this.oilSolver.dispose();
+      this.oilSolver = null;
+    }
     if (this.smudgeSolver) {
       this.smudgeSolver.dispose();
       this.smudgeSolver = null;
@@ -1278,11 +1296,18 @@ export class GPURenderer {
     const hasSurfaceBg = !!(surfUniforms.active && surfTexPair.colorTex && surfUniforms.bgOpacity > 0.005);
 
     gl.uniform1i(this.quadLocs.u_useSurfaceBg, 0);
+    gl.uniform1i(this.quadLocs.u_surfaceColorTex, 2);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurfaceBg ? surfTexPair.colorTex : getDummySurfaceArrayTex(gl));
+    gl.activeTexture(gl.TEXTURE0);
     gl.uniform1f(this.quadLocs.u_surfaceInvScale, surfUniforms.invScale || (1.0 / 320.0));
     gl.uniform1f(this.quadLocs.u_surfaceBgOpacity, surfUniforms.bgOpacity || 0.0);
     gl.uniform1f(this.quadLocs.u_surfaceBiomeMix, surfUniforms.biomeMix ?? 0.88);
     gl.uniform1f(this.quadLocs.u_surfaceAllowRotate, surfUniforms.allowRotate ?? 1.0);
     gl.uniform1f(this.quadLocs.u_surfaceScaleSpread, surfUniforms.scaleSpread ?? 1.0);
+    gl.uniform1f(this.quadLocs.u_surfacePatchMix, surfUniforms.patchMix ?? 0.58);
+    gl.uniform1f(this.quadLocs.u_surfaceSeed, surfUniforms.seed ?? 1337);
+    gl.uniform1f(this.quadLocs.u_surfaceDebrisOffMask, surfUniforms.debrisOffMask ?? 0.0);
 
     // 2. Static Mode: Drop Shadow, Brutalist Border, and Paper/Material Surface
     //    Infinite Mode: Full-viewport tiled material quad (if active & visible)
@@ -1325,8 +1350,6 @@ export class GPURenderer {
       gl.uniform4f(this.quadLocs.u_solidColor, bgRgb[0], bgRgb[1], bgRgb[2], 1.0);
       if (hasSurfaceBg) {
         gl.uniform1i(this.quadLocs.u_useSurfaceBg, 1);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, surfTexPair.colorTex);
       }
       gl.uniform4f(this.quadLocs.u_rect, -halfW, -halfH, engine.staticWidth, engine.staticHeight);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -1338,8 +1361,6 @@ export class GPURenderer {
       gl.uniform1f(this.quadLocs.u_opacity, 1.0);
       gl.uniform1i(this.quadLocs.u_clipToBoard, 0);
       gl.uniform4f(this.quadLocs.u_solidColor, bgRgb[0], bgRgb[1], bgRgb[2], 1.0);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, surfTexPair.colorTex);
       gl.uniform4f(this.quadLocs.u_rect, viewMinX, viewMinY, viewMaxX - viewMinX, viewMaxY - viewMinY);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.uniform1i(this.quadLocs.u_useSurfaceBg, 0);

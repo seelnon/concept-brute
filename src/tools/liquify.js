@@ -482,6 +482,8 @@ export function paintLiquifyStroke(engine, from, to, dynamicSize, pressure) {
                     );
                     if (!chunk.nonSumiRev) chunk.nonSumiRev = [];
                     chunk.nonSumiRev[engine.activeLayer] = (chunk.nonSumiRev[engine.activeLayer] || 0) + 1;
+                    if (!chunk.nonOilRev) chunk.nonOilRev = [];
+                    chunk.nonOilRev[engine.activeLayer] = (chunk.nonOilRev[engine.activeLayer] || 0) + 1;
                 } else {
                     engine._markDirty(id, engine.activeLayer, false);
                 }

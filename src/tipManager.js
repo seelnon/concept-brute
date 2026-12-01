@@ -772,6 +772,27 @@ export class TipManager {
     this._scheduleSaveToStorage();
   }
 
+  selectMainTip(index) {
+    const tip = this.tips[index];
+    if (!tip) return false;
+    if (this.activeBankIndex === index && this.activeGeneratedIndex === -1) return true;
+    this.activeBankIndex = index;
+    this.activeGeneratedIndex = -1;
+    this.selectedTipCanvas = tip.canvas;
+    if (this.editorCtx && tip.canvas) {
+      this.editorCtx.save();
+      this.editorCtx.globalCompositeOperation = 'source-over';
+      this.editorCtx.clearRect(0, 0, 128, 128);
+      this.editorCtx.drawImage(tip.canvas, 0, 0);
+      this.editorCtx.restore();
+      this._lastDrawnEditorCanvas = tip.canvas;
+    }
+    this._renderPalette(false);
+    this._updateActiveTip();
+    this._saveActiveIndices();
+    return true;
+  }
+
   _renderPalette(forceRedraw = false) {
     const mainGrid = document.getElementById('tip-main-slots');
     if (mainGrid) {
@@ -795,6 +816,7 @@ export class TipManager {
         this.tips.forEach((tip, i) => {
           const slot = document.createElement('div');
           slot.className = 'tip-swatch';
+          slot.title = `Brush Tip ${i + 1} (Alt+${i + 1})`;
           if (this.activeBankIndex === i) slot.classList.add('active-swatch');
 
           const thumb = document.createElement('canvas');
@@ -803,21 +825,7 @@ export class TipManager {
           slot._drawnCanvas = tip.canvas;
           slot.appendChild(thumb);
 
-          slot.onclick = () => {
-            if (this.activeBankIndex === i && this.activeGeneratedIndex === -1) return;
-            this.activeBankIndex = i;
-            this.activeGeneratedIndex = -1;
-            this.selectedTipCanvas = tip.canvas;
-            this.editorCtx.save();
-            this.editorCtx.globalCompositeOperation = 'source-over';
-            this.editorCtx.clearRect(0, 0, 128, 128);
-            this.editorCtx.drawImage(tip.canvas, 0, 0);
-            this.editorCtx.restore();
-            this._lastDrawnEditorCanvas = tip.canvas;
-            this._renderPalette(false);
-            this._updateActiveTip();
-            this._saveActiveIndices();
-          };
+          slot.onclick = () => this.selectMainTip(i);
           mainGrid.appendChild(slot);
         });
       }

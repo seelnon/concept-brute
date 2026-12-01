@@ -73,6 +73,11 @@ export function setupIgnoreSystem(engine) {
 
         // Ctrl Combinations
         if (e.ctrlKey || e.metaKey) {
+            // Ctrl+1..5 (Fluid / Oil subtools — prevent browser tab switching)
+            if (/^Digit[1-5]$/.test(e.code) || /^[1-5]$/.test(key)) {
+                e.preventDefault();
+                return;
+            }
             // Ctrl+S (Save), Ctrl+D (Deselect)
             if (lowKey === 's' || lowKey === 'd') {
                 e.preventDefault();

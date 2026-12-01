@@ -1,0 +1,1298 @@
+import { hexToRgb, rgbToHsl, hslToRgb, mixRgb255Ryb } from '../colorUtils.js';
+import { GpuOilSolver } from './oilPaintGpu.js';
+import { doesBoxIntersectSelection } from './selection.js';
+import { backupChunkLayer } from '../engine/backupPool.js';
+
+const TIP_RES = 64;
+const MAX_CLUMPS = 48;
+
+export const OIL_MODES = {
+  FLUID: 'fluid',
+  OIL: 'oil',
+  SPATULA: 'spatula',
+  BLENDER: 'blender',
+  SCRAPER: 'scraper'
+};
+
+export const oilSettings = {
+  mode: 'fluid',        // 'fluid' | 'oil' | 'spatula' | 'blender' | 'scraper'
+  clumps: 22,           // 8..48 tracked deformable clumps (tightly packed sturdy bristles)
+  clumpSize: 100,       // 25..250% relative radius of each bristle clump compared to brush size
+  loadSpan: 750,        // Paint load span in px before dry scumble (100..2000)
+  autoReload: true,     // Refill paint load cleanly on stroke start
+  depleteEnabled: true, // Enable reservoir depletion along stroke
+  impasto: 75,          // Relief peak height (0..100% or -50..+50% in blender)
+  viscosity: 70,        // Bingham plastic yield stress / stiffness (0..100%)
+  pickup: 55,           // Bidirectional canvas-to-bristle color pickup (0..100%)
+  pressureCrush: 65,    // Light=creamy slab, Heavy=crush center flat & extrude to sides / blade scrape depth (0..100%)
+  gloss: 85,            // Wet oil Blinn-Phong specular sheen (0..100%)
+  furrowDepth: 42,      // Bristle groove carving depth (0..100%)
+  hairContrast: 48,     // Sub-clump bristle striation contrast (0..100%)
+  tipHardness: 75,      // Tip silhouette edge hardness (0..100%)
+  tipAngle: 0,          // Tip rotation offset in degrees (-180..180)
+  followStroke: true,   // Align brush/blade orientation to stroke direction
+  stackHeight: true,    // Stack cumulative 2.5D impasto height across strokes
+  shading: true,        // Real-time 3D Sobel impasto lighting
+  heightShield: 65      // Thick impasto shields paper texture (0..100%)
+};
+
+export function syncOilSettingsFromTip(tipSettings) {
+  if (!tipSettings) return;
+  const mode = tipSettings.fluidMode || oilSettings.mode || 'fluid';
+  oilSettings.mode = mode;
+  oilSettings.clumps = Math.max(8, Math.min(MAX_CLUMPS, Math.round(tipSettings.oilClumps ?? 22)));
+  oilSettings.clumpSize = Math.max(25, Math.min(250, tipSettings.oilClumpSize ?? 100));
+  oilSettings.loadSpan = tipSettings.oilLoadSpan ?? 750;
+  oilSettings.autoReload = tipSettings.oilAutoReload !== undefined ? !!tipSettings.oilAutoReload : true;
+  oilSettings.depleteEnabled = tipSettings.oilDeplete !== undefined ? !!tipSettings.oilDeplete : true;
+  const rawImp = tipSettings.oilImpasto ?? (mode === 'blender' ? 0 : 75);
+  oilSettings.impasto = mode === 'blender'
+    ? Math.max(-50, Math.min(50, rawImp))
+    : Math.max(0, Math.min(100, rawImp));
+  oilSettings.viscosity = tipSettings.oilViscosity ?? (mode === 'blender' ? 55 : 70);
+  oilSettings.pickup = tipSettings.oilPickup ?? (mode === 'blender' ? 75 : 55);
+  oilSettings.pressureCrush = tipSettings.oilPressureCrush ?? (mode === 'spatula' ? 85 : (mode === 'blender' ? 50 : 65));
+  oilSettings.gloss = tipSettings.oilGloss ?? (mode === 'scraper' ? 0 : (mode === 'blender' ? 70 : 85));
+  oilSettings.furrowDepth = tipSettings.oilFurrowDepth ?? (mode === 'blender' ? 35 : 42);
+  oilSettings.hairContrast = tipSettings.oilHairContrast ?? (mode === 'blender' ? 40 : 48);
+  oilSettings.tipHardness = tipSettings.oilTipHardness ?? 75;
+  oilSettings.tipAngle = tipSettings.oilTipAngle ?? 0;
+  oilSettings.followStroke = tipSettings.oilFollowStroke !== undefined ? !!tipSettings.oilFollowStroke : true;
+  oilSettings.stackHeight = tipSettings.oilStackHeight !== undefined ? !!tipSettings.oilStackHeight : true;
+  oilSettings.shading = tipSettings.fluidShading !== undefined ? !!tipSettings.fluidShading : true;
+  oilSettings.heightShield = tipSettings.fluidHeightShield ?? 65;
+}
+
+// ---------------------------------------------------------------------------
+// Tip Raster Extraction (Alpha Silhouette + Density Bump + Grayscale Luminance)
+// ---------------------------------------------------------------------------
+let _tipWorkCanvas = null;
+let _tipWorkCtx = null;
+const _tipRaw = new Float32Array(TIP_RES * TIP_RES);
+const _tipBlurTmp = new Float32Array(TIP_RES * TIP_RES);
+const _tipBump = new Float32Array(TIP_RES * TIP_RES);
+const _tipGray = new Float32Array(TIP_RES * TIP_RES);
+const _tipCandidates = [];
+let _preparedTipRef = null;
+let _preparedTipKey = '';
+let _preparedTipVersionCounter = 0;
+
+function prepareOilTipMaps(engine) {
+  const tip = engine?.brush?.tip || null;
+  const activeHard = oilSettings.tipHardness ?? 75;
+  const hardNorm = Math.max(0.0, Math.min(1.0, activeHard / 100.0));
+  const tipVer = tip ? (tip._tipVersion || 0) : 0;
+  const key = tip ? `${tipVer}_${hardNorm.toFixed(3)}` : 'fallback';
+  if (_preparedTipRef === tip && _preparedTipKey === key) {
+    return;
+  }
+
+  _preparedTipRef = tip;
+  _preparedTipKey = key;
+  _preparedTipVersionCounter++;
+  _tipCandidates.length = 0;
+
+  if (tip && tip.width > 0 && tip.height > 0) {
+    if (!_tipWorkCanvas) {
+      _tipWorkCanvas = document.createElement('canvas');
+      _tipWorkCanvas.width = TIP_RES;
+      _tipWorkCanvas.height = TIP_RES;
+      _tipWorkCtx = _tipWorkCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    _tipWorkCtx.clearRect(0, 0, TIP_RES, TIP_RES);
+    _tipWorkCtx.drawImage(tip, 0, 0, TIP_RES, TIP_RES);
+    const data = _tipWorkCtx.getImageData(0, 0, TIP_RES, TIP_RES).data;
+    let anyOpaque = false;
+
+    for (let y = 0; y < TIP_RES; y++) {
+      for (let x = 0; x < TIP_RES; x++) {
+        const i = y * TIP_RES + x;
+        const p4 = i * 4;
+        let a = data[p4 + 3] / 255.0;
+        if (hardNorm < 0.48) {
+          a = Math.pow(a, 1.0 + (0.5 - hardNorm) * 2.2);
+        } else if (hardNorm > 0.52 && a > 0.0) {
+          a = Math.min(1.0, Math.max(0.0, (a - 0.14 * (hardNorm - 0.5)) * (1.0 + (hardNorm - 0.5) * 3.8)));
+        }
+        const lum = (data[p4] * 0.299 + data[p4 + 1] * 0.587 + data[p4 + 2] * 0.114) / 255.0;
+        _tipRaw[i] = a;
+        _tipGray[i] = lum;
+        if (a > 0.16) {
+          anyOpaque = true;
+          _tipCandidates.push({
+            u: (x / (TIP_RES - 1)) * 2.0 - 1.0,
+            v: (y / (TIP_RES - 1)) * 2.0 - 1.0,
+            w: a,
+            lum
+          });
+        }
+      }
+    }
+
+    if (anyOpaque) {
+      const rBlur = 4;
+      const invSpan = 1.0 / (rBlur * 2 + 1);
+      for (let y = 0; y < TIP_RES; y++) {
+        const row = y * TIP_RES;
+        for (let x = 0; x < TIP_RES; x++) {
+          let acc = 0.0;
+          for (let k = -rBlur; k <= rBlur; k++) {
+            const sx = x + k < 0 ? 0 : (x + k >= TIP_RES ? TIP_RES - 1 : x + k);
+            acc += _tipRaw[row + sx];
+          }
+          _tipBlurTmp[row + x] = acc * invSpan;
+        }
+      }
+      for (let y = 0; y < TIP_RES; y++) {
+        const row = y * TIP_RES;
+        for (let x = 0; x < TIP_RES; x++) {
+          let acc = 0.0;
+          for (let k = -rBlur; k <= rBlur; k++) {
+            const sy = y + k < 0 ? 0 : (y + k >= TIP_RES ? TIP_RES - 1 : y + k);
+            acc += _tipBlurTmp[sy * TIP_RES + x];
+          }
+          const avg = acc * invSpan;
+          const a = _tipRaw[row + x];
+          _tipBump[row + x] = a <= 0.0 ? 0.0 : Math.min(1.0, a * (0.28 + 0.92 * avg));
+        }
+      }
+      return;
+    }
+  }
+
+  // Fallback round bristle disc tip
+  const half = (TIP_RES - 1) * 0.5;
+  for (let y = 0; y < TIP_RES; y++) {
+    const ny = (y - half) / half;
+    for (let x = 0; x < TIP_RES; x++) {
+      const nx = (x - half) / half;
+      const d = Math.hypot(nx, ny);
+      const a = d >= 1.0 ? 0.0 : Math.pow(Math.max(0.0, 1.0 - d), 0.35 + (1.0 - hardNorm) * 0.65);
+      const i = y * TIP_RES + x;
+      _tipRaw[i] = a;
+      _tipBump[i] = a;
+      _tipGray[i] = 0.5;
+      if (a > 0.18) {
+        _tipCandidates.push({ u: nx, v: ny, w: a, lum: 0.5 });
+      }
+    }
+  }
+}
+
+function parseColor(c) {
+  if (!c) return { r: 215, g: 35, b: 35 };
+  if (typeof c === 'object' && c.r !== undefined) return { r: c.r, g: c.g, b: c.b };
+  if (typeof c === 'string') {
+    if (c.startsWith('#')) {
+      const rgb = hexToRgb(c);
+      if (rgb) return rgb;
+    }
+    const m = c.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (m) return { r: parseInt(m[1], 10), g: parseInt(m[2], 10), b: parseInt(m[3], 10) };
+  }
+  return { r: 215, g: 35, b: 35 };
+}
+
+// ---------------------------------------------------------------------------
+// Deformable Bristle Clump Physics Model (IMPaSTo / dAb Inspired)
+// ---------------------------------------------------------------------------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+class OilBristleModel {
+  constructor() {
+    this.clumps = [];
+    this.count = 22;
+    this.tipVersion = -1;
+    this.spineBendX = 0;
+    this.spineBendY = 0;
+    this.splayMemory = 0;
+    this.avgLoad = 1.0;
+    this.clumpLoads = null;
+    this.pickupColor = null;
+    this.lastDirX = 1.0;
+    this.lastDirY = 0.0;
+    this.lastColor = { r: 215, g: 35, b: 35 };
+    this.buf = new Float32Array(MAX_CLUMPS * 2 * 4);
+  }
+
+  _rollSingleDepleteSpeed() {
+    const u = Math.random();
+    if (u < 0.32) {
+      // Early streak-openers (1.10x .. 1.75x before normalization)
+      return 1.10 + Math.random() * 0.65;
+    }
+    // Hedged moderate/stubborn dry-tail bristles (0.38x .. 0.98x before normalization)
+    return 0.38 + Math.random() * 0.60;
+  }
+
+  rollWildDepletion() {
+    const n = this.clumps.length;
+    if (n === 0) return;
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const s = this._rollSingleDepleteSpeed();
+      this.clumps[i].depleteSpeed = s;
+      sum += s;
+    }
+    const avg = sum / n;
+    const invAvg = avg > 0.001 ? (1.0 / avg) : 1.0;
+    for (let i = 0; i < n; i++) {
+      const c = this.clumps[i];
+      c.depleteSpeed = Math.max(0.35, Math.min(1.90, c.depleteSpeed * invAvg));
+      c.strokePhase = c.phase + (Math.random() - 0.5) * 1.8;
+    }
+  }
+
+  ensureLayout(desiredCount, tipVersion) {
+    const k = Math.max(8, Math.min(MAX_CLUMPS, desiredCount | 0));
+    if (this.clumps.length === k && this.tipVersion === tipVersion) return;
+
+    this.count = k;
+    this.tipVersion = tipVersion;
+    this.clumps = [];
+    this.clumpLoads = null;
+    const rand = mulberry32(73856093 ^ (tipVersion * 19349663) ^ k);
+
+    const cand = _tipCandidates;
+    if (cand.length > 0) {
+      // Farthest-point sampling inside active brush tip silhouette
+      const selected = [];
+      const first = cand[Math.floor(cand.length * 0.5)] || cand[0];
+      selected.push(first);
+
+      const minDistSq = new Float32Array(cand.length);
+      for (let i = 0; i < cand.length; i++) {
+        const dx = cand[i].u - first.u;
+        const dy = cand[i].v - first.v;
+        minDistSq[i] = dx * dx + dy * dy;
+      }
+
+      while (selected.length < k && selected.length < cand.length) {
+        let bestIdx = 0;
+        let bestScore = -1;
+        for (let i = 0; i < cand.length; i++) {
+          const score = minDistSq[i] * (0.6 + 0.4 * cand[i].w);
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = i;
+          }
+        }
+        const pick = cand[bestIdx];
+        selected.push(pick);
+        for (let i = 0; i < cand.length; i++) {
+          const dx = cand[i].u - pick.u;
+          const dy = cand[i].v - pick.v;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < minDistSq[i]) minDistSq[i] = d2;
+        }
+      }
+
+      for (let i = 0; i < selected.length; i++) {
+        const pt = selected[i];
+        const radial = Math.min(1.0, Math.hypot(pt.u, pt.v));
+        const forkSign = (i % 2 === 0 ? 1 : -1) * (0.4 + 0.6 * rand());
+        const basePhase = rand() * 4.0;
+        this.clumps.push({
+          baseX: pt.u,
+          baseY: pt.v,
+          curWorldX: 0,
+          curWorldY: 0,
+          radialDist: radial,
+          clusterAngle: Math.atan2(pt.v, pt.u),
+          forkSign,
+          radiusScale: (1.34 / Math.sqrt(Math.max(4, selected.length * 0.42))) * (0.90 + 0.22 * pt.w),
+          alphaWeight: pt.w,
+          phase: basePhase,
+          strokePhase: basePhase,
+          depleteSpeed: this._rollSingleDepleteSpeed()
+        });
+      }
+      // Top up if tip had fewer pixels than desired count
+      while (this.clumps.length < k) {
+        const src = selected[this.clumps.length % selected.length];
+        const jx = src.u + (rand() - 0.5) * 0.12;
+        const jy = src.v + (rand() - 0.5) * 0.12;
+        const basePhase = rand() * 4.0;
+        this.clumps.push({
+          baseX: jx,
+          baseY: jy,
+          curWorldX: 0,
+          curWorldY: 0,
+          radialDist: Math.min(1.0, Math.hypot(jx, jy)),
+          clusterAngle: Math.atan2(jy, jx),
+          forkSign: (rand() - 0.5) * 2.0,
+          radiusScale: (1.30 / Math.sqrt(Math.max(4, k * 0.42))),
+          alphaWeight: src.w * 0.90,
+          phase: basePhase,
+          strokePhase: basePhase,
+          depleteSpeed: this._rollSingleDepleteSpeed()
+        });
+      }
+    } else {
+      const goldenAngle = 2.399963229728653;
+      for (let i = 0; i < k; i++) {
+        const r = Math.sqrt((i + 0.35) / k) * 0.88;
+        const th = i * goldenAngle + (rand() - 0.5) * 0.20;
+        const bx = Math.cos(th) * r;
+        const by = Math.sin(th) * r;
+        const basePhase = rand() * 4.0;
+        this.clumps.push({
+          baseX: bx,
+          baseY: by,
+          curWorldX: 0,
+          curWorldY: 0,
+          radialDist: r,
+          clusterAngle: th,
+          forkSign: (i % 2 === 0 ? 1 : -1) * (0.5 + 0.5 * rand()),
+          radiusScale: (1.32 / Math.sqrt(Math.max(4, k * 0.42))) * (0.92 + 0.18 * rand()),
+          alphaWeight: 1.0 - r * 0.12,
+          phase: basePhase,
+          strokePhase: basePhase,
+          depleteSpeed: 1.0
+        });
+      }
+    }
+    this.rollWildDepletion();
+  }
+
+  reload(color) {
+    this.avgLoad = 1.0;
+    this.clumpLoads = null;
+    this.pickupColor = null;
+    this.splayMemory = 0.0;
+    this.spineBendX = 0.0;
+    this.spineBendY = 0.0;
+    this.rollWildDepletion();
+    if (color) this.lastColor = { ...color };
+  }
+
+  beginStroke(startX, startY, radius, dirX = 1, dirY = 0, rotAngle = 0) {
+    const len = Math.hypot(dirX, dirY);
+    if (len > 0.001) {
+      this.lastDirX = dirX / len;
+      this.lastDirY = dirY / len;
+    }
+    this.spineBendX = 0;
+    this.spineBendY = 0;
+    const cosA = Math.cos(rotAngle);
+    const sinA = Math.sin(rotAngle);
+    for (let i = 0; i < this.clumps.length; i++) {
+      const c = this.clumps[i];
+      const rx = c.baseX * cosA - c.baseY * sinA;
+      const ry = c.baseX * sinA + c.baseY * cosA;
+      c.curWorldX = startX + rx * radius;
+      c.curWorldY = startY + ry * radius;
+    }
+  }
+
+  /**
+   * Computes deformed world clump positions & bounding box for a segment (from -> to)
+   */
+  stepSegment({ fromX, fromY, toX, toY, radius, pressure, rotAngle, viscosity, pressureCrush, furrowDepth, loadSpan, depleteEnabled, flowDepleteScale = 1.0, isRigidBlade = false, clumpSizeScale = 1.0 }) {
+    const dx = toX - fromX;
+    const dy = toY - fromY;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 0.12) {
+      const ndx = dx / dist;
+      const ndy = dy / dist;
+      this.lastDirX = this.lastDirX * 0.62 + ndx * 0.38;
+      this.lastDirY = this.lastDirY * 0.62 + ndy * 0.38;
+      const n = Math.hypot(this.lastDirX, this.lastDirY) || 1;
+      this.lastDirX /= n;
+      this.lastDirY /= n;
+    }
+    const dirX = this.lastDirX;
+    const dirY = this.lastDirY;
+    const perpX = -dirY;
+    const perpY = dirX;
+
+    // Sturdy oil bristle physics (locked rigid for steel spatula/scraper blades)
+    if (isRigidBlade) {
+      this.spineBendX = 0;
+      this.spineBendY = 0;
+      this.splayMemory = 0;
+    } else {
+      const comply = 0.85 - viscosity * 0.55;
+      const targetBendX = -dirX * Math.min(0.24, dist * 0.018) * comply;
+      const targetBendY = -dirY * Math.min(0.24, dist * 0.018) * comply;
+      this.spineBendX = this.spineBendX * 0.68 + targetBendX * 0.32;
+      this.spineBendY = this.spineBendY * 0.68 + targetBendY * 0.32;
+
+      const heavyPress = Math.max(0.0, (pressure - 0.35) / 0.65);
+      const targetSplay = Math.pow(heavyPress, 1.35) * (0.14 + 0.26 * pressureCrush);
+      if (targetSplay >= this.splayMemory) {
+        this.splayMemory = this.splayMemory * 0.40 + targetSplay * 0.60;
+      } else {
+        const releaseRate = Math.min(0.32, dist / Math.max(36, radius * 2.2) * 0.18);
+        this.splayMemory = this.splayMemory * (1.0 - releaseRate) + targetSplay * releaseRate;
+      }
+    }
+
+    const splaySpread = isRigidBlade ? 1.0 : (1.0 + this.splayMemory * 0.20);
+    const clumpWidthScale = isRigidBlade ? 1.0 : (0.90 + 0.22 * pressure * (0.4 + 0.6 * pressureCrush));
+
+    // Paint load depletion tracking (strictly proportional to travel distance & flow rate across subdivided substeps)
+    const sizeRatio = Math.max(0.4, Math.min(2.6, (radius * 2) / 50.0));
+    const effSpan = Math.max(80, loadSpan * sizeRatio);
+    const minScrubDeplete = dist > 0.01 ? Math.min(dist / Math.max(120, effSpan * 0.5), 0.00035 * Math.max(0.3, pressure)) : 0.0;
+    const flowScale = Math.max(0.0, Math.min(1.5, flowDepleteScale));
+    const depleteStep = depleteEnabled ? Math.min(0.22, Math.max(minScrubDeplete, dist / effSpan)) * flowScale : 0.0;
+    if (depleteEnabled && flowScale > 0.0) {
+      const dryT = Math.max(0.0, Math.min(1.0, (this.avgLoad - 0.005) / 0.455));
+      const uiDryCling = 0.14 + 0.86 * dryT * dryT * (3.0 - 2.0 * dryT);
+      this.avgLoad = Math.max(0.0, this.avgLoad - depleteStep * (0.42 + 0.68 * pressure) * uiDryCling);
+    }
+
+    const cosA = Math.cos(rotAngle);
+    const sinA = Math.sin(rotAngle);
+
+    let minX = Math.min(fromX, toX) - radius * 1.15;
+    let minY = Math.min(fromY, toY) - radius * 1.15;
+    let maxX = Math.max(fromX, toX) + radius * 1.15;
+    let maxY = Math.max(fromY, toY) + radius * 1.15;
+
+    this.buf.fill(0);
+    const count = this.clumps.length;
+    for (let i = 0; i < count; i++) {
+      const c = this.clumps[i];
+      const rx = c.baseX * cosA - c.baseY * sinA;
+      const ry = c.baseX * sinA + c.baseY * cosA;
+
+      const latFork = isRigidBlade ? 0.0 : (c.forkSign * this.splayMemory * (0.02 + 0.06 * c.radialDist));
+      const offX = rx * splaySpread + this.spineBendX * c.radialDist * 0.26 + perpX * latFork;
+      const offY = ry * splaySpread + this.spineBendY * c.radialDist * 0.26 + perpY * latFork;
+
+      const prevX = c.curWorldX;
+      const prevY = c.curWorldY;
+      const nextX = toX + offX * radius;
+      const nextY = toY + offY * radius;
+      c.curWorldX = nextX;
+      c.curWorldY = nextY;
+
+      const clumpR = Math.max(1.2, radius * c.radiusScale * clumpWidthScale * clumpSizeScale);
+      const padR = clumpR * 1.55;
+      if (prevX - padR < minX) minX = prevX - padR;
+      if (prevX + padR > maxX) maxX = prevX + padR;
+      if (prevY - padR < minY) minY = prevY - padR;
+      if (prevY + padR > maxY) maxY = prevY + padR;
+      if (nextX - padR < minX) minX = nextX - padR;
+      if (nextX + padR > maxX) maxX = nextX + padR;
+      if (nextY - padR < minY) minY = nextY - padR;
+      if (nextY + padR > maxY) maxY = nextY + padR;
+
+      const r0 = i * 4;
+      this.buf[r0] = prevX;
+      this.buf[r0 + 1] = prevY;
+      this.buf[r0 + 2] = nextX;
+      this.buf[r0 + 3] = nextY;
+
+      const r1 = (MAX_CLUMPS + i) * 4;
+      this.buf[r1] = clumpR;
+      this.buf[r1 + 1] = c.alphaWeight;
+      this.buf[r1 + 2] = c.depleteSpeed ?? 1.0;
+      this.buf[r1 + 3] = c.strokePhase ?? c.phase;
+    }
+
+    return {
+      minX, minY, maxX, maxY,
+      depleteStep,
+      dirX, dirY,
+      count
+    };
+  }
+}
+
+const _bristleModel = new OilBristleModel();
+
+// ---------------------------------------------------------------------------
+// Live Bristle Tuft & Spatula Profile Preview Canvas
+// ---------------------------------------------------------------------------
+export function renderOilBristlePreview(engine, syncGpu = false, forceSync = false) {
+  const canvas = document.getElementById('oil-bristle-preview');
+  const badge = document.getElementById('oil-load-state');
+  const mode = oilSettings.mode || 'fluid';
+  if (syncGpu && mode === 'oil' && engine) {
+    const solver = getGpuOilSolver(engine);
+    const summary = solver && solver.readReservoirSummary(_bristleModel.count, forceSync);
+    if (summary) {
+      _bristleModel.avgLoad = Math.max(0, Math.min(1, summary.avgLoad));
+      _bristleModel.clumpLoads = summary.loads;
+      _bristleModel.pickupColor = (_bristleModel.avgLoad > 0.01 && summary.color) ? summary.color : null;
+    }
+  }
+  const loadPct = Math.round(Math.max(0, Math.min(1, _bristleModel.avgLoad)) * 100);
+
+  if (badge) {
+    if (mode === 'spatula') badge.innerText = 'KNIFE BLADE';
+    else if (mode === 'blender') badge.innerText = 'WET BLEND';
+    else if (mode === 'scraper') badge.innerText = 'SCRAPER';
+    else badge.innerText = loadPct <= 14 ? `DRY SPLIT ${loadPct}%` : `LOAD ${loadPct}%`;
+  }
+
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = '#f5f3ec';
+  ctx.fillRect(0, 0, w, h);
+
+  // Faint crosshair
+  ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(w * 0.5, 4);
+  ctx.lineTo(w * 0.5, h - 4);
+  ctx.moveTo(4, h * 0.5);
+  ctx.lineTo(w - 4, h * 0.5);
+  ctx.stroke();
+
+  if (engine) prepareOilTipMaps(engine);
+
+  if (mode === 'spatula' || mode === 'scraper') {
+    const tip = engine?.brush?.tip;
+    if (tip && tip.width > 0 && tip.height > 0) {
+      ctx.save();
+      ctx.translate(w * 0.5, h * 0.5);
+      ctx.rotate(((oilSettings.tipAngle || 0) * Math.PI) / 180);
+      ctx.globalAlpha = mode === 'scraper' ? 0.65 : 0.92;
+      ctx.drawImage(tip, -w * 0.38, -h * 0.38, w * 0.76, h * 0.76);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = mode === 'scraper' ? '#b91c1c' : '#334155';
+      ctx.fillRect(w * 0.24, h * 0.18, w * 0.52, h * 0.64);
+    }
+    return;
+  }
+
+  const activeClumps = oilSettings.clumps || 22;
+  const activeTipAngle = oilSettings.tipAngle || 0;
+  const activeClumpSize = oilSettings.clumpSize ?? 100;
+
+  _bristleModel.ensureLayout(activeClumps, _preparedTipVersionCounter);
+  const col = parseColor(engine?.brush?.color || '#d72323');
+  const splay = 1.0 + _bristleModel.splayMemory * 0.75;
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const maxR = w * 0.31;
+  const rotRad = (activeTipAngle * Math.PI) / 180;
+  const cosA = Math.cos(rotRad);
+  const sinA = Math.sin(rotRad);
+
+  const prevCol = (_bristleModel.avgLoad > 0.02 && _bristleModel.pickupColor)
+    ? _bristleModel.pickupColor
+    : col;
+  const clumpSizeScale = Math.max(0.25, Math.min(2.5, activeClumpSize / 100.0));
+  for (let i = 0; i < _bristleModel.clumps.length; i++) {
+    const c = _bristleModel.clumps[i];
+    const rx = c.baseX * cosA - c.baseY * sinA;
+    const ry = c.baseX * sinA + c.baseY * cosA;
+    const px = cx + (rx * splay + _bristleModel.spineBendX * c.radialDist * 0.4) * maxR;
+    const py = cy + (ry * splay + _bristleModel.spineBendY * c.radialDist * 0.4) * maxR;
+    const rPx = Math.max(1.2, maxR * c.radiusScale * 0.95 * clumpSizeScale);
+
+    ctx.beginPath();
+    ctx.arc(px, py, rPx, 0, Math.PI * 2);
+    if (mode === 'blender') {
+      ctx.fillStyle = `rgba(45, 55, 72, ${(0.25 + 0.55 * c.alphaWeight).toFixed(2)})`;
+    } else {
+      const clLoad = (Array.isArray(_bristleModel.clumpLoads) && i < _bristleModel.clumpLoads.length)
+        ? _bristleModel.clumpLoads[i]
+        : _bristleModel.avgLoad;
+      const loadA = Math.max(0.14, clLoad * (0.45 + 0.55 * c.alphaWeight));
+      ctx.fillStyle = `rgba(${prevCol.r | 0}, ${prevCol.g | 0}, ${prevCol.b | 0}, ${loadA.toFixed(2)})`;
+    }
+    ctx.fill();
+    ctx.lineWidth = 0.7;
+    ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+    ctx.stroke();
+  }
+}
+
+let _lastOilResMode = null;
+
+export function reloadOilBrush(engine) {
+  const col = parseColor(engine?.brush?.color);
+  _bristleModel.reload(col);
+  const solver = getGpuOilSolver(engine);
+  const modeStr = oilSettings.mode || 'oil';
+  const isLoadless = (modeStr === 'spatula' || modeStr === 'blender' || modeStr === 'scraper');
+  if (solver && solver.ready) {
+    if (isLoadless) {
+      solver.reloadReservoir(0.0, 0.0, 0.0, 0.0);
+    } else {
+      solver.reloadReservoir(col.r / 255.0, col.g / 255.0, col.b / 255.0, 1.0);
+    }
+  }
+  renderOilBristlePreview(engine);
+}
+
+// ---------------------------------------------------------------------------
+// Subtool UI Sync Helpers
+// ---------------------------------------------------------------------------
+export function updateOilSubtoolUI(mode, engine = null) {
+  const activeMode = mode || oilSettings.mode || 'fluid';
+  oilSettings.mode = activeMode;
+
+  const modes = ['fluid', 'oil', 'spatula', 'blender', 'scraper'];
+  for (let i = 0; i < modes.length; i++) {
+    const m = modes[i];
+    const btn = document.getElementById(`btn-fluid-mode-${m}`);
+    if (btn) btn.classList.toggle('active-btn', m === activeMode);
+  }
+
+  const classicWrap = document.getElementById('fluid-classic-controls');
+  const oilWrap = document.getElementById('oil-paint-controls');
+  const isClassic = activeMode === 'fluid';
+  if (classicWrap) classicWrap.style.display = isClassic ? 'flex' : 'none';
+  if (oilWrap) oilWrap.style.display = isClassic ? 'none' : 'flex';
+
+  const ctrlFluidity = document.getElementById('control-fluidity');
+  const ctrlBristles = document.getElementById('control-bristles');
+  if (ctrlFluidity) ctrlFluidity.style.display = isClassic ? 'flex' : 'none';
+  if (ctrlBristles) ctrlBristles.style.display = isClassic ? 'flex' : 'none';
+
+  const catFluid = document.getElementById('cat-fluid');
+  const catOil = document.getElementById('cat-oil');
+  if (catFluid) catFluid.style.display = isClassic ? 'block' : 'none';
+  if (catOil) catOil.style.display = isClassic ? 'none' : 'block';
+
+  // Highlight/hide mode-specific rows inside #oil-paint-controls cleanly
+  const rowClumps = document.getElementById('oil-row-clumps');
+  const rowClumpSize = document.getElementById('oil-row-clump-size');
+  const rowLoad = document.getElementById('oil-row-load');
+  const rowImpasto = document.getElementById('oil-row-impasto');
+  const rowViscosity = document.getElementById('oil-row-viscosity');
+  const rowPickup = document.getElementById('oil-row-pickup');
+  const titleMode = document.getElementById('oil-mode-badge');
+
+  const isBlade = activeMode === 'spatula' || activeMode === 'scraper';
+  const isBlender = activeMode === 'blender';
+  const isFluidToolActive = !engine || !engine.brush || engine.brush.type === 'fluid';
+  const showOilTipSliders = isFluidToolActive && !isClassic;
+  if (rowClumps) rowClumps.style.display = (showOilTipSliders && !isBlade) ? 'block' : 'none';
+  if (rowClumpSize) rowClumpSize.style.display = (showOilTipSliders && !isBlade) ? 'block' : 'none';
+  if (rowLoad) rowLoad.style.display = (showOilTipSliders && activeMode === 'oil') ? 'block' : 'none';
+  if (rowImpasto) rowImpasto.style.display = (showOilTipSliders && activeMode !== 'scraper') ? 'block' : 'none';
+  if (rowViscosity) rowViscosity.style.display = activeMode === 'scraper' ? 'none' : 'flex';
+  if (rowPickup) rowPickup.style.display = activeMode === 'scraper' ? 'none' : 'flex';
+
+  const rowDeplete = document.getElementById('oil-row-deplete');
+  if (rowDeplete) rowDeplete.style.display = activeMode === 'oil' ? 'block' : 'none';
+  const btnAutoReload = document.getElementById('btn-oil-auto-reload');
+  if (btnAutoReload) btnAutoReload.style.display = activeMode === 'oil' ? '' : 'none';
+
+  const labels = {
+    fluid: 'CLASSIC FLUID (CTRL+1)',
+    oil: 'OIL IMPASTO (CTRL+2)',
+    spatula: 'SPATULA KNIFE (CTRL+3)',
+    blender: 'OIL BLENDER (CTRL+4)',
+    scraper: 'PAINT SCRAPER (CTRL+5)'
+  };
+  if (titleMode) titleMode.innerText = labels[activeMode] || 'OIL PAINT';
+
+  const pressureOpacLbl = document.getElementById('lbl-pressure-opacity');
+  if (pressureOpacLbl && (!engine || engine.brush?.type === 'fluid')) {
+    pressureOpacLbl.innerText = isClassic ? 'AFFECTED OPACITY' : 'PRESSURE CRUSH';
+  }
+
+  const syncControl = (sliderId, valId, val, unit = '%', signed = false) => {
+    const s = document.getElementById(sliderId);
+    const vEl = document.getElementById(valId);
+    if (s) s.value = String(val);
+    if (vEl) {
+      const r = Math.round(val);
+      vEl.innerText = (signed && r > 0) ? `+${r}${unit}` : `${r}${unit}`;
+    }
+  };
+
+  // Sync Impasto Relief slider (-50..+50% centered .s-range for Blender; 0..100% otherwise)
+  const impSlider = document.getElementById('slider-oil-impasto');
+  if (impSlider) {
+    impSlider.min = isBlender ? '-50' : '0';
+    impSlider.max = isBlender ? '50' : '100';
+    impSlider.step = '1';
+    impSlider.classList.toggle('s-range', isBlender);
+  }
+  const impResetBtn = document.getElementById('btn-reset-oil-impasto');
+  if (impResetBtn) {
+    impResetBtn.style.display = isBlender ? 'inline-flex' : 'none';
+  }
+  syncControl(
+    'slider-oil-impasto',
+    'val-oil-impasto',
+    oilSettings.impasto ?? (isBlender ? 0 : 75),
+    '%',
+    isBlender
+  );
+  syncControl('slider-oil-viscosity', 'val-oil-viscosity', oilSettings.viscosity ?? (isBlender ? 55 : 70), '%');
+  syncControl('slider-oil-pickup', 'val-oil-pickup', oilSettings.pickup ?? (isBlender ? 75 : 55), '%');
+  syncControl('slider-oil-clumps', 'val-oil-clumps', oilSettings.clumps ?? 22, '');
+  syncControl('slider-oil-clump-size', 'val-oil-clump-size', oilSettings.clumpSize ?? 100, '%');
+  syncControl('slider-oil-pressure-crush', 'val-oil-pressure-crush', oilSettings.pressureCrush ?? (activeMode === 'spatula' ? 85 : (isBlender ? 50 : 65)), '%');
+  syncControl('slider-oil-gloss', 'val-oil-gloss', oilSettings.gloss ?? (isBlender ? 70 : (activeMode === 'scraper' ? 0 : 85)), '%');
+  syncControl('slider-oil-furrow', 'val-oil-furrow', oilSettings.furrowDepth ?? (isBlender ? 35 : 42), '%');
+  syncControl('slider-oil-hair-contrast', 'val-oil-hair-contrast', oilSettings.hairContrast ?? (isBlender ? 40 : 48), '%');
+  syncControl('slider-oil-tip-hardness', 'val-oil-tip-hardness', oilSettings.tipHardness ?? 75, '%');
+  syncControl('slider-oil-tip-angle', 'val-oil-tip-angle', oilSettings.tipAngle ?? 0, '°');
+  syncControl('slider-oil-height-shield', 'val-oil-height-shield', oilSettings.heightShield ?? 65, '%');
+
+  const chkStack = document.getElementById('chk-oil-stack');
+  if (chkStack) chkStack.checked = oilSettings.stackHeight !== false;
+  const chkFollow = document.getElementById('chk-oil-follow-stroke');
+  if (chkFollow) chkFollow.checked = oilSettings.followStroke !== false;
+  const chkShading = document.getElementById('chk-oil-shading');
+  if (chkShading) chkShading.checked = oilSettings.shading !== false;
+
+  renderOilBristlePreview(engine);
+}
+
+// ---------------------------------------------------------------------------
+// Solver Access & Prewarm
+// ---------------------------------------------------------------------------
+function getGpuOilSolver(engine) {
+  const gr = engine && engine.gpuRenderer;
+  if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
+  if (!gr.oilSolver) {
+    gr.oilSolver = new GpuOilSolver(gr);
+  }
+  return gr.oilSolver.ready ? gr.oilSolver : null;
+}
+
+export function warmOilSolver(engine) {
+  if (!engine) return null;
+  if (engine.app && typeof engine.app.getCurrentTipSettings === 'function') {
+    const ts = engine.app.getCurrentTipSettings();
+    if (ts) syncOilSettingsFromTip(ts);
+  }
+  prepareOilTipMaps(engine);
+  const solver = getGpuOilSolver(engine);
+  if (solver && solver.prewarmPipelines) {
+    solver.prewarmPipelines(engine, _tipRaw, _tipBump, _tipGray, _preparedTipVersionCounter);
+  }
+  return solver;
+}
+
+export function clearOilPassiveArchive(engine, layerIndex = null) {
+  const solver = engine?.gpuRenderer?.oilSolver;
+  if (solver && typeof solver.clearPassiveArchive === 'function') {
+    solver.clearPassiveArchive(engine, layerIndex);
+  }
+}
+
+function getModeInt(modeStr) {
+  if (modeStr === 'spatula') return 1;
+  if (modeStr === 'blender') return 2;
+  if (modeStr === 'scraper') return 3;
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Public Stroke Lifecycle
+// ---------------------------------------------------------------------------
+export function startOilPaintStroke(engine, worldPos) {
+  cancelOilPaintStroke(engine);
+
+  if (engine.app && typeof engine.app.getCurrentTipSettings === 'function') {
+    const ts = engine.app.getCurrentTipSettings();
+    if (ts) syncOilSettingsFromTip(ts);
+  }
+
+  const rawSize = worldPos.size || engine.brush.size || 50;
+  const radius = Math.max(2.0, rawSize * 0.5);
+  const baseColor = parseColor(worldPos.color || engine.brush.color);
+
+  prepareOilTipMaps(engine);
+  _bristleModel.ensureLayout(oilSettings.clumps || 22, _preparedTipVersionCounter);
+
+  const initLoad = oilSettings.autoReload ? 1.0 : _bristleModel.avgLoad;
+  if (oilSettings.autoReload) {
+    _bristleModel.reload(baseColor);
+  } else {
+    _bristleModel.spineBendX = 0;
+    _bristleModel.spineBendY = 0;
+  }
+
+  const tipOffsetAngle = ((oilSettings.tipAngle ?? 0) * Math.PI) / 180.0;
+  const rotAngle = (engine?.rotation || 0) + tipOffsetAngle;
+  _bristleModel.beginStroke(worldPos.x, worldPos.y, radius, 1, 0, rotAngle);
+
+  const solver = getGpuOilSolver(engine);
+  const modeStr = oilSettings.mode || 'oil';
+  const switchedToolMode = !!(_lastOilResMode && _lastOilResMode !== modeStr);
+  _lastOilResMode = modeStr;
+  const isLoadless = (modeStr === 'spatula' || modeStr === 'blender' || modeStr === 'scraper');
+  const resetRes = !!(oilSettings.autoReload || modeStr === 'blender' || modeStr === 'scraper' || switchedToolMode);
+  const initCol01 = isLoadless
+    ? { r: 0.0, g: 0.0, b: 0.0 }
+    : { r: baseColor.r / 255.0, g: baseColor.g / 255.0, b: baseColor.b / 255.0 };
+  const loadStart = isLoadless ? 0.0 : initLoad;
+
+  const useGpu = !!(solver && solver.beginStroke(
+    engine,
+    worldPos,
+    _tipRaw,
+    _tipBump,
+    _tipGray,
+    _preparedTipVersionCounter,
+    initCol01,
+    loadStart,
+    resetRes
+  ));
+
+  engine.activeOilBrush = {
+    useGpu,
+    p0: { x: worldPos.x, y: worldPos.y },
+    p1: null,
+    midPrev: { x: worldPos.x, y: worldPos.y },
+    lastPos: { x: worldPos.x, y: worldPos.y },
+    prevDir: { x: 1, y: 0 },
+    radius,
+    baseColor,
+    prevStepColor: { r: baseColor.r / 255.0, g: baseColor.g / 255.0, b: baseColor.b / 255.0 },
+    totalDist: 0.0,
+    hasPainted: false,
+    lastOpacity: worldPos.opacity ?? 1.0,
+    lastPressure: worldPos.pressure ?? 1.0,
+    curPressure: worldPos.pressure ?? 1.0,
+    curRadius: radius,
+    vFactor: 0.0,
+    curVFactor: 0.0
+  };
+
+  renderOilBristlePreview(engine);
+}
+
+function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, vFactor = (ob.vFactor || 0.0)) {
+  const rawDx = to.x - from.x;
+  const rawDy = to.y - from.y;
+  const dist = Math.hypot(rawDx, rawDy);
+  const safeDist = dist > 0.0001 ? dist : 0.001;
+  const dirX = dist > 0.0001 ? rawDx / dist : (ob.prevDir ? ob.prevDir.x : 1.0);
+  const dirY = dist > 0.0001 ? rawDy / dist : (ob.prevDir ? ob.prevDir.y : 0.0);
+
+  const brushAngleJitter = engine?.brush?.jitterAngle || 0;
+  const stepAngleJitter = brushAngleJitter > 0.001 ? ((Math.random() - 0.5) * 2.0 * brushAngleJitter) : 0.0;
+  const baseHueJitter = engine?.brush?.jitterHue || 0;
+  let stepColor = baseColor;
+  if (baseHueJitter > 0.005) {
+    const hsl = rgbToHsl(baseColor.r, baseColor.g, baseColor.b);
+    const hShift = (Math.random() - 0.5) * baseHueJitter * 180.0;
+    stepColor = hslToRgb((hsl.h + hShift + 360) % 360, hsl.s, hsl.l);
+  }
+
+  const effPressure = engine?.brush?.pressureEnabled !== false ? Math.max(0.04, Math.min(1.0, pressure || 1.0)) : 0.85;
+  const brushFlow = engine?.brush?.flow !== undefined ? Math.max(0.0, Math.min(1.0, engine.brush.flow)) : 1.0;
+  const brushOpacity = engine?.brush?.opacity !== undefined ? Math.max(0.0, Math.min(1.0, engine.brush.opacity)) : 1.0;
+  const modeStr = oilSettings.mode || 'oil';
+  const modeInt = getModeInt(modeStr);
+  const isBlender = modeInt === 2;
+
+  const activeFollowStroke = !!oilSettings.followStroke;
+  const activeTipAngle = oilSettings.tipAngle ?? 0;
+  const strokeFollowAngle = activeFollowStroke ? Math.atan2(dirY, dirX) : 0.0;
+  const tipOffsetAngle = (activeTipAngle * Math.PI) / 180.0;
+  const rotAngle = (engine?.rotation || 0) + strokeFollowAngle + tipOffsetAngle + stepAngleJitter;
+
+  const viscosity = Math.max(0.0, Math.min(1.0, (oilSettings.viscosity ?? 70) / 100.0));
+  const speedHeightVal = engine?.brush?.speedHeight || 0;
+  const vFac = Math.max(0.0, Math.min(1.0, vFactor || 0.0));
+  const baseImpasto = isBlender
+    ? Math.max(-1.0, Math.min(1.0, (oilSettings.impasto ?? 0) / 50.0))
+    : Math.max(0.0, Math.min(1.0, (oilSettings.impasto ?? 75) / 100.0));
+  let impasto = baseImpasto;
+  if (Math.abs(speedHeightVal) > 0.01 && vFac > 0.0001) {
+    const shRatio = speedHeightVal / 100.0;
+    if (isBlender) {
+      impasto = Math.max(-1.0, Math.min(1.0, baseImpasto + vFac * shRatio));
+    } else if (shRatio >= 0) {
+      impasto = Math.max(0.0, Math.min(2.0, baseImpasto + vFac * shRatio * (0.55 + 0.65 * baseImpasto)));
+    } else {
+      impasto = Math.max(0.0, baseImpasto * (1.0 + vFac * shRatio * 0.95));
+    }
+  }
+  const shadeImpasto = isBlender
+    ? 0.75
+    : Math.max(
+        baseImpasto,
+        speedHeightVal > 0 ? Math.min(1.0, baseImpasto + (speedHeightVal / 100.0) * 0.85) : baseImpasto
+      );
+  const pickupRatio = Math.max(0.0, Math.min(1.0, (oilSettings.pickup ?? 55) / 100.0));
+  const activeCrushPct = oilSettings.pressureCrush ?? (modeInt === 1 ? 85 : (isBlender ? 50 : 65));
+  const baseCrush = Math.max(0.0, Math.min(1.0, activeCrushPct / 100.0));
+  const crushSens = engine?.brush?.pressureEnabled !== false
+    ? Math.max(0.0, Math.min(2.0, engine?.brush?.pressureOpacityInfluence ?? 1.0))
+    : 0.0;
+  let pressureCrush = baseCrush;
+  if (crushSens > 0.01) {
+    if (modeInt === 1) {
+      const knifePressMod = Math.min(1.0, Math.pow(effPressure, 0.85 * Math.max(0.30, Math.min(1.4, crushSens))));
+      pressureCrush = Math.max(0.0, Math.min(1.0, baseCrush * knifePressMod));
+    } else {
+      const pressPow = Math.pow(effPressure, 1.35 * Math.max(0.35, Math.min(1.6, crushSens)));
+      pressureCrush = Math.max(0.0, Math.min(1.0, baseCrush * pressPow * Math.min(1.35, 0.35 + 0.65 * crushSens)));
+    }
+  }
+  const gloss = Math.max(0.0, Math.min(1.0, (oilSettings.gloss ?? 85) / 100.0));
+  const furrowDepth = Math.max(0.0, Math.min(1.0, (oilSettings.furrowDepth ?? 42) / 100.0));
+  const hairContrast = Math.max(0.0, Math.min(1.0, (oilSettings.hairContrast ?? 48) / 100.0));
+  const tipHardness = Math.max(0.0, Math.min(1.0, (oilSettings.tipHardness ?? 75) / 100.0));
+  const heightShield = Math.max(0.0, Math.min(1.0, (oilSettings.heightShield ?? 65) / 100.0));
+  const activeClumps = oilSettings.clumps || 22;
+  const clumpSizeScale = Math.max(0.25, Math.min(2.5, (oilSettings.clumpSize ?? 100) / 100.0));
+  const activeStackHeight = !!oilSettings.stackHeight;
+  const activeShading = !!oilSettings.shading;
+  const loadSpan = oilSettings.loadSpan ?? 750;
+
+  // Opacity = pigment/paint density on bristles (combines top Opacity slider with S-OPAC)
+  const speedOpacVal = engine?.brush?.speedOpacity || 0;
+  const rawSpeedOpac = speedOpacVal > 0
+    ? (1.0 + vFac * (speedOpacVal / 100.0))
+    : Math.max(0.05, Math.min(1.0, opacity ?? 1.0));
+  const strokeOpacity = brushOpacity <= 0.001
+    ? 0.0
+    : Math.max(0.005, Math.min(1.0, brushOpacity * rawSpeedOpac));
+
+  // Flow = rate at which paint flows out of bristles onto canvas AND out of the bristle reservoir
+  const paintSupply = brushFlow <= 0.001 ? 0.0 : Math.max(0.01, Math.min(1.0, brushFlow));
+  const flowDepleteScale = brushFlow <= 0.001 ? 0.0 : (0.18 + 0.82 * brushFlow);
+
+  _bristleModel.ensureLayout(activeClumps, _preparedTipVersionCounter);
+  const stepInfo = _bristleModel.stepSegment({
+    fromX: from.x,
+    fromY: from.y,
+    toX: to.x,
+    toY: to.y,
+    radius,
+    pressure: effPressure,
+    rotAngle,
+    viscosity,
+    pressureCrush,
+    furrowDepth,
+    loadSpan,
+    depleteEnabled: !!oilSettings.depleteEnabled && modeInt === 0,
+    flowDepleteScale,
+    isRigidBlade: modeInt === 1 || modeInt === 3,
+    clumpSizeScale
+  });
+
+  const prevDistTotal = ob.totalDist;
+  ob.totalDist += dist;
+
+  const sweepR = radius * (1.28 + _bristleModel.splayMemory * 0.45);
+  const minX = Math.min(stepInfo.minX, Math.min(from.x, to.x) - sweepR);
+  const minY = Math.min(stepInfo.minY, Math.min(from.y, to.y) - sweepR);
+  const maxX = Math.max(stepInfo.maxX, Math.max(from.x, to.x) + sweepR);
+  const maxY = Math.max(stepInfo.maxY, Math.max(from.y, to.y) + sweepR);
+  const extraPad = Math.ceil(Math.max(12, radius * 0.22));
+
+  const prevTube = ob.prevStepColor || { r: stepColor.r / 255.0, g: stepColor.g / 255.0, b: stepColor.b / 255.0 };
+  const nextTube = (modeInt === 1 || modeInt === 2 || modeInt === 3)
+    ? { r: 0.0, g: 0.0, b: 0.0 }
+    : { r: stepColor.r / 255.0, g: stepColor.g / 255.0, b: stepColor.b / 255.0 };
+
+  if (engine && engine.activeSelectionPath) {
+    if (!doesBoxIntersectSelection(engine, minX - extraPad, minY - extraPad, maxX + extraPad, maxY + extraPad)) {
+      ob.prevDir = { x: dirX, y: dirY };
+      ob.prevStepColor = nextTube;
+      return;
+    }
+  }
+
+  if (ob.useGpu) {
+    const solver = getGpuOilSolver(engine);
+    if (solver && solver.active) {
+      solver.runStep(engine, {
+        minX,
+        minY,
+        maxX,
+        maxY,
+        extraPad,
+        fromX: from.x,
+        fromY: from.y,
+        toX: to.x,
+        toY: to.y,
+        dirX,
+        dirY,
+        prevDX: ob.prevDir.x,
+        prevDY: ob.prevDir.y,
+        safeDist,
+        prevDistTotal,
+        radius,
+        coarseReachR: sweepR * 1.15,
+        cosR: Math.cos(-rotAngle),
+        sinR: Math.sin(-rotAngle),
+        modeInt,
+        clumpCount: stepInfo.count,
+        clumpSizeScale,
+        clumpBuf: _bristleModel.buf,
+        impasto,
+        shadeImpasto,
+        viscosity,
+        pickupRatio,
+        pressure: effPressure,
+        pressureCrush,
+        furrowDepth,
+        hairContrast,
+        strokeOpacity,
+        paintSupply,
+        tipHardness,
+        surfToothWeight: 0.72,
+        stackHeight: activeStackHeight,
+        isShading: activeShading,
+        gloss,
+        heightShield,
+        depleteStep: stepInfo.depleteStep,
+        depleteEnabled: !!oilSettings.depleteEnabled,
+        paintR: (modeInt === 1 || modeInt === 2 || modeInt === 3) ? 0 : stepColor.r,
+        paintG: (modeInt === 1 || modeInt === 2 || modeInt === 3) ? 0 : stepColor.g,
+        paintB: (modeInt === 1 || modeInt === 2 || modeInt === 3) ? 0 : stepColor.b,
+        prevPaintR01: prevTube.r,
+        prevPaintG01: prevTube.g,
+        prevPaintB01: prevTube.b
+      });
+      ob.prevDir = { x: dirX, y: dirY };
+      ob.prevStepColor = nextTube;
+      return;
+    }
+  }
+
+  // Minimal CPU Canvas2D fallback if WebGL2 float FBOs are unavailable
+  runCpuOilFallbackStep(engine, from, to, radius, stepColor, strokeOpacity * paintSupply * _bristleModel.avgLoad, modeInt);
+  ob.prevDir = { x: dirX, y: dirY };
+  ob.prevStepColor = nextTube;
+}
+
+function runCpuOilFallbackStep(engine, from, to, radius, color, alpha, modeInt) {
+  const minX = Math.floor(Math.min(from.x, to.x) - radius);
+  const minY = Math.floor(Math.min(from.y, to.y) - radius);
+  const maxX = Math.ceil(Math.max(from.x, to.x) + radius);
+  const maxY = Math.ceil(Math.max(from.y, to.y) + radius);
+  const sCX = engine.isStatic ? 0 : Math.floor(minX / engine.chunkSize);
+  const eCX = engine.isStatic ? 0 : Math.floor(maxX / engine.chunkSize);
+  const sCY = engine.isStatic ? 0 : Math.floor(minY / engine.chunkSize);
+  const eCY = engine.isStatic ? 0 : Math.floor(maxY / engine.chunkSize);
+  const layer = engine.activeLayer;
+
+  for (let cx = sCX; cx <= eCX; cx++) {
+    for (let cy = sCY; cy <= eCY; cy++) {
+      const chunk = engine._getChunk(cx, cy);
+      if (!chunk) continue;
+      backupChunkLayer(engine, chunk, `${cx},${cy}`, { layer, dirtyIsEmpty: false });
+      const ctx = chunk.ctxs[layer];
+      const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
+      const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineWidth = radius * 2;
+      if (modeInt === 3) {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.strokeStyle = `rgba(0,0,0,${Math.min(1, alpha).toFixed(3)})`;
+      } else if (modeInt === 0) {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle = `rgba(${color.r | 0},${color.g | 0},${color.b | 0},${Math.min(1, alpha).toFixed(3)})`;
+      } else {
+        ctx.restore();
+        continue;
+      }
+      ctx.beginPath();
+      ctx.moveTo(from.x - lx, from.y - ly);
+      ctx.lineTo(to.x - lx, to.y - ly);
+      ctx.stroke();
+      ctx.restore();
+      if (chunk.isEmpty) chunk.isEmpty[layer] = false;
+      engine._markDirty(`${cx},${cy}`, layer, false);
+    }
+  }
+}
+
+function runOilSegmentSubdivided(engine, ob, from, to, radius, opacity, baseColor, pressure) {
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  const startR = ob.curRadius ?? radius;
+  const startP = ob.curPressure ?? pressure;
+  const targetV = ob.vFactor || 0.0;
+  const startV = ob.curVFactor ?? targetV;
+  const avgR = (startR + radius) * 0.5;
+  const maxSubLen = Math.max(0.95, Math.min(2.0, avgR * 0.075));
+  const nSub = dist > maxSubLen ? Math.min(20, Math.ceil(dist / maxSubLen)) : 1;
+  if (nSub <= 1) {
+    runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, targetV);
+    ob.curRadius = radius;
+    ob.curPressure = pressure;
+    ob.curVFactor = targetV;
+    return;
+  }
+  let prev = from;
+  for (let i = 1; i <= nSub; i++) {
+    const t = i / nSub;
+    const pt = i === nSub ? to : { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+    const rSub = startR + (radius - startR) * t;
+    const pSub = startP + (pressure - startP) * t;
+    const vSub = startV + (targetV - startV) * t;
+    runOilStep(engine, ob, prev, pt, rSub, opacity, baseColor, pSub, vSub);
+    prev = pt;
+  }
+  ob.curRadius = radius;
+  ob.curPressure = pressure;
+  ob.curVFactor = targetV;
+}
+
+function runSmoothedBezier(engine, ob, a, ctrl, b, radius, opacity, baseColor, pressure) {
+  const dx1 = ctrl.x - a.x;
+  const dy1 = ctrl.y - a.y;
+  const dx2 = b.x - ctrl.x;
+  const dy2 = b.y - ctrl.y;
+  const len1 = Math.hypot(dx1, dy1);
+  const len2 = Math.hypot(dx2, dy2);
+
+  let subSteps = 1;
+  if (len1 > 0.5 && len2 > 0.5) {
+    const dot = (dx1 * dx2 + dy1 * dy2) / (len1 * len2);
+    const clampedDot = dot < -1 ? -1 : (dot > 1 ? 1 : dot);
+    const angle = Math.acos(clampedDot);
+    if (angle > 0.12) {
+      subSteps = Math.min(5, Math.max(2, Math.ceil(angle / 0.14)));
+    }
+  }
+
+  const startR = ob.curRadius ?? radius;
+  const startP = ob.curPressure ?? pressure;
+  const targetV = ob.vFactor || 0.0;
+  const startV = ob.curVFactor ?? targetV;
+  let prevPt = a;
+  for (let i = 1; i <= subSteps; i++) {
+    const t = i / subSteps;
+    const invT = 1.0 - t;
+    const qx = invT * invT * a.x + 2.0 * invT * t * ctrl.x + t * t * b.x;
+    const qy = invT * invT * a.y + 2.0 * invT * t * ctrl.y + t * t * b.y;
+    const nextPt = i === subSteps ? b : { x: qx, y: qy };
+    const rStep = startR + (radius - startR) * t;
+    const pStep = startP + (pressure - startP) * t;
+    ob.vFactor = startV + (targetV - startV) * t;
+    runOilSegmentSubdivided(engine, ob, prevPt, nextPt, rStep, opacity, baseColor, pStep);
+    prevPt = nextPt;
+  }
+  ob.vFactor = targetV;
+}
+
+export function paintOilOnChunks(engine, from, to, size, opacity, color, pressure = 1.0, _currentTime = performance.now(), vFactor = 0.0) {
+  if (!engine.activeOilBrush) {
+    startOilPaintStroke(engine, from);
+  }
+  const ob = engine.activeOilBrush;
+  ob.hasPainted = true;
+  ob.vFactor = vFactor || 0.0;
+
+  const rawDx = to.x - from.x;
+  const rawDy = to.y - from.y;
+  const dist = Math.hypot(rawDx, rawDy) || 0.001;
+
+  let radius = Math.max(2.0, (size || engine.brush.size || 50) * 0.5);
+  const jSize = engine?.brush?.jitterSize || 0;
+  if (jSize > 0.005) {
+    const targetMod = Math.max(0.25, 1.0 + (Math.random() - 0.5) * 1.4 * jSize);
+    ob.curSizeMod = (ob.curSizeMod ?? 1.0) * 0.65 + targetMod * 0.35;
+    radius = Math.max(2.0, radius * ob.curSizeMod);
+  }
+  ob.radius = radius;
+
+  let targetToX = to.x;
+  let targetToY = to.y;
+  const jPos = engine?.brush?.jitterPos || 0;
+  if (jPos > 0.005) {
+    const scR = radius * jPos * 0.45;
+    targetToX += (Math.random() - 0.5) * 2.0 * scR;
+    targetToY += (Math.random() - 0.5) * 2.0 * scR;
+  }
+
+  const baseColor = parseColor(color || engine.brush.color);
+  ob.baseColor = baseColor;
+
+  if (dist > 500.0) {
+    ob.p0 = { x: targetToX, y: targetToY };
+    ob.p1 = null;
+    ob.midPrev = { x: targetToX, y: targetToY };
+    ob.lastPos = { x: targetToX, y: targetToY };
+    return;
+  }
+
+  if (!ob.p1) {
+    const mid = { x: (ob.p0.x + targetToX) * 0.5, y: (ob.p0.y + targetToY) * 0.5 };
+    runOilSegmentSubdivided(engine, ob, ob.p0, mid, radius, opacity, baseColor, pressure);
+    ob.p1 = { x: targetToX, y: targetToY };
+    ob.midPrev = mid;
+  } else {
+    const midNext = { x: (ob.p1.x + targetToX) * 0.5, y: (ob.p1.y + targetToY) * 0.5 };
+    runSmoothedBezier(engine, ob, ob.midPrev, ob.p1, midNext, radius, opacity, baseColor, pressure);
+    ob.p1 = { x: targetToX, y: targetToY };
+    ob.midPrev = midNext;
+  }
+
+  ob.lastPos = { x: targetToX, y: targetToY };
+  ob.lastOpacity = opacity;
+  ob.lastPressure = pressure;
+
+  const nowTs = performance.now();
+  if (!ob._lastPreviewTime || (nowTs - ob._lastPreviewTime) >= 45) {
+    ob._lastPreviewTime = nowTs;
+    renderOilBristlePreview(engine, !!ob.useGpu, false);
+  }
+}
+
+export function endOilPaintStroke(engine) {
+  if (!engine || !engine.activeOilBrush) return;
+  const ob = engine.activeOilBrush;
+  const p = ob.lastPos;
+  const op = ob.lastOpacity ?? 1.0;
+  const pr = ob.lastPressure ?? 1.0;
+  const vf = ob.vFactor || 0.0;
+
+  if (!ob.hasPainted) {
+    const dabAngle = Math.random() * Math.PI * 2;
+    const dabDist = Math.max(0.8, Math.min(2.5, ob.radius * 0.06));
+    const dabTo = { x: p.x + Math.cos(dabAngle) * dabDist, y: p.y + Math.sin(dabAngle) * dabDist };
+    runOilStep(engine, ob, p, dabTo, ob.radius, op, ob.baseColor, pr, vf);
+  } else if (ob.p1 && ob.midPrev) {
+    runOilStep(engine, ob, ob.midPrev, ob.p1, ob.radius, op, ob.baseColor, pr, vf);
+  }
+
+  if (ob.useGpu) {
+    const solver = getGpuOilSolver(engine);
+    if (solver && solver.active) {
+      solver.endStroke(engine);
+    }
+  }
+
+  engine.activeOilBrush = null;
+  renderOilBristlePreview(engine, !!ob.useGpu, true);
+}
+
+export function cancelOilPaintStroke(engine) {
+  if (!engine) return;
+  if (engine.gpuRenderer && engine.gpuRenderer.oilSolver) {
+    engine.gpuRenderer.oilSolver.cancel(engine);
+  }
+  engine.activeOilBrush = null;
+}
+
+export function flushOilCaches(engine = null) {
+  cancelOilPaintStroke(engine);
+  if (_tipWorkCanvas) {
+    _tipWorkCanvas.width = 0;
+    _tipWorkCanvas.height = 0;
+    _tipWorkCanvas = null;
+    _tipWorkCtx = null;
+  }
+  _preparedTipRef = null;
+  _preparedTipKey = '';
+}

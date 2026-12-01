@@ -1791,6 +1791,8 @@ export class GpuLiquifySolver {
       if (chunk.gpuDirty) chunk.gpuDirty[layer] = false;
       if (!chunk.nonSumiRev) chunk.nonSumiRev = [];
       chunk.nonSumiRev[layer] = (chunk.nonSumiRev[layer] || 0) + 1;
+      if (!chunk.nonOilRev) chunk.nonOilRev = [];
+      chunk.nonOilRev[layer] = (chunk.nonOilRev[layer] || 0) + 1;
       if (chunk._cachedOffscreenImageData) {
         chunk._cachedOffscreenImageData[layer] = null;
       }

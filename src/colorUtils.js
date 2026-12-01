@@ -947,10 +947,34 @@ export function mixRgb255Ryb(r1, g1, b1, r2, g2, b2, t, out = _rybTmp, off = 0) 
         out,
         off
     );
+    const l1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
+    const l2 = 0.299 * r2 + 0.587 * g2 + 0.114 * b2;
+    const targetL = l1 * inv + l2 * t;
+    const curL = 0.299 * out[off] + 0.587 * out[off + 1] + 0.114 * out[off + 2];
+    if (curL > 0.05 && curL < targetL) {
+        const sc = Math.min(2.4, targetL / curL);
+        let nr = out[off] * sc;
+        let ng = out[off + 1] * sc;
+        let nb = out[off + 2] * sc;
+        const mx = nr > ng ? (nr > nb ? nr : nb) : (ng > nb ? ng : nb);
+        if (mx > 255.0) {
+            const k = 255.0 / mx;
+            nr *= k;
+            ng *= k;
+            nb *= k;
+        }
+        out[off] = nr;
+        out[off + 1] = ng;
+        out[off + 2] = nb;
+    }
     return out;
 }
 
 export const GLSL_RYB_MIX = `
+float rgbLuma(vec3 c) {
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
 vec3 rgbToRyb01(vec3 c) {
   float w = min(c.r, min(c.g, c.b));
   vec3 d = max(c - w, vec3(0.0));
@@ -996,9 +1020,22 @@ vec3 rybToRgb01(vec3 c) {
   return clamp(vec3(rn, gn, bn) + w, 0.0, 1.0);
 }
 
+vec3 rybToRgb01Match(vec3 ryb, float targetL) {
+  vec3 rgb = rybToRgb01(ryb);
+  float curL = rgbLuma(rgb);
+  if (curL > 0.0001 && curL < targetL) {
+    rgb *= min(2.4, targetL / curL);
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    if (mx > 1.0) rgb /= mx;
+  }
+  return clamp(rgb, 0.0, 1.0);
+}
+
 vec3 mixPaintCol(vec3 colA, vec3 colB, float t, int phys) {
   if (phys == 0) return mix(colA, colB, t);
-  return rybToRgb01(mix(rgbToRyb01(colA), rgbToRyb01(colB), t));
+  vec3 mixedRyb = mix(rgbToRyb01(colA), rgbToRyb01(colB), t);
+  float targetL = mix(rgbLuma(colA), rgbLuma(colB), t);
+  return rybToRgb01Match(mixedRyb, targetL);
 }
 
 vec4 mixPremulPaint(vec4 pA, vec4 pB, float t, int phys) {
@@ -1008,8 +1045,10 @@ vec4 mixPremulPaint(vec4 pA, vec4 pB, float t, int phys) {
   if (pA.a <= 0.002) return pB * t;
   if (pB.a <= 0.002) return pA * (1.0 - t);
   float wB = clamp((pB.a * t) / outA, 0.0, 1.0);
-  vec3 cA = clamp(pA.rgb / pA.a, 0.0, 1.0);
-  vec3 cB = clamp(pB.rgb / pB.a, 0.0, 1.0);
+  vec3 rawA = clamp(pA.rgb / pA.a, 0.0, 1.0);
+  vec3 rawB = clamp(pB.rgb / pB.a, 0.0, 1.0);
+  vec3 cA = mix(rawB, rawA, smoothstep(0.004, 0.025, pA.a));
+  vec3 cB = mix(rawA, rawB, smoothstep(0.004, 0.025, pB.a));
   vec3 cMix = mixPaintCol(cA, cB, wB, 1);
   return vec4(clamp(cMix * outA, 0.0, outA), outA);
 }

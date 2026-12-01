@@ -116,7 +116,14 @@ function getActiveSumiSplit(s = sumiSettings) {
   return (s.mode === 'eraser') ? (s.eraserSplit ?? 48) : (s.splitDry ?? 48);
 }
 
-function getEffectiveSumiParams(s = sumiSettings, effWaterOverride = null, effInkOverride = null) {
+function getSmallBrushWaterHoldScale(sizePx) {
+  const s = Math.max(0.5, sizePx || 40);
+  if (s >= 18.0) return 1.0;
+  const t = Math.max(0.0, Math.min(1.0, (s - 1.0) / 17.0));
+  return 0.16 + 0.84 * Math.pow(t, 0.85);
+}
+
+function getEffectiveSumiParams(s = sumiSettings, effWaterOverride = null, effInkOverride = null, brushWaterHold = 1.0) {
   const m = s.mode || 'draw';
   let inkVal = effInkOverride !== null ? effInkOverride : (s.ink ?? 78);
   let waterVal = s.water ?? 65;
@@ -133,6 +140,7 @@ function getEffectiveSumiParams(s = sumiSettings, effWaterOverride = null, effIn
     ...s,
     ink: Math.max(0, Math.min(150, inkVal)),
     water: effWater,
+    brushWaterHold: Math.max(0.05, Math.min(1.0, brushWaterHold ?? 1.0)),
     bleed: getActiveSumiBleed(s),
     maxWater: getActiveSumiMaxWater(s),
     depleteSpan: getActiveSumiSpan(s),
@@ -462,7 +470,8 @@ class AlphaBristleBrush {
     addWaterNorm = 0.0,
     dryAmt = 0.0,
     inkScale = 1.0,
-    snapDir = false
+    snapDir = false,
+    minTuftR = 0.62
   }) {
     const dx = toX - fromX;
     const dy = toY - fromY;
@@ -496,7 +505,9 @@ class AlphaBristleBrush {
     this.spineBendY = this.spineBendY * 0.62 + targetBendY * 0.38;
 
     const pClamped = Math.max(0.08, Math.min(1.0, pressure || 1.0));
-    const contactRadiusPx = Math.max(2.0, (sizePx || 40) * 0.5);
+    const effectiveSizePx = Math.max(0.5, sizePx || 40);
+    const contactRadiusPx = Math.max(0.5, effectiveSizePx * 0.5);
+    const smallWaterHold = getSmallBrushWaterHoldScale(effectiveSizePx);
 
     const splitThresh = Math.max(0.0, Math.min(1.0, getActiveSumiSplit(sumiSettings) / 100));
     const baseDryness = Math.max(0, 1.0 - this.avgWaterRes * 1.15);
@@ -521,9 +532,9 @@ class AlphaBristleBrush {
     const cosA = Math.cos(rotAngle);
     const sinA = Math.sin(rotAngle);
 
-    const resSizePx = reservoirSizePx || sizePx || 40;
-    const sizeRatio = Math.max(0.45, Math.min(2.4, resSizePx / 40));
-    const spanPx = Math.max(90, (getActiveSumiSpan(sumiSettings) || 550) * sizeRatio);
+    const resSizePx = reservoirSizePx || effectiveSizePx || 40;
+    const sizeRatio = Math.max(0.25, Math.min(2.4, resSizePx / 40));
+    const spanPx = Math.max(40, (getActiveSumiSpan(sumiSettings) || 550) * sizeRatio);
     const travelNorm = Math.min(0.28, stepDist / spanPx);
     const gateInf = Math.max(0, Math.min(1, (sumiSettings.pressureGate ?? 20) / 100));
     const splayP = (1.0 - gateInf) * 0.85 + gateInf * pClamped;
@@ -535,12 +546,15 @@ class AlphaBristleBrush {
       1.25,
       Math.max(
         0.55,
-        (28 / Math.max(12, count)) * Math.min(1.10, Math.max(0.84, Math.pow(40 / Math.max(14, sizePx || 40), 0.06)))
+        (28 / Math.max(12, count)) * Math.min(1.10, Math.max(0.84, Math.pow(40 / Math.max(14, effectiveSizePx), 0.06)))
       )
     );
     const segments = [];
+    const idealRadii = new Float32Array(count);
+    let anyClamped = false;
     let inkSum = 0;
     let waterSum = 0;
+    const safeMinR = Math.max(0.45, minTuftR || 0.62);
 
     for (let i = 0; i < count; i++) {
       const b = this.tufts[i];
@@ -570,8 +584,11 @@ class AlphaBristleBrush {
       const y0 = bridgeCapsule ? (fromY + prevOffY * contactRadiusPx) : y1;
 
       const rPMod = (1.0 - gateInf) + gateInf * (0.76 + pClamped * 0.32);
-      const rPx = Math.max(1.1, contactRadiusPx * b.radiusScale * rPMod * (1.0 - this.splitAmount * 0.34));
-      b.curR = rPx / Math.max(contactRadiusPx, 1.0);
+      const idealRPx = Math.max(0.05, contactRadiusPx * b.radiusScale * rPMod * (1.0 - this.splitAmount * 0.34));
+      if (idealRPx < safeMinR) anyClamped = true;
+      const rPx = Math.max(safeMinR, idealRPx);
+      idealRadii[i] = idealRPx;
+      b.curR = rPx / Math.max(contactRadiusPx, 0.5);
 
       const rawGate = Math.max(0.0, Math.min(1.0, (pClamped * 1.32 - b.radialDist * 0.40) * 1.45));
       const pressureGate = ((1.0 - gateInf) + gateInf * rawGate) * b.alphaWeight;
@@ -582,10 +599,10 @@ class AlphaBristleBrush {
       if (modeInt === 0) {
         const wCharge = (sumiSettings.water / 100) * 1.25 * b.waterLoad * waterMult + addWaterNorm * (0.55 + 0.65 * b.waterLoad);
         inkW = (sumiSettings.ink / 100) * inkScale * b.inkLoad * pressureGate * flowGain * stepWeight * densityNorm;
-        waterW = wCharge * pressureGate * flowGain * stepWeight * densityNorm;
+        waterW = wCharge * pressureGate * flowGain * stepWeight * densityNorm * smallWaterHold;
       } else if (modeInt === 1) {
         const wWash = ((sumiSettings.waterWash ?? sumiSettings.water ?? 75) / 100) * 1.85 * waterMult + addWaterNorm * 1.35;
-        waterW = wWash * pressureGate * flowGain * stepWeight * densityNorm;
+        waterW = wWash * pressureGate * flowGain * stepWeight * densityNorm * smallWaterHold;
       } else if (modeInt === 2) {
         const blowScale = Math.max(0.35, stepWeight);
         waterW = pressureGate * blowScale;
@@ -594,7 +611,7 @@ class AlphaBristleBrush {
         const eInk = ((sumiSettings.eraserInk ?? 85) / 100) * inkScale;
         const eWat = ((sumiSettings.eraserWater ?? 25) / 100) * b.waterLoad * waterMult + addWaterNorm * 0.85;
         inkW = eInk * b.inkLoad * pressureGate * flowGain * stepWeight * densityNorm;
-        waterW = eWat * pressureGate * flowGain * stepWeight * densityNorm;
+        waterW = eWat * pressureGate * flowGain * stepWeight * densityNorm * smallWaterHold;
       } else {
         const blotScale = Math.min(1.0, Math.max(0.45, stepWeight));
         waterW = pressureGate * blotScale;
@@ -627,11 +644,45 @@ class AlphaBristleBrush {
         x1,
         y1,
         r: rPx,
-        inkW: Math.max(0, Math.min(4, inkW)),
-        waterW: Math.max(0, Math.min(4, waterW)),
-        contactW: Math.max(0, Math.min(4, contactW)),
+        inkW,
+        waterW,
+        contactW,
         seed: i * 0.37
       });
+    }
+
+    // Compensate for additive multi-tuft stacking when brush size is small and tufts clamp at safeMinR
+    if (anyClamped && count > 1) {
+      for (let i = 0; i < count; i++) {
+        const si = segments[i];
+        let idealSum = 0;
+        let actualSum = 0;
+        for (let j = 0; j < count; j++) {
+          const sj = segments[j];
+          const dxJ = si.x1 - sj.x1;
+          const dyJ = si.y1 - sj.y1;
+          const d2 = dxJ * dxJ + dyJ * dyJ;
+          const ir = idealRadii[j];
+          if (d2 < ir * ir) {
+            idealSum += Math.pow(1.0 - d2 / (ir * ir), 1.30);
+          }
+          const ar = sj.r;
+          if (d2 < ar * ar) {
+            actualSum += Math.pow(1.0 - d2 / (ar * ar), 1.30);
+          }
+        }
+        const overlapScale = Math.min(1.0, Math.max(0.03, idealSum / Math.max(1.0, actualSum)));
+        si.inkW *= overlapScale;
+        si.waterW *= overlapScale;
+        si.contactW *= overlapScale;
+      }
+    }
+
+    for (let i = 0; i < count; i++) {
+      const si = segments[i];
+      si.inkW = Math.max(0, Math.min(4, si.inkW));
+      si.waterW = Math.max(0, Math.min(4, si.waterW));
+      si.contactW = Math.max(0, Math.min(4, si.contactW));
     }
 
     this.avgInkRes = inkSum / Math.max(1, count);
@@ -1028,9 +1079,9 @@ export function initSumiPaint(app) {
     btnCollapse.onclick = () => {
       const content = document.getElementById('sumi-content');
       if (content) {
-        const isHidden = content.style.display === 'none';
-        content.style.display = isHidden ? 'flex' : 'none';
-        btnCollapse.innerText = isHidden ? '_' : '+';
+        const isCollapsed = content.classList.toggle('panel-subtools-collapsed');
+        content.style.display = 'flex';
+        btnCollapse.innerText = isCollapsed ? '+' : '_';
       }
     };
   }
@@ -1160,11 +1211,12 @@ export function startSumiPaintStroke(engine, worldPos, e = null) {
   const startInkMod = getPressureInkMod(engine, startPres, e);
   const modeInt = getModeInt(sumiSettings.mode);
   const baseInkPct = modeInt === 4 ? (sumiSettings.eraserInk ?? 85) : (sumiSettings.ink ?? 78);
-  const effParams = getEffectiveSumiParams(sumiSettings, null, baseInkPct * startInkMod);
+  const baseSize = engine.brush.size || worldPos.size || 40;
+  const effectiveSize = Math.max(0.5, worldPos.size || baseSize);
+  const startHoldScale = getSmallBrushWaterHoldScale(effectiveSize);
+  const effParams = getEffectiveSumiParams(sumiSettings, null, baseInkPct * startInkMod, startHoldScale);
   solver.beginStrokeSession(engine, worldPos, effParams);
 
-  const baseSize = engine.brush.size || worldPos.size || 40;
-  const effectiveSize = Math.max(1.5, worldPos.size || baseSize);
   const tiltX = (e && Number.isFinite(e.tiltX)) ? e.tiltX / 90 : 0;
   const tiltY = (e && Number.isFinite(e.tiltY)) ? e.tiltY / 90 : 0;
 
@@ -1185,6 +1237,8 @@ export function startSumiPaintStroke(engine, worldPos, e = null) {
   _lastStrokeTime = performance.now();
 
   if (_sumiPerf) _t0 = performance.now();
+  const minTuftR = Math.max(0.58, 0.62 * (solver.texelWorld || 1.0));
+  const startStepW = Math.min(1.0, 0.52 + 0.48 * Math.min(1.0, effectiveSize / 12.0));
   const segments = _brush.buildSegments({
     fromX: worldPos.x,
     fromY: worldPos.y,
@@ -1198,9 +1252,10 @@ export function startSumiPaintStroke(engine, worldPos, e = null) {
     velX: 0,
     velY: 0,
     modeInt,
-    stepWeight: 1.0,
+    stepWeight: startStepW,
     bridgeCapsule: false,
-    inkScale: startInkMod
+    inkScale: startInkMod,
+    minTuftR
   });
   if (_sumiPerf) _sumiPerf.tuftMs += performance.now() - _t0;
 
@@ -1229,7 +1284,7 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
   if (arcEst < 0.2) return;
 
   const avgSize = (pStart.size + pEnd.size) * 0.5;
-  const maxSubStep = Math.max(4.0, Math.min(28.0, avgSize * 0.24));
+  const maxSubStep = Math.max(1.0, Math.min(28.0, avgSize * 0.24));
   const steps = Math.max(1, Math.min(24, Math.ceil(arcEst / maxSubStep)));
 
   const baseInkPct = modeInt === 4 ? (sumiSettings.eraserInk ?? 85) : (sumiSettings.ink ?? 78);
@@ -1237,6 +1292,7 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
     ? (sumiSettings.waterWash ?? sumiSettings.water ?? 75)
     : (modeInt === 4 ? (sumiSettings.eraserWater ?? 25) : (sumiSettings.water ?? 65));
   const pigmentK = hexToPigmentK(color || engine.brush.color);
+  const minTuftR = Math.max(0.58, 0.62 * (solver.texelWorld || 1.0));
 
   const tuftsPerStep = Math.max(8, _brush.tufts.length);
   const maxStepsPerDispatch = Math.max(8, Math.floor(3800 / tuftsPerStep));
@@ -1245,6 +1301,7 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
   let batchSteps = 0;
   let batchWaterSum = 0;
   let batchInkSum = 0;
+  let batchHoldSum = 0;
   let lastVelX = 0;
   let lastVelY = 0;
   let prevX = pStart.x;
@@ -1254,7 +1311,8 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
     if (batchSegs.length === 0) return;
     const avgEffW = batchWaterSum / Math.max(1, batchSteps);
     const avgEffInk = batchInkSum / Math.max(1, batchSteps);
-    const stepParams = getEffectiveSumiParams(sumiSettings, avgEffW, avgEffInk);
+    const avgHold = batchHoldSum / Math.max(1, batchSteps);
+    const stepParams = getEffectiveSumiParams(sumiSettings, avgEffW, avgEffInk, avgHold);
     solver.stampAndStep(
       engine,
       batchSegs,
@@ -1268,6 +1326,7 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
     batchSteps = 0;
     batchWaterSum = 0;
     batchInkSum = 0;
+    batchHoldSum = 0;
   };
 
   for (let s = 0; s < steps; s++) {
@@ -1297,10 +1356,11 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
     const swProf = computeSpeedWaterProfile(baseWaterPct, sw, stepVFactor);
     batchWaterSum += swProf.effWaterPct;
     batchInkSum += baseInkPct * stepInkMod;
+    batchHoldSum += getSmallBrushWaterHoldScale(stepSize);
     batchSteps++;
 
-    const stepWeight = Math.min(2.2, subDist / Math.max(2.0, stepSize * 0.20));
-    const bridgeCapsule = subDist > Math.max(1.6, stepSize * 0.055);
+    const stepWeight = Math.min(2.2, subDist / Math.max(0.85, stepSize * 0.20));
+    const bridgeCapsule = subDist > Math.max(0.35, stepSize * 0.055);
 
     const segs = _brush.buildSegments({
       fromX: prevX,
@@ -1321,7 +1381,8 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
       addWaterNorm: swProf.addWaterNorm,
       dryAmt: swProf.dryAmt,
       inkScale: stepInkMod,
-      snapDir: _isFirstMove
+      snapDir: _isFirstMove,
+      minTuftR
     });
     _isFirstMove = false;
     for (let k = 0; k < segs.length; k++) batchSegs.push(segs[k]);
@@ -1355,7 +1416,7 @@ export function paintSumiMove(engine, worldTo, dynamicSize, _opacMod, color, pre
   const sw = engine?.brush?.speedWater ?? 0;
 
   const baseSize = engine.brush.size || dynamicSize || 40;
-  const effectiveSize = Math.max(1.5, dynamicSize || baseSize);
+  const effectiveSize = Math.max(0.5, dynamicSize || baseSize);
   const curPres = pressure ?? 1.0;
   const curInkMod = getPressureInkMod(engine, curPres, e);
 

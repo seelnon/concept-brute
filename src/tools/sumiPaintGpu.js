@@ -19,7 +19,7 @@
 
 import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { backupChunkLayer, acquireBackupCanvas } from '../engine/backupPool.js';
-import { GLSL_SURFACE_BIOME_SAMPLER } from '../engine/canvasSurfaceGpu.js';
+import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
 import {
   computePinWarpVertices,
   getSelectionBounds,
@@ -236,13 +236,13 @@ vec4 sampleSumiSubstrate(vec2 worldPos) {
   float localGluePatch = smoothstep(0.25, 0.85, sumiNoise(p * 0.18 + 7.1));
 
   if (u_hasSurface == 1) {
-    vec4 pore = sampleSurfacePoreBiome(u_poreMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread);
+    vec4 pore = sampleSurfacePoreBiome(u_poreMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
     float h = clamp(pore.r * 0.72 + longFibers * 0.28, 0.0, 1.0);
     float openPore = clamp(pore.g, 0.04, 1.0);
     float sootBlock = clamp(mix(pore.b, h * 0.72 + longFibers * 0.18, 0.30), 0.06, 0.98);
     float tooth = clamp(mix(pore.a, 0.45 + (h - 0.5) * (0.48 + u_coarseness * 0.85), 0.35), 0.0, 1.0);
     if (u_useHeightmap == 1 && u_heightSource == 0) {
-      vec4 s = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread);
+      vec4 s = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
       h = clamp(mix(h, s.r, 0.48), 0.0, 1.0);
       openPore = clamp(mix(openPore, (1.0 - s.r * 0.65) * 0.55 + s.a * 0.45, 0.35), 0.04, 1.0);
       tooth = clamp(mix(tooth, 0.45 + (s.r - 0.5) * (0.48 + u_coarseness * 0.85) - s.a * 0.18, 0.50), 0.0, 1.0);
@@ -266,9 +266,10 @@ vec4 sampleSumiSubstrate(vec2 worldPos) {
 // Pre-bake substrate properties (height, permeability, sootBlock, tooth) once per 256x256 tile
 const SUB_BAKE_FRAG = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 
-uniform sampler2D u_surfaceMap;
-uniform sampler2D u_poreMap;
+uniform sampler2DArray u_surfaceMap;
+uniform sampler2DArray u_poreMap;
 uniform int u_hasSurface;
 uniform int u_useHeightmap;
 uniform int u_heightSource;
@@ -276,6 +277,7 @@ uniform float u_surfaceInvScale;
 uniform float u_surfaceBiomeMix;
 uniform float u_surfaceAllowRotate;
 uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
 uniform float u_sizing;
 uniform float u_coarseness;
 uniform vec2 u_workOrigin;
@@ -366,6 +368,7 @@ uniform float u_inkConcentration;
 uniform float u_inkAffection;
 uniform float u_waterCharge;
 uniform float u_maxWater;
+uniform float u_brushWaterHold;
 uniform float u_glueVisc;
 uniform vec3 u_pigmentK;
 uniform int u_physicalMix;
@@ -411,7 +414,11 @@ void main() {
 
   float fiberH = texture(u_sub, v_uv).r;
   float maxCap = clamp(u_maxWater, 0.15, 2.90);
+  float brushHoldCap = max(0.04, maxCap * clamp(u_brushWaterHold, 0.05, 1.0));
+  float strokeCap = min(maxCap, max(surf.r, brushHoldCap));
   float headroom = max(0.0, 1.0 - surf.r / maxCap);
+  float brushHeadroom = max(0.0, 1.0 - surf.r / brushHoldCap);
+  float smallVelScale = mix(0.35, 1.0, clamp(u_brushWaterHold, 0.0, 1.0));
 
   // Fiber tooth modulation (kasure): dry brush catches high fiber ridges, skips valleys
   float avgWatPerContact = totalWatAdd / max(0.002, totalContact);
@@ -427,7 +434,7 @@ void main() {
     float dilution = mix(1.18, 0.58, wCharge);
     float inkGain = totalInkAdd * 0.52 * kTooth * dilution * (0.08 + 1.20 * u_inkConcentration);
 
-    surf.r = min(maxCap, surf.r + waterGain * headroom);
+    surf.r = min(strokeCap, surf.r + waterGain * brushHeadroom);
     surf.g = clamp(surf.g + inkGain * (0.15 + u_glueVisc * 0.65) * 0.55, 0.0, 2.0);
     surf.b = max(surf.b, contactClamped * 0.92);
     surf.a = max(0.0, surf.a * (1.0 - contactClamped * 0.85));
@@ -452,17 +459,17 @@ void main() {
     }
 
     float velScale = mix(0.65, 1.35, u_surfSlip);
-    vel.xy += u_brushVel * min(1.2, totalContact) * (1.2 + 1.8 * u_waterCharge) * velScale;
+    vel.xy += u_brushVel * min(1.2, totalContact) * (1.2 + 1.8 * u_waterCharge) * velScale * smallVelScale;
   } else if (u_mode == 1) {
-    // WATER: rich clean water wash bounded smoothly by u_maxWater
+    // WATER: rich clean water wash bounded smoothly by u_maxWater & brush water hold
     float watPresence = smoothstep(0.0, 0.012, max(u_waterCharge, totalWatAdd));
     float watScaled = min(2.8, totalWatAdd) * (0.08 + 0.92 * min(1.6, max(0.0, u_waterCharge))) * 0.65;
-    float touchFloor = contactClamped * (0.03 + 0.42 * clamp(u_waterCharge, 0.0, 1.5)) * 0.35 * watPresence;
+    float touchFloor = contactClamped * (0.03 + 0.42 * clamp(u_waterCharge, 0.0, 1.5)) * 0.35 * watPresence * clamp(u_brushWaterHold, 0.05, 1.0);
     float waterGain = watScaled + touchFloor * (1.0 - smoothstep(0.0, 0.45, watScaled));
-    surf.r = min(maxCap, surf.r + waterGain * headroom);
+    surf.r = min(strokeCap, surf.r + waterGain * brushHeadroom);
     surf.g = max(0.0, surf.g * (1.0 - contactClamped * 0.25 * watPresence));
     surf.b = mix(surf.b, clamp(u_inkAffection, 0.0, 1.0), clamp(contactClamped * 1.45 * watPresence, 0.0, 1.0));
-    vel.xy += u_brushVel * min(0.95, totalContact) * (0.70 + 1.55 * min(1.6, max(0.0, u_waterCharge))) * mix(0.75, 1.35, u_surfSlip) * watPresence;
+    vel.xy += u_brushVel * min(0.95, totalContact) * (0.70 + 1.55 * min(1.6, max(0.0, u_waterCharge))) * mix(0.75, 1.35, u_surfSlip) * watPresence * smallVelScale;
   } else if (u_mode == 2) {
     // BLOW: directional air impulse pushes wet ink & shallow-water underpaint
     float pushStrength = min(1.4, max(totalContact, totalWatAdd));
@@ -472,12 +479,12 @@ void main() {
     // ERASER: paint with erasing ink (uses bristle kasure, water charge & paper bleed to remove paint)
     float waterGain = totalWatAdd * 0.42 * (0.28 + 0.72 * kTooth);
     float solvGain = totalInkAdd * 0.82 * kTooth * (0.06 + 1.18 * u_inkConcentration);
-    surf.r = min(maxCap, surf.r + waterGain * headroom);
+    surf.r = min(strokeCap, surf.r + waterGain * brushHeadroom);
     surf.b = max(0.0, surf.b * (1.0 - contactClamped));
     surf.a = clamp(surf.a + solvGain, 0.0, 6.0);
     float strip = clamp(solvGain * 0.95, 0.0, 0.98);
     surfPig.a = max(0.0, surfPig.a * (1.0 - strip));
-    vel.xy += u_brushVel * min(1.0, totalContact) * (0.8 + 1.4 * u_waterCharge) * mix(0.65, 1.35, u_surfSlip);
+    vel.xy += u_brushVel * min(1.0, totalContact) * (0.8 + 1.4 * u_waterCharge) * mix(0.65, 1.35, u_surfSlip) * smallVelScale;
   } else if (u_mode == 3) {
     // DRY / BLOT: absorbs wet surface water & suspended soot
     float absorb = clamp(contactClamped * 0.55, 0.0, 0.85);
@@ -501,10 +508,11 @@ void main() {
 
 const VEL_ADVECT_FRAG = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 uniform sampler2D u_vel;
 uniform sampler2D u_surf;
 uniform sampler2D u_sub;
-uniform sampler2D u_surfaceMap;
+uniform sampler2DArray u_surfaceMap;
 uniform sampler2D u_baseBg;
 uniform int u_hasSurface;
 uniform int u_useHeightmap;
@@ -513,6 +521,7 @@ uniform float u_surfaceInvScale;
 uniform float u_surfaceBiomeMix;
 uniform float u_surfaceAllowRotate;
 uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
 uniform float u_surfSlip;
 uniform float u_surfChannel;
 uniform vec2 u_texel;
@@ -583,7 +592,7 @@ void main() {
     float lU = bU.a * (0.35 + 0.65 * dot(bU.a > 0.002 ? (bU.rgb / bU.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
     gradP = vec2(lR - lL, lU - lD) * ((1.8 + 1.4 * u_surfChannel) * u_gradScale);
   } else if (u_useHeightmap == 1 && u_heightSource == 0 && u_hasSurface == 1) {
-    vec4 s = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread);
+    vec4 s = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
     gradP = (s.gb - 0.5) * 2.0 * (0.4 + 1.2 * u_surfChannel);
   } else {
     float pL = texture(u_sub, clamp(v_uv - vec2(u_texel.x, 0.0), u_uvClamp.xy, u_uvClamp.zw)).r;
@@ -2238,7 +2247,8 @@ export class GpuSumiSolver {
     this.locSubBake = u(this.progSubBake, [
       'u_surfaceMap', 'u_poreMap',
       'u_hasSurface', 'u_useHeightmap', 'u_heightSource', 'u_surfaceInvScale',
-      'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread',
+      'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
+      'u_surfaceSeed', 'u_surfaceDebrisOffMask',
       'u_sizing', 'u_coarseness', 'u_workOrigin', 'u_texelToWorld'
     ]);
     this.locBristle = u(this.progBristle, ['u_invWorkRes', 'u_minRadius']);
@@ -2249,14 +2259,15 @@ export class GpuSumiSolver {
     this.locApply = u(this.progBrushApply, [
       'u_stamp', 'u_surf', 'u_surfPig', 'u_vel', 'u_strokeCov', 'u_sub',
       'u_surfSlip', 'u_mode', 'u_brushVel', 'u_pressure', 'u_inkConcentration',
-      'u_inkAffection', 'u_waterCharge', 'u_maxWater', 'u_glueVisc',
+      'u_inkAffection', 'u_waterCharge', 'u_maxWater', 'u_brushWaterHold', 'u_glueVisc',
       'u_pigmentK', 'u_physicalMix', 'u_strokeId',
       'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
     ]);
     this.locVelAdv = u(this.progVelAdvect, [
       'u_vel', 'u_surf', 'u_sub', 'u_surfaceMap', 'u_baseBg',
       'u_hasSurface', 'u_useHeightmap', 'u_heightSource', 'u_surfaceInvScale',
-      'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread',
+      'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
+      'u_surfaceSeed', 'u_surfaceDebrisOffMask',
       'u_surfSlip', 'u_surfChannel', 'u_texel', 'u_worldTexel', 'u_texelToWorld',
       'u_gradScale', 'u_uvClamp', 'u_workOrigin', 'u_dt', 'u_glueVisc', 'u_turb', 'u_time',
       'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
@@ -2528,8 +2539,13 @@ export class GpuSumiSolver {
       bindTex(0, this.locUnpremultRect.u_tex, dummy);
     });
     warmQuad(this.progSubBake, this.texSub.fbo, () => {
-      bindTex(0, this.locSubBake.u_surfaceMap, dummy);
-      bindTex(1, this.locSubBake.u_poreMap, dummy);
+      const dummyArr = getDummySurfaceArrayTex(gl);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, dummyArr);
+      gl.uniform1i(this.locSubBake.u_surfaceMap, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, dummyArr);
+      gl.uniform1i(this.locSubBake.u_poreMap, 1);
       gl.uniform1i(this.locSubBake.u_hasSurface, 0);
       gl.uniform1i(this.locSubBake.u_useHeightmap, 0);
       gl.uniform1i(this.locSubBake.u_heightSource, 0);
@@ -2537,6 +2553,9 @@ export class GpuSumiSolver {
       gl.uniform1f(this.locSubBake.u_surfaceBiomeMix, 0.88);
       gl.uniform1f(this.locSubBake.u_surfaceAllowRotate, 1.0);
       gl.uniform1f(this.locSubBake.u_surfaceScaleSpread, 1.0);
+      gl.uniform1f(this.locSubBake.u_surfacePatchMix, 0.0);
+      gl.uniform1f(this.locSubBake.u_surfaceSeed, 1337.0);
+      gl.uniform1f(this.locSubBake.u_surfaceDebrisOffMask, 0.0);
       gl.uniform1f(this.locSubBake.u_sizing, 0.5);
       gl.uniform1f(this.locSubBake.u_coarseness, 0.25);
       gl.uniform2f(this.locSubBake.u_workOrigin, 0, 0);
@@ -2558,13 +2577,21 @@ export class GpuSumiSolver {
       bindTex(3, this.locApply.u_vel, this.ppVel.a.tex);
       bindTex(4, this.locApply.u_strokeCov, this.ppStrokeCov.a.tex);
       bindTex(5, this.locApply.u_sub, this.texSub.tex);
+      gl.uniform1f(this.locApply.u_maxWater, 1.45);
+      gl.uniform1f(this.locApply.u_brushWaterHold, 1.0);
       this._bindSelectionMaskUniforms(this.locApply, engine, 0, 0, true);
     });
     warmQuad(this.progVelAdvect, this.ppVel.b.fbo, () => {
       bindTex(0, this.locVelAdv.u_vel, this.ppVel.a.tex);
       bindTex(1, this.locVelAdv.u_surf, this.ppSurf.a.tex);
       bindTex(2, this.locVelAdv.u_sub, this.texSub.tex);
-      bindTex(3, this.locVelAdv.u_surfaceMap, dummy);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
+      gl.uniform1i(this.locVelAdv.u_surfaceMap, 3);
+      gl.uniform1i(this.locVelAdv.u_hasSurface, 0);
+      gl.uniform1f(this.locVelAdv.u_surfacePatchMix, 0.0);
+      gl.uniform1f(this.locVelAdv.u_surfaceSeed, 1337.0);
+      gl.uniform1f(this.locVelAdv.u_surfaceDebrisOffMask, 0.0);
       bindTex(4, this.locVelAdv.u_baseBg, this.ppBaseBg.a.tex);
       gl.uniform2f(this.locVelAdv.u_texel, 1.0 / wr, 1.0 / wr);
       gl.uniform2f(this.locVelAdv.u_worldTexel, 1.0 / WORK_RES, 1.0 / WORK_RES);
@@ -4095,7 +4122,7 @@ export class GpuSumiSolver {
     const useH = params?.useHeightmap ? 1 : 0;
     const hSrc = params?.heightSource === 'layer' ? 1 : 0;
     if (!sp || !sp.active) return `0|${useH}|${hSrc}`;
-    return `${ver}|1|${sp.invScale.toFixed(5)}|${sp.sizing.toFixed(3)}|${sp.coarseness.toFixed(3)}|${sp.biomeMix.toFixed(3)}|${sp.allowRotate}|${sp.scaleSpread}|${useH}|${hSrc}`;
+    return `${ver}|1|${sp.invScale.toFixed(5)}|${sp.sizing.toFixed(3)}|${sp.coarseness.toFixed(3)}|${sp.biomeMix.toFixed(3)}|${(sp.patchMix ?? 0.58).toFixed(3)}|${sp.allowRotate}|${sp.scaleSpread}|${useH}|${hSrc}`;
   }
 
   _bakeTileSubIfNeeded(engine, tile, params, cacheKey = null) {
@@ -4546,14 +4573,15 @@ export class GpuSumiSolver {
       mapTex = texes.mapTex;
       poreTex = texes.poreTex;
     }
+    const dummyArr = getDummySurfaceArrayTex(gl);
     if (locs.u_surfaceMap) {
       gl.activeTexture(gl.TEXTURE6);
-      gl.bindTexture(gl.TEXTURE_2D, mapTex || this.dummyTex);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, mapTex || dummyArr);
       gl.uniform1i(locs.u_surfaceMap, 6);
     }
     if (locs.u_poreMap) {
       gl.activeTexture(gl.TEXTURE7);
-      gl.bindTexture(gl.TEXTURE_2D, poreTex || mapTex || this.dummyTex);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, poreTex || mapTex || dummyArr);
       gl.uniform1i(locs.u_poreMap, 7);
     }
     const { bleedNorm, bleedRate, bleedResist, bleedBypass } = this._computeBleedCurve(params);
@@ -4564,6 +4592,9 @@ export class GpuSumiSolver {
     if (locs.u_surfaceBiomeMix) gl.uniform1f(locs.u_surfaceBiomeMix, sp ? sp.biomeMix : 0.88);
     if (locs.u_surfaceAllowRotate) gl.uniform1f(locs.u_surfaceAllowRotate, sp ? sp.allowRotate : 1.0);
     if (locs.u_surfaceScaleSpread) gl.uniform1f(locs.u_surfaceScaleSpread, sp ? sp.scaleSpread : 1.0);
+    if (locs.u_surfacePatchMix) gl.uniform1f(locs.u_surfacePatchMix, sp ? (sp.patchMix ?? 0.58) : 0.58);
+    if (locs.u_surfaceSeed) gl.uniform1f(locs.u_surfaceSeed, sp ? (sp.seed ?? 1337) : 1337);
+    if (locs.u_surfaceDebrisOffMask) gl.uniform1f(locs.u_surfaceDebrisOffMask, sp ? (sp.debrisOffMask ?? 0.0) : 0.0);
     if (locs.u_sizing) gl.uniform1f(locs.u_sizing, sp ? sp.sizing : 0.25);
     if (locs.u_coarseness) gl.uniform1f(locs.u_coarseness, sp ? sp.coarseness : 0.42);
     if (locs.u_surfSlip) {
@@ -5205,7 +5236,7 @@ export class GpuSumiSolver {
 
     gl.useProgram(this.progBristle);
     gl.uniform2f(this.locBristle.u_invWorkRes, 1.0 / WORK_RES, 1.0 / WORK_RES);
-    gl.uniform1f(this.locBristle.u_minRadius, Math.max(0.8, 0.72 * this.texelWorld));
+    gl.uniform1f(this.locBristle.u_minRadius, Math.max(0.58, 0.62 * this.texelWorld));
 
     gl.bindVertexArray(this.bristleVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instSegVbo);
@@ -5285,6 +5316,7 @@ export class GpuSumiSolver {
     gl.uniform1f(this.locApply.u_inkAffection, inkAffection);
     gl.uniform1f(this.locApply.u_waterCharge, (params?.water ?? 65) / 100);
     gl.uniform1f(this.locApply.u_maxWater, Math.max(0.15, Math.min(2.90, ((params?.maxWater ?? 100) / 100) * 1.45)));
+    gl.uniform1f(this.locApply.u_brushWaterHold, Math.max(0.05, Math.min(1.0, params?.brushWaterHold ?? 1.0)));
     gl.uniform1f(this.locApply.u_glueVisc, (params?.glue ?? 42) / 100);
     gl.uniform3f(this.locApply.u_pigmentK, pigmentK[0], pigmentK[1], pigmentK[2]);
     gl.uniform1i(this.locApply.u_physicalMix, engine.physicalColorMix !== false ? 1 : 0);

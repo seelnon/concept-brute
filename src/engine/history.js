@@ -41,6 +41,10 @@ export function _disposeAction(action) {
       action.sumiPassive.clear();
       action.sumiPassive = null;
   }
+  if (action.oilPassive) {
+      action.oilPassive.clear();
+      action.oilPassive = null;
+  }
   if (action.selection && action.selection.canvas) {
       if (this && this.floatingSelection && (action.selection === this.floatingSelection || action.selection.canvas === this.floatingSelection.canvas)) {
           // Do not destroy the canvas as it is currently being used by the active floatingSelection!
@@ -95,6 +99,7 @@ export function undo() {
   const peekAction = this.history[this.history.length - 1];
   const isSumiAction = !!(peekAction && peekAction.isSumiStroke);
   const sumiSolver = this.gpuRenderer?.sumiSolver;
+  const oilSolver = this.gpuRenderer?.oilSolver;
 
   if (isSumiAction) {
       stopSumiSimLoop();
@@ -145,6 +150,17 @@ export function undo() {
               sumiSolver.cancel(this, false);
           }
       }
+      if ((action.isOilStroke || action.oilPassive) && oilSolver) {
+          if (action.isOilStroke) redoAction.isOilStroke = true;
+          redoAction.oilLayer = action.oilLayer;
+          redoAction.oilProjId = action.oilProjId;
+          redoAction.oilPassive = oilSolver.capturePassiveAfterForAction
+              ? oilSolver.capturePassiveAfterForAction(this, action)
+              : null;
+          if (oilSolver.active) {
+              oilSolver.cancel(this);
+          }
+      }
 
       // Restore chunks
       if (action.chunks) {
@@ -153,13 +169,16 @@ export function undo() {
               if (chunk) {
                   const redoBackup = captureLayerSnapshot(this, chunk, data.layer, { regionFrom: data });
                   redoAction.chunks.set(id, redoBackup);
-                  restoreBackupToLayer(this, chunk, id, data);
+                  restoreBackupToLayer(this, chunk, id, data, { fromOil: !!action.isOilStroke });
               }
           });
       }
 
       if (action.sumiPassive && sumiSolver?.restorePassiveSnapshot) {
           sumiSolver.restorePassiveSnapshot(this, action.sumiPassive, action.sumiLayer);
+      }
+      if (action.oilPassive && oilSolver?.restorePassiveSnapshot) {
+          oilSolver.restorePassiveSnapshot(this, action.oilPassive, action.oilLayer);
       }
 
       // Restore Selection/Transform state
@@ -182,7 +201,7 @@ export function undo() {
       }
 
       // Dispose action containing selection only after restoring it to this.floatingSelection
-      if (action.chunks || action.sumiPassive) {
+      if (action.chunks || action.sumiPassive || action.oilPassive) {
           this._disposeAction(action);
       }
   }
@@ -213,6 +232,7 @@ export function redo() {
   const peekAction = this.redoStack[this.redoStack.length - 1];
   const isSumiAction = !!(peekAction && peekAction.isSumiStroke);
   const sumiSolver = this.gpuRenderer?.sumiSolver;
+  const oilSolver = this.gpuRenderer?.oilSolver;
 
   if (isSumiAction) {
       stopSumiSimLoop();
@@ -261,6 +281,14 @@ export function redo() {
               ? sumiSolver.capturePassiveAfterForAction(this, action)
               : null;
       }
+      if ((action.isOilStroke || action.oilPassive) && oilSolver) {
+          if (action.isOilStroke) undoAction.isOilStroke = true;
+          undoAction.oilLayer = action.oilLayer;
+          undoAction.oilProjId = action.oilProjId;
+          undoAction.oilPassive = oilSolver.capturePassiveAfterForAction
+              ? oilSolver.capturePassiveAfterForAction(this, action)
+              : null;
+      }
 
       if (action.chunks) {
           action.chunks.forEach((data, id) => {
@@ -268,13 +296,16 @@ export function redo() {
               if (chunk) {
                   const undoBackup = captureLayerSnapshot(this, chunk, data.layer, { regionFrom: data });
                   undoAction.chunks.set(id, undoBackup);
-                  restoreBackupToLayer(this, chunk, id, data);
+                  restoreBackupToLayer(this, chunk, id, data, { fromOil: !!action.isOilStroke });
               }
           });
       }
 
       if (action.sumiPassive && sumiSolver?.restorePassiveSnapshot) {
           sumiSolver.restorePassiveSnapshot(this, action.sumiPassive, action.sumiLayer);
+      }
+      if (action.oilPassive && oilSolver?.restorePassiveSnapshot) {
+          oilSolver.restorePassiveSnapshot(this, action.oilPassive, action.oilLayer);
       }
 
       if (action.type === 'selection') {

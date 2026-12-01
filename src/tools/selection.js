@@ -3195,9 +3195,9 @@ export function initSelectionPanel(app) {
 
     if (btnCollapse && content) {
         btnCollapse.onclick = () => {
-            const hidden = content.style.display === 'none';
-            content.style.display = hidden ? 'flex' : 'none';
-            btnCollapse.textContent = hidden ? '_' : '+';
+            const isCollapsed = content.classList.toggle('panel-subtools-collapsed');
+            content.style.display = 'flex';
+            btnCollapse.textContent = isCollapsed ? '+' : '_';
         };
     }
 

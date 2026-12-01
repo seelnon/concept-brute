@@ -23,6 +23,7 @@ import {
 import { paintSmudgeOnChunks, flushSmudgeCaches } from './tools/smudge.js';
 import { airSettings, flushAirCaches } from './tools/airPaint.js';
 import { flushFluidCaches } from './tools/fluidPaint.js';
+import { endOilPaintStroke, cancelOilPaintStroke, flushOilCaches, clearOilPassiveArchive } from './tools/oilPaint.js';
 import { sumiSettings, flushSumiToChunks, cancelSumiStroke, flushSumiCaches, clearSumiPassiveArchive } from './tools/sumiPaint.js';
 import { drySettings } from './tools/dryBrush.js';
 import { endEraserStroke, cancelEraserStroke, flushEraserCaches, beginEraserBatch, flushEraserBatch } from './tools/eraser.js';
@@ -332,6 +333,9 @@ export class Engine {
       if (this.useGpuWireframe) {
           endWireframeStroke(this);
       }
+      if (this.activeOilBrush) {
+          endOilPaintStroke(this);
+      }
   }
 
   whenGpuCommitsDone(cb) {
@@ -357,6 +361,7 @@ export class Engine {
       }
       if (cancelActive) {
           cancelSumiStroke(this);
+          cancelOilPaintStroke(this);
           cancelEraserStroke(this);
           cancelMainBrushStroke(this);
           cancelWireframeStroke(this);
@@ -394,6 +399,7 @@ export class Engine {
       this._resetInteractionState({ cancelActive: false });
       flushAirCaches(this, prevProjId);
       flushFluidCaches(this);
+      flushOilCaches(this);
       flushSmudgeCaches(this);
       flushSumiCaches(this);
       flushEraserCaches(this);
@@ -1399,14 +1405,20 @@ export class Engine {
     this._setContainerCursor(nextCursor);
   }
 
-  _markDirty(id, layer, isEmpty = false, fromSumi = false) {
+  _markDirty(id, layer, isEmpty = false, fromSumi = false, fromOil = false) {
       if (this.chunks.has(id)) {
           const chunk = this.chunks.get(id);
           if (chunk.isEmpty) chunk.isEmpty[layer] = isEmpty;
           if (chunk.gpuDirty) chunk.gpuDirty[layer] = true;
+          if (!chunk.layerRev) chunk.layerRev = [];
+          chunk.layerRev[layer] = (chunk.layerRev[layer] || 0) + 1;
           if (!fromSumi) {
               if (!chunk.nonSumiRev) chunk.nonSumiRev = [];
               chunk.nonSumiRev[layer] = (chunk.nonSumiRev[layer] || 0) + 1;
+          }
+          if (!fromOil) {
+              if (!chunk.nonOilRev) chunk.nonOilRev = [];
+              chunk.nonOilRev[layer] = (chunk.nonOilRev[layer] || 0) + 1;
           }
           if (chunk._cachedOffscreenImageData) {
               chunk._cachedOffscreenImageData[layer] = null;
@@ -3065,8 +3077,12 @@ export class Engine {
             bgColor = 'transparent';
             border = 'none';
             showTip = true;
-            const resBucket = Math.max(64, Math.min(384, Math.ceil(s / 32) * 32));
-            tipColor = `__air_dashed__:${resBucket}`;
+            const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+            const resBucket = Math.max(64, Math.min(512, Math.ceil((s * dpr) / 32) * 32));
+            const sBucket = s < 24
+                ? Math.round(s * 2) / 2
+                : (s < 96 ? Math.round(s / 2) * 2 : Math.round(s / 8) * 8);
+            tipColor = `__air_dashed__:${resBucket}:${sBucket}`;
         } else {
             const isDrySumi = this.brush.type === TOOLS.SUMI && drySettings.enabled;
             br = (isDrySumi && drySettings.tuftShape === 'square') ? '0px' : '50%';
@@ -3235,12 +3251,15 @@ export class Engine {
                     tc.width = targetRes;
                     tc.height = targetRes;
                 }
+                tctx.globalCompositeOperation = 'source-over';
+                tctx.globalAlpha = 1.0;
                 tctx.clearRect(0, 0, targetRes, targetRes);
                 const paths = this._getTipContourPaths(tip);
+                const pxRatio = targetRes / Math.max(8, s);
+                const smallScale = s < 24 ? Math.max(0.55, s / 24) : 1.0;
+                const dash = Math.max(1.8, (5.5 * smallScale) * pxRatio);
+                const gap = Math.max(1.5, (4.0 * smallScale) * pxRatio);
                 if (paths && paths.length > 0) {
-                    const pxRatio = targetRes / Math.max(8, s);
-                    const dash = Math.max(2.0, 5.5 * pxRatio);
-                    const gap = Math.max(1.5, 4.0 * pxRatio);
                     tctx.save();
                     tctx.lineCap = 'round';
                     tctx.lineJoin = 'round';
@@ -3257,24 +3276,24 @@ export class Engine {
                         if (poly.closed) tctx.closePath();
                     }
                     tctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
-                    tctx.lineWidth = Math.max(1.8, 2.6 * pxRatio);
+                    tctx.lineWidth = Math.max(1.4, (2.6 * smallScale) * pxRatio);
                     tctx.stroke();
                     tctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
-                    tctx.lineWidth = Math.max(1.0, 1.3 * pxRatio);
+                    tctx.lineWidth = Math.max(0.8, (1.3 * smallScale) * pxRatio);
                     tctx.stroke();
                     tctx.restore();
                 } else {
                     const r = targetRes * 0.48;
-                    const pxRatio = targetRes / Math.max(8, s);
                     tctx.save();
-                    tctx.setLineDash([Math.max(2.0, 5.5 * pxRatio), Math.max(1.5, 4.0 * pxRatio)]);
+                    tctx.lineCap = 'round';
+                    tctx.setLineDash([dash, gap]);
                     tctx.beginPath();
                     tctx.arc(targetRes * 0.5, targetRes * 0.5, r, 0, Math.PI * 2);
                     tctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
-                    tctx.lineWidth = Math.max(1.8, 2.6 * pxRatio);
+                    tctx.lineWidth = Math.max(1.4, (2.6 * smallScale) * pxRatio);
                     tctx.stroke();
                     tctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
-                    tctx.lineWidth = Math.max(1.0, 1.3 * pxRatio);
+                    tctx.lineWidth = Math.max(0.8, (1.3 * smallScale) * pxRatio);
                     tctx.stroke();
                     tctx.restore();
                 }
@@ -4861,17 +4880,23 @@ export class Engine {
           snap.set(id, captureLayerSnapshot(this, chunk, index));
       });
       const sumiSolver = this.gpuRenderer?.sumiSolver;
+      const oilSolver = this.gpuRenderer?.oilSolver;
       const sumiProjId = this.currentProjectId || 'default';
       const sumiPassive = sumiSolver?.captureLayerPassiveSnapshot
           ? sumiSolver.captureLayerPassiveSnapshot(this, sumiProjId, index)
           : null;
+      const oilPassive = oilSolver?.captureLayerPassiveSnapshot
+          ? oilSolver.captureLayerPassiveSnapshot(this, sumiProjId, index)
+          : null;
       const hasSumi = !!(sumiPassive && sumiPassive.size > 0);
+      const hasOil = !!(oilPassive && oilPassive.size > 0);
       this._pushHistory({
           type: 'stroke',
           chunks: snap,
           zoom: this.zoom,
           pan: { ...this.pan },
-          ...(hasSumi ? { isSumiStroke: true, sumiLayer: index, sumiProjId, sumiPassive } : {})
+          ...(hasSumi ? { isSumiStroke: true, sumiLayer: index, sumiProjId, sumiPassive } : {}),
+          ...(hasOil ? { isOilStroke: true, oilLayer: index, oilProjId: sumiProjId, oilPassive } : {})
       });
 
       this.chunks.forEach((chunk, id) => {
@@ -4879,6 +4904,7 @@ export class Engine {
           this._markDirty(id, index, true);
       });
       clearSumiPassiveArchive(this, index);
+      clearOilPassiveArchive(this, index);
       this._status(`LAYER ${index} CLEARED`);
       if (this.onDrawEnd) this.onDrawEnd();
   }
@@ -4893,6 +4919,7 @@ export class Engine {
       });
     });
     clearSumiPassiveArchive(this, null);
+    clearOilPassiveArchive(this, null);
     if (this.onDrawEnd) this.onDrawEnd();
   }
 

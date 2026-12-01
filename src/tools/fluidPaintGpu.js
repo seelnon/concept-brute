@@ -13,7 +13,7 @@
 
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
-import { GLSL_SURFACE_BIOME_SAMPLER } from '../engine/canvasSurfaceGpu.js';
+import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
 import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
 
 const TILE_SIZE = 256;
@@ -143,6 +143,7 @@ void main() {
 // Unified Swept Tip-Guided Self-Advection + Continuous Filament Bristle Injection (1:1 full resolution)
 const FLUID_INJECT_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 in vec2 v_uv;
 
 uniform sampler2D u_paint;
@@ -188,12 +189,13 @@ uniform int u_nSteps;
 uniform int u_alphaLock;
 uniform int u_physicalMix;
 
-uniform sampler2D u_surfaceMap;
+uniform sampler2DArray u_surfaceMap;
 uniform int u_hasSurface;
 uniform float u_surfaceInvScale;
 uniform float u_surfaceBiomeMix;
 uniform float u_surfaceAllowRotate;
 uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
 uniform float u_surfSlip;
 uniform float u_surfResist;
 uniform float u_surfChannel;
@@ -304,7 +306,7 @@ void main() {
   }
 
   vec4 surf = (u_hasSurface == 1)
-    ? sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread)
+    ? sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix)
     : vec4(0.5, 0.5, 0.5, 0.0);
   float sHeight = surf.r;
   vec2 sSlope = (surf.gb - 0.5) * 2.0;
@@ -376,10 +378,12 @@ void main() {
     float effSurfMod = hShield * u_speedHeightMod;
 
     if (u_hasSurface == 1 && u_surfResist > 0.01) {
-      float workEffort = clamp(u_pressure * 0.50 + u_paintSupply * 0.32 + prevCov * 0.38 + wetA * 0.34, 0.0, 1.35);
-      float valleyFloor = clamp((1.0 - workEffort * 0.78) * u_surfResist * 0.88, 0.0, 0.82);
-      float toothSignal = clamp(sHeight * (1.0 - 0.18 * u_surfResist) + 0.16 * u_surfRelief * (sHeight - 0.5) - sCavity * 0.24 * u_surfResist, 0.0, 1.0);
-      float valleyPass = smoothstep(valleyFloor - 0.15, valleyFloor + 0.17, toothSignal);
+      float localDepositDrive = clamp(strandCoverage * (0.45 + 0.55 * maxTipBump), 0.0, 1.0);
+      float workEffort = clamp(u_pressure * 0.52 + u_paintSupply * 0.28 + wetA * 0.30 + prevCov * 0.24, 0.0, 1.30);
+      float localPush = workEffort * (0.26 + 0.74 * localDepositDrive);
+      float valleyFloor = clamp((0.88 - localPush * 0.78) * (0.24 + 0.76 * u_surfResist), 0.0, 0.80);
+      float toothSignal = clamp(sHeight * (1.0 - 0.14 * u_surfResist) + 0.14 * (1.0 - sCavity) + 0.14 * u_surfRelief * (sHeight - 0.5) - sCavity * 0.22 * u_surfResist, 0.0, 1.0);
+      float valleyPass = smoothstep(valleyFloor - 0.13, valleyFloor + 0.13, toothSignal);
       strandCoverage *= mix(1.0, valleyPass, clamp(u_surfResist * effSurfMod, 0.0, 1.0));
     }
 
@@ -419,7 +423,7 @@ void main() {
 
       if (u_depthScale > 0.01 && (u_alphaLock == 0 || srcP.a > 0.004)) {
         float supplyH = 0.22 + 0.78 * u_paintSupply;
-        float toothRelief = (u_hasSurface == 1) ? mix(1.0, 0.72 + 0.56 * sHeight, clamp(u_surfRelief * effSurfMod, 0.0, 1.0)) : 1.0;
+        float toothRelief = (u_hasSurface == 1) ? mix(1.0, 0.62 + 0.76 * sHeight, clamp(u_surfRelief * effSurfMod, 0.0, 1.0)) : 1.0;
         float targetH = strandCoverage * (0.14 + 0.86 * maxTipBump) * (0.30 + 0.70 * ridgeFactor) * toothRelief * u_depthScale * supplyH;
         wetH = min(52.0, max(wetH, targetH));
       }
@@ -540,6 +544,7 @@ void main() {
 // Real-time 3x3 Sobel Normal + Blinn-Phong 3D Impasto Lighting Shader (premultiplied RGBA output)
 const FLUID_LIGHT_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 in vec2 v_uv;
 
 uniform sampler2D u_paint;
@@ -551,13 +556,14 @@ uniform float u_bumpScale;
 uniform float u_diffIntensity;
 uniform float u_rimMax;
 uniform float u_specScale;
-uniform sampler2D u_surfaceMap;
+uniform sampler2DArray u_surfaceMap;
 uniform int u_hasSurface;
 uniform vec2 u_simOrigin;
 uniform float u_surfaceInvScale;
 uniform float u_surfaceBiomeMix;
 uniform float u_surfaceAllowRotate;
 uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
 uniform float u_surfRelief;
 uniform float u_heightShield;
 uniform float u_speedHeightMod;
@@ -624,7 +630,7 @@ void main() {
 
   vec2 nxy = vec2(-gx, -gy) * u_bumpScale;
   if (u_hasSurface == 1 && u_surfRelief > 0.01) {
-    vec4 sSample = sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread);
+    vec4 sSample = sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
     vec2 surfSlope = (sSample.gb - 0.5) * 2.0;
     float shieldFade = clamp(1.0 - (h / max(2.5, 22.0 - 16.0 * u_heightShield)) * (0.20 + 1.05 * u_heightShield), 0.0, 1.0);
     nxy += -surfSlope * (u_surfRelief * 0.65 * shieldFade * u_speedHeightMod);
@@ -843,6 +849,7 @@ export class GpuFluidSolver {
       'u_paintSupply', 'u_supplyThreshold', 'u_strokeOpacity', 'u_recolorRateBase',
       'u_nSteps', 'u_alphaLock', 'u_physicalMix',
       'u_surfaceMap', 'u_hasSurface', 'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread',
+      'u_surfacePatchMix', 'u_surfaceSeed', 'u_surfaceDebrisOffMask',
       'u_surfSlip', 'u_surfResist', 'u_surfChannel', 'u_surfRelief', 'u_pressure',
       'u_heightShield', 'u_speedHeightMod',
       'u_selMask', 'u_hasSelMask', 'u_selMaskRect'
@@ -857,6 +864,7 @@ export class GpuFluidSolver {
       'u_bumpScale', 'u_diffIntensity', 'u_rimMax', 'u_specScale',
       'u_surfaceMap', 'u_hasSurface', 'u_simOrigin', 'u_surfaceInvScale',
       'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread',
+      'u_surfacePatchMix', 'u_surfaceSeed', 'u_surfaceDebrisOffMask',
       'u_surfRelief', 'u_heightShield', 'u_speedHeightMod',
       'u_selMask', 'u_hasSelMask', 'u_selMaskRect'
     ]);
@@ -1008,13 +1016,16 @@ export class GpuFluidSolver {
     gl.uniform1i(this.injectLocs.u_alphaLock, 0);
     gl.uniform1i(this.injectLocs.u_physicalMix, 0);
     gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
     gl.uniform1i(this.injectLocs.u_surfaceMap, 4);
     gl.uniform1i(this.injectLocs.u_hasSurface, 0);
     gl.uniform1f(this.injectLocs.u_surfaceInvScale, 1.0 / 320.0);
     gl.uniform1f(this.injectLocs.u_surfaceBiomeMix, 0.0);
     gl.uniform1f(this.injectLocs.u_surfaceAllowRotate, 1.0);
     gl.uniform1f(this.injectLocs.u_surfaceScaleSpread, 1.0);
+    gl.uniform1f(this.injectLocs.u_surfacePatchMix, 0.0);
+    gl.uniform1f(this.injectLocs.u_surfaceSeed, 1337.0);
+    gl.uniform1f(this.injectLocs.u_surfaceDebrisOffMask, 0.0);
     gl.uniform1f(this.injectLocs.u_surfSlip, 0.5);
     gl.uniform1f(this.injectLocs.u_surfResist, 0.0);
     gl.uniform1f(this.injectLocs.u_surfChannel, 0.0);
@@ -1065,7 +1076,7 @@ export class GpuFluidSolver {
     gl.bindTexture(gl.TEXTURE_2D, this.workStateA.tex);
     gl.uniform1i(this.lightLocs.u_state, 1);
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
     gl.uniform1i(this.lightLocs.u_surfaceMap, 2);
     gl.uniform1i(this.lightLocs.u_hasSurface, 0);
     gl.uniform2f(this.lightLocs.u_simOrigin, 0, 0);
@@ -1073,6 +1084,9 @@ export class GpuFluidSolver {
     gl.uniform1f(this.lightLocs.u_surfaceBiomeMix, 0.0);
     gl.uniform1f(this.lightLocs.u_surfaceAllowRotate, 1.0);
     gl.uniform1f(this.lightLocs.u_surfaceScaleSpread, 1.0);
+    gl.uniform1f(this.lightLocs.u_surfacePatchMix, 0.0);
+    gl.uniform1f(this.lightLocs.u_surfaceSeed, 1337.0);
+    gl.uniform1f(this.lightLocs.u_surfaceDebrisOffMask, 0.0);
     gl.uniform1f(this.lightLocs.u_surfRelief, 0.0);
     gl.uniform1f(this.lightLocs.u_heightShield, 0.65);
     gl.uniform1f(this.lightLocs.u_speedHeightMod, 1.0);
@@ -1651,13 +1665,16 @@ export class GpuFluidSolver {
       gl.uniform1i(this.injectLocs.u_physicalMix, physicalMix);
 
       gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D, hasSurface ? surfTex.mapTex : this.tipTex);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurface ? surfTex.mapTex : getDummySurfaceArrayTex(gl));
       gl.uniform1i(this.injectLocs.u_surfaceMap, 4);
       gl.uniform1i(this.injectLocs.u_hasSurface, hasSurface ? 1 : 0);
       gl.uniform1f(this.injectLocs.u_surfaceInvScale, surfU.invScale || (1.0 / 320.0));
       gl.uniform1f(this.injectLocs.u_surfaceBiomeMix, surfU.biomeMix ?? 0.88);
       gl.uniform1f(this.injectLocs.u_surfaceAllowRotate, surfU.allowRotate ?? 1.0);
       gl.uniform1f(this.injectLocs.u_surfaceScaleSpread, surfU.scaleSpread ?? 1.0);
+      gl.uniform1f(this.injectLocs.u_surfacePatchMix, surfU.patchMix ?? 0.58);
+      gl.uniform1f(this.injectLocs.u_surfaceSeed, surfU.seed ?? 1337);
+      gl.uniform1f(this.injectLocs.u_surfaceDebrisOffMask, surfU.debrisOffMask ?? 0.0);
       gl.uniform1f(this.injectLocs.u_surfSlip, surfU.slip ?? 0.5);
       gl.uniform1f(this.injectLocs.u_surfResist, surfU.resist ?? 0.0);
       gl.uniform1f(this.injectLocs.u_surfChannel, surfU.channel ?? 0.0);
@@ -1738,7 +1755,7 @@ export class GpuFluidSolver {
     gl.bindTexture(gl.TEXTURE_2D, this._srcState().tex);
     gl.uniform1i(this.lightLocs.u_state, 1);
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, hasSurface ? surfTex.mapTex : this.tipTex);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurface ? surfTex.mapTex : getDummySurfaceArrayTex(gl));
     gl.uniform1i(this.lightLocs.u_surfaceMap, 2);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, selTex);
@@ -1751,6 +1768,9 @@ export class GpuFluidSolver {
     gl.uniform1f(this.lightLocs.u_surfaceBiomeMix, surfU.biomeMix ?? 0.88);
     gl.uniform1f(this.lightLocs.u_surfaceAllowRotate, surfU.allowRotate ?? 1.0);
     gl.uniform1f(this.lightLocs.u_surfaceScaleSpread, surfU.scaleSpread ?? 1.0);
+    gl.uniform1f(this.lightLocs.u_surfacePatchMix, surfU.patchMix ?? 0.58);
+    gl.uniform1f(this.lightLocs.u_surfaceSeed, surfU.seed ?? 1337);
+    gl.uniform1f(this.lightLocs.u_surfaceDebrisOffMask, surfU.debrisOffMask ?? 0.0);
     gl.uniform1f(this.lightLocs.u_surfRelief, surfU.relief ?? 0.0);
     gl.uniform1f(this.lightLocs.u_heightShield, params.heightShield !== undefined ? params.heightShield : 0.65);
     gl.uniform1f(this.lightLocs.u_speedHeightMod, params.speedHeightMod !== undefined ? params.speedHeightMod : 1.0);
@@ -1877,7 +1897,7 @@ export class GpuFluidSolver {
       gl.bindTexture(gl.TEXTURE_2D, this.workStateA.tex);
       gl.uniform1i(this.lightLocs.u_state, 1);
       gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, commitHasSurf ? commitSurfTex.mapTex : this.tipTex);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, commitHasSurf ? commitSurfTex.mapTex : getDummySurfaceArrayTex(gl));
       gl.uniform1i(this.lightLocs.u_surfaceMap, 2);
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, selTex);
@@ -1890,6 +1910,9 @@ export class GpuFluidSolver {
       gl.uniform1f(this.lightLocs.u_surfaceBiomeMix, commitSurfU.biomeMix ?? 0.88);
       gl.uniform1f(this.lightLocs.u_surfaceAllowRotate, commitSurfU.allowRotate ?? 1.0);
       gl.uniform1f(this.lightLocs.u_surfaceScaleSpread, commitSurfU.scaleSpread ?? 1.0);
+      gl.uniform1f(this.lightLocs.u_surfacePatchMix, commitSurfU.patchMix ?? 0.58);
+      gl.uniform1f(this.lightLocs.u_surfaceSeed, commitSurfU.seed ?? 1337);
+      gl.uniform1f(this.lightLocs.u_surfaceDebrisOffMask, commitSurfU.debrisOffMask ?? 0.0);
       gl.uniform1f(this.lightLocs.u_surfRelief, commitSurfU.relief ?? 0.0);
       gl.uniform1f(this.lightLocs.u_heightShield, heightShield);
       gl.uniform1f(this.lightLocs.u_speedHeightMod, speedHeightMod);

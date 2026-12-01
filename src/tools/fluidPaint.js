@@ -142,9 +142,9 @@ export function initFluidPaint(app) {
     btnCollapse.onclick = () => {
       const content = document.getElementById('fluid-content');
       if (content) {
-        const isHidden = content.style.display === 'none';
-        content.style.display = isHidden ? 'flex' : 'none';
-        btnCollapse.innerText = isHidden ? '_' : '+';
+        const isCollapsed = content.classList.toggle('panel-subtools-collapsed');
+        content.style.display = 'flex';
+        btnCollapse.innerText = isCollapsed ? '+' : '_';
       }
     };
   }

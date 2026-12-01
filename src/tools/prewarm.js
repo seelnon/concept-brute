@@ -38,6 +38,7 @@ import {
   endFluidPaintStroke,
   cancelFluidAfterEffect
 } from './fluidPaint.js';
+import { oilSettings, warmOilSolver } from './oilPaint.js';
 import {
   airSettings,
   warmAirSolver,
@@ -1144,27 +1145,35 @@ export async function runPhantomToolsPrewarm(app, {
       heightShield: 65
     });
 
-    warmFluidSolver(realEngine);
-    const flStart = { x: snakeFluid[0].x, y: snakeFluid[0].y, size: 38, opacity: 1.0, color: '#ea580c', pressure: 0.95 };
-    startFluidPaintStroke(scratchEngine, flStart);
+    const prevOilMode = oilSettings.mode;
+    oilSettings.mode = 'fluid';
+    let okFluid = false;
+    try {
+      warmFluidSolver(realEngine);
+      warmOilSolver(realEngine);
+      const flStart = { x: snakeFluid[0].x, y: snakeFluid[0].y, size: 38, opacity: 1.0, color: '#ea580c', pressure: 0.95 };
+      startFluidPaintStroke(scratchEngine, flStart);
 
-    const flSegments = [];
-    for (let i = 1; i < snakeFluid.length; i++) {
-      flSegments.push({ from: snakeFluid[i - 1], to: snakeFluid[i] });
-    }
-    const okFluid = await animateBatches(
-      flSegments,
-      3,
-      (seg) => {
-        const col = scratchEngine._shiftColor('#ea580c', seg.to.vFactor * 24, 0);
-        paintFluidOnChunks(scratchEngine, seg.from, seg.to, seg.to.size, 1.0, col, 0.95, performance.now(), seg.to.vFactor);
-      },
-      (seg) => {
-        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
-        updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: seg.to.size }, toolTag: 'FLUID' });
+      const flSegments = [];
+      for (let i = 1; i < snakeFluid.length; i++) {
+        flSegments.push({ from: snakeFluid[i - 1], to: snakeFluid[i] });
       }
-    );
-    endFluidPaintStroke(scratchEngine);
+      okFluid = await animateBatches(
+        flSegments,
+        3,
+        (seg) => {
+          const col = scratchEngine._shiftColor('#ea580c', seg.to.vFactor * 24, 0);
+          paintFluidOnChunks(scratchEngine, seg.from, seg.to, seg.to.size, 1.0, col, 0.95, performance.now(), seg.to.vFactor);
+        },
+        (seg) => {
+          presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+          updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: seg.to.size }, toolTag: 'FLUID' });
+        }
+      );
+      endFluidPaintStroke(scratchEngine);
+    } finally {
+      oilSettings.mode = prevOilMode;
+    }
     if (!okFluid) return false;
     syncGpuToCanvasIfNeeded();
     presenter?.present('auto');

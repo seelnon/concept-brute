@@ -2,6 +2,7 @@ import { TOOLS } from '../constants.js';
 import { paintWireframeIncrementally, startWireframeStroke, paintWireframeMove, endWireframeStroke, cancelWireframeStroke } from '../tools/wireframe.js';
 import { paintSmudgeOnChunks, startSmudgeStroke, endSmudgeStroke, cancelSmudgeStroke } from '../tools/smudge.js';
 import { paintFluidOnChunks, startFluidPaintStroke, endFluidPaintStroke, cancelFluidAfterEffect } from '../tools/fluidPaint.js';
+import { oilSettings, startOilPaintStroke, paintOilOnChunks, endOilPaintStroke, cancelOilPaintStroke } from '../tools/oilPaint.js';
 import { startLiquifyStroke, paintLiquifyStroke, endLiquifyStroke, cancelLiquifyStroke } from '../tools/liquify.js';
 import { paintAirIncrementally, clearAirParticles, startAirPaintStroke, endAirPaintStroke } from '../tools/airPaint.js';
 import { startSumiPaintStroke, paintSumiMove, endSumiPaintStroke, cancelSumiStroke } from '../tools/sumiPaint.js';
@@ -344,6 +345,7 @@ export function _startStroke(e) {
   let initSize = this.brush.size;
   let initOpacity = 1.0;
   if (usePenPressure) {
+      const isOilSub = (this.brush.type === TOOLS.FLUID && oilSettings.mode && oilSettings.mode !== 'fluid');
       const sizeInf = (this.brush.type === TOOLS.LIQUIFY)
           ? 0.0
           : (this.brush.pressureSizeInfluence !== undefined ? this.brush.pressureSizeInfluence : (this.brush.pressureInfluence ?? 1.0));
@@ -355,7 +357,9 @@ export function _startStroke(e) {
           ? ((1 - opacInf) + pressure * opacInf)
           : Math.pow(pressure, opacInf);
       initSize *= Math.max(0.02, sizeFactor);
-      initOpacity *= Math.max(0.02, opacFactor);
+      if (!isOilSub) {
+          initOpacity *= Math.max(0.02, opacFactor);
+      }
   }
   if (!Number.isFinite(initSize) || initSize < 0.1) initSize = Math.max(0.1, this.brush.size);
   initOpacity = Math.max(0.005, Math.min(1.0, initOpacity));
@@ -400,7 +404,11 @@ export function _startStroke(e) {
   if (this.brush.type === TOOLS.SMUDGE) {
       startSmudgeStroke(this, worldPos);
   } else if (this.brush.type === TOOLS.FLUID) {
-      startFluidPaintStroke(this, worldPos);
+      if (oilSettings.mode && oilSettings.mode !== 'fluid') {
+          startOilPaintStroke(this, worldPos);
+      } else {
+          startFluidPaintStroke(this, worldPos);
+      }
   } else if (this.brush.type === TOOLS.LIQUIFY) {
       this.liquifySteps = [];
       startLiquifyStroke(this, worldPos);
@@ -1007,7 +1015,8 @@ export function _moveStroke(e) {
       opacMod = Math.max(0.05, 1.0 + vFactor * (speedOpacityFactor / 100) * 0.9);
   }
   
-  if (this.brush.pressureEnabled && e.pointerType === 'pen') {
+  const isOilToolSub = (this.brush.type === TOOLS.FLUID && oilSettings.mode && oilSettings.mode !== 'fluid');
+  if (this.brush.pressureEnabled && e.pointerType === 'pen' && !isOilToolSub) {
       const inf = this.brush.pressureOpacityInfluence !== undefined ? this.brush.pressureOpacityInfluence : (this.brush.pressureInfluence ?? 1.0);
       const opacFactor = inf <= 1.0
           ? ((1 - inf) + this.lastPressure * inf)
@@ -1043,13 +1052,20 @@ export function _moveStroke(e) {
       }
       paintWireframeMove(this, worldPos);
   } else if (this.brush.type === TOOLS.FLUID) {
-      if (this.perfMonitor) this.perfMonitor.markPhase('fluid_step', { tool: this.brush.type });
+      const isOilMode = !!(oilSettings.mode && oilSettings.mode !== 'fluid');
+      if (this.perfMonitor) this.perfMonitor.markPhase(isOilMode ? 'oil_step' : 'fluid_step', { tool: this.brush.type });
       const lastP = this.strokePoints[this.strokePoints.length - 1];
       const dist = Math.hypot(worldTo.x - lastP.x, worldTo.y - lastP.y);
       const spacingRatio = this.brush.spacing !== undefined ? this.brush.spacing : 0.05;
-      const minFluidDist = Math.max(0.8, Math.min(Math.max(10.0, dynamicSize * 0.65), dynamicSize * Math.max(0.02, spacingRatio * 0.85)));
+      const minFluidDist = isOilMode
+          ? Math.max(0.55, Math.min(2.2, dynamicSize * Math.max(0.015, spacingRatio * 0.30)))
+          : Math.max(0.8, Math.min(Math.max(10.0, dynamicSize * 0.65), dynamicSize * Math.max(0.02, spacingRatio * 0.85)));
       if (dist >= minFluidDist) {
-          paintFluidOnChunks(this, lastP, worldTo, dynamicSize, opacMod, color, pressure, currentTime, vFactor);
+          if (isOilMode) {
+              paintOilOnChunks(this, lastP, worldTo, dynamicSize, opacMod, color, pressure, currentTime, vFactor);
+          } else {
+              paintFluidOnChunks(this, lastP, worldTo, dynamicSize, opacMod, color, pressure, currentTime, vFactor);
+          }
           this.strokePoints.push(worldPos);
       }
   } else if (this.brush.type === TOOLS.AIR) {
@@ -1308,7 +1324,11 @@ export function _endStroke(e = null) {
       endLiquifyStroke(this);
   }
   if (this.brush.type === TOOLS.FLUID) {
-      endFluidPaintStroke(this);
+      if (this.activeOilBrush || (oilSettings.mode && oilSettings.mode !== 'fluid')) {
+          endOilPaintStroke(this);
+      } else {
+          endFluidPaintStroke(this);
+      }
   }
   if (this.brush.type === TOOLS.AIR) {
       endAirPaintStroke(this);
@@ -1495,6 +1515,8 @@ export function _endStroke(e = null) {
           this.gpuRenderer.liquifySolver.attachHistoryAction(this, historyAction);
       } else if (this.brush.type === TOOLS.SMUDGE && this.gpuRenderer?.sumiSolver?.attachSmudgeHistoryAction) {
           this.gpuRenderer.sumiSolver.attachSmudgeHistoryAction(this, historyAction);
+      } else if (this.brush.type === TOOLS.FLUID && this.gpuRenderer?.oilSolver?.attachHistoryAction) {
+          this.gpuRenderer.oilSolver.attachHistoryAction(this, historyAction);
       }
       this._pushHistory(historyAction);
   } else if (this.brush.type === TOOLS.SMUDGE && this.gpuRenderer?.sumiSolver?.hasPendingSmudgeHistory?.()) {
@@ -1505,6 +1527,15 @@ export function _endStroke(e = null) {
           pan: { ...this.pan }
       };
       this.gpuRenderer.sumiSolver.attachSmudgeHistoryAction(this, historyAction);
+      this._pushHistory(historyAction);
+  } else if (this.brush.type === TOOLS.FLUID && this.gpuRenderer?.oilSolver?.hasPendingOilHistory?.()) {
+      const historyAction = {
+          type: 'stroke',
+          chunks: new Map(),
+          zoom: this.zoom,
+          pan: { ...this.pan }
+      };
+      this.gpuRenderer.oilSolver.attachHistoryAction(this, historyAction);
       this._pushHistory(historyAction);
   }
   
@@ -1582,6 +1613,7 @@ export function _cancelStroke() {
   cancelWireframeStroke(this);
   cancelSmudgeStroke(this);
   cancelFluidAfterEffect(this);
+  cancelOilPaintStroke(this);
   clearAirParticles(this);
   cancelSumiStroke(this);
   cancelDryBrushStroke(this);

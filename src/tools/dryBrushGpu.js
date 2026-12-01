@@ -13,7 +13,7 @@
 
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
-import { GLSL_SURFACE_BIOME_SAMPLER } from '../engine/canvasSurfaceGpu.js';
+import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
 import { getCachedSelectionBounds } from './selection.js';
 
 const TILE_SIZE = 256;
@@ -87,8 +87,8 @@ float dryNoise(vec2 p) {
 float sampleDryPaperHeight(
   vec2 worldPos,
   vec2 workUv,
-  sampler2D surfaceMap,
-  sampler2D poreMap,
+  sampler2DArray surfaceMap,
+  sampler2DArray poreMap,
   sampler2D origTex,
   int hasSurface,
   int useHeightmap,
@@ -97,6 +97,7 @@ float sampleDryPaperHeight(
   float biomeMix,
   float allowRotate,
   float scaleSpread,
+  float patchMix,
   float coarseness
 ) {
   // Organic aperiodic fibrous paper tooth (rotated irrational-ratio octaves: zero lattice alignment)
@@ -122,12 +123,12 @@ float sampleDryPaperHeight(
     vec2 wpA = worldPos + warpMacro + warpMid;
     vec2 wpB = dryRot2(worldPos - warpMacro * 0.65, 0.651) * 1.317 + vec2(173.4, -91.8);
 
-    vec4 sA = sampleSurfaceMapBiome(surfaceMap, wpA, invScale, biomeMix, allowRotate, scaleSpread);
-    vec4 pA = sampleSurfacePoreBiome(poreMap, wpA, invScale, biomeMix, allowRotate, scaleSpread);
+    vec4 sA = sampleSurfaceMapBiome(surfaceMap, wpA, invScale, biomeMix, allowRotate, scaleSpread, patchMix);
+    vec4 pA = sampleSurfacePoreBiome(poreMap, wpA, invScale, biomeMix, allowRotate, scaleSpread, patchMix);
     float surfA = mix(pA.r, sA.r, useHeightmap == 1 ? 0.65 : 0.35);
 
-    vec4 sB = sampleSurfaceMapBiome(surfaceMap, wpB, invScale, biomeMix, allowRotate, scaleSpread);
-    vec4 pB = sampleSurfacePoreBiome(poreMap, wpB, invScale, biomeMix, allowRotate, scaleSpread);
+    vec4 sB = sampleSurfaceMapBiome(surfaceMap, wpB, invScale, biomeMix, allowRotate, scaleSpread, patchMix);
+    vec4 pB = sampleSurfacePoreBiome(poreMap, wpB, invScale, biomeMix, allowRotate, scaleSpread, patchMix);
     float surfB = mix(pB.r, sB.r, useHeightmap == 1 ? 0.65 : 0.35);
 
     float macroBlend = smoothstep(0.22, 0.78, dryNoise(dryRot2(worldPos * 0.011, 0.58) + vec2(4.7, -9.1)));
@@ -185,6 +186,7 @@ void main() {
 
 const DRY_STAMP_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 
 in vec2 v_worldPos;
 in vec4 v_seg;
@@ -193,8 +195,8 @@ in vec4 v_props;
 
 uniform vec2 u_workOrigin;
 uniform vec2 u_workSize;
-uniform sampler2D u_surfaceMap;
-uniform sampler2D u_poreMap;
+uniform sampler2DArray u_surfaceMap;
+uniform sampler2DArray u_poreMap;
 uniform sampler2D u_orig;
 uniform int u_hasSurface;
 uniform int u_useHeightmap;
@@ -203,6 +205,7 @@ uniform float u_surfaceInvScale;
 uniform float u_surfaceBiomeMix;
 uniform float u_surfaceAllowRotate;
 uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
 uniform float u_coarseness;
 
 uniform float u_waxiness;       // 0 = chalk/charcoal, 0.5 = graphite/pastel, 1 = wax crayon
@@ -326,7 +329,7 @@ void main() {
     v_worldPos, workUv,
     u_surfaceMap, u_poreMap, u_orig,
     u_hasSurface, u_useHeightmap, u_heightSource,
-    u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_coarseness
+    u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix, u_coarseness
   );
 
   // Smooth continuous rotated paper grain & fine fiber tooth (zero integer-grid pixel hashing)
@@ -416,14 +419,15 @@ void main() {
 // Dry Smudge + Velocity Knock-Away + Opaque Micro-Fragment Sub-Pixel Masking & Layer Displacement
 const DRY_APPLY_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 in vec2 v_uv;
 
 uniform sampler2D u_simPrev;
 uniform sampler2D u_stamp;
 uniform sampler2D u_joinCap;
 uniform sampler2D u_orig;
-uniform sampler2D u_surfaceMap;
-uniform sampler2D u_poreMap;
+uniform sampler2DArray u_surfaceMap;
+uniform sampler2DArray u_poreMap;
 
 uniform int u_hasJoinCap;
 uniform vec2 u_workOrigin;
@@ -437,6 +441,7 @@ uniform float u_surfaceInvScale;
 uniform float u_surfaceBiomeMix;
 uniform float u_surfaceAllowRotate;
 uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
 uniform float u_coarseness;
 
 uniform vec3 u_color;         // straight RGB pigment color [0..1]
@@ -516,7 +521,7 @@ void main() {
     worldPos, v_uv,
     u_surfaceMap, u_poreMap, u_orig,
     u_hasSurface, u_useHeightmap, u_heightSource,
-    u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_coarseness
+    u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix, u_coarseness
   );
 
   // 1. Continuous Longitudinal Velocity-Aligned Dry Smudge + Mass-Respecting Carry Reservoir:
@@ -1186,7 +1191,8 @@ export class GpuDryBrushSolver {
       'u_dstRect', 'u_workOrigin', 'u_workSize',
       'u_surfaceMap', 'u_poreMap', 'u_orig',
       'u_hasSurface', 'u_useHeightmap', 'u_heightSource',
-      'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread',
+      'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
+      'u_surfaceSeed', 'u_surfaceDebrisOffMask',
       'u_coarseness', 'u_waxiness', 'u_toothThresh', 'u_softness', 'u_drySubMode',
       'u_hasSelMask', 'u_selMask', 'u_selMaskRect'
     ]);
@@ -1195,7 +1201,8 @@ export class GpuDryBrushSolver {
       'u_simPrev', 'u_stamp', 'u_joinCap', 'u_hasJoinCap', 'u_orig', 'u_surfaceMap', 'u_poreMap',
       'u_workOrigin', 'u_workSize', 'u_uvClamp',
       'u_hasSurface', 'u_useHeightmap', 'u_heightSource',
-      'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread',
+      'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate', 'u_surfaceScaleSpread', 'u_surfacePatchMix',
+      'u_surfaceSeed', 'u_surfaceDebrisOffMask',
       'u_coarseness', 'u_color', 'u_waxiness', 'u_knockAway', 'u_smudgeAmt', 'u_pigmentLoad',
       'u_brushVel', 'u_alphaLock', 'u_physicalMix', 'u_drySubMode',
       'u_stumpTex', 'u_segP0', 'u_segP1', 'u_brushRadius', 'u_brushRot', 'u_stepPress',
@@ -1307,14 +1314,15 @@ export class GpuDryBrushSolver {
       mapTex = texes.mapTex;
       poreTex = texes.poreTex;
     }
+    const dummyArr = getDummySurfaceArrayTex(gl);
     if (locs.u_surfaceMap) {
       gl.activeTexture(gl.TEXTURE0 + surfaceUnit);
-      gl.bindTexture(gl.TEXTURE_2D, mapTex || this.dummyTex);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, mapTex || dummyArr);
       gl.uniform1i(locs.u_surfaceMap, surfaceUnit);
     }
     if (locs.u_poreMap) {
       gl.activeTexture(gl.TEXTURE0 + poreUnit);
-      gl.bindTexture(gl.TEXTURE_2D, poreTex || mapTex || this.dummyTex);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, poreTex || mapTex || dummyArr);
       gl.uniform1i(locs.u_poreMap, poreUnit);
     }
     if (locs.u_hasSurface) gl.uniform1i(locs.u_hasSurface, (hasSurface && mapTex) ? 1 : 0);
@@ -1324,6 +1332,9 @@ export class GpuDryBrushSolver {
     if (locs.u_surfaceBiomeMix) gl.uniform1f(locs.u_surfaceBiomeMix, sp ? sp.biomeMix : 0.88);
     if (locs.u_surfaceAllowRotate) gl.uniform1f(locs.u_surfaceAllowRotate, sp ? sp.allowRotate : 1.0);
     if (locs.u_surfaceScaleSpread) gl.uniform1f(locs.u_surfaceScaleSpread, sp ? sp.scaleSpread : 1.0);
+    if (locs.u_surfacePatchMix) gl.uniform1f(locs.u_surfacePatchMix, sp ? (sp.patchMix ?? 0.58) : 0.58);
+    if (locs.u_surfaceSeed) gl.uniform1f(locs.u_surfaceSeed, sp ? (sp.seed ?? 1337) : 1337);
+    if (locs.u_surfaceDebrisOffMask) gl.uniform1f(locs.u_surfaceDebrisOffMask, sp ? (sp.debrisOffMask ?? 0.0) : 0.0);
     if (locs.u_coarseness) gl.uniform1f(locs.u_coarseness, sp ? sp.coarseness : 0.42);
   }
 

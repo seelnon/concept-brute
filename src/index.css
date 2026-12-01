@@ -640,6 +640,17 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
     display: none !important;
 }
 
+.panel-subtools-collapsed {
+    padding: 6px 8px !important;
+    gap: 0 !important;
+}
+
+#fluid-content.panel-subtools-collapsed > :not(#fluid-subtools),
+#sumi-content.panel-subtools-collapsed > :not(#sumi-wet-subtools):not(#sumi-dry-subtools),
+#selection-content.panel-subtools-collapsed > :not(#selection-subtools) {
+    display: none !important;
+}
+
 /* SLIDERS */
 .slider-group {
     display: flex;
@@ -720,18 +731,36 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
 
 .minimal-range::-webkit-slider-thumb {
     appearance: none;
-    width: 4px;
+    width: 3px;
     height: 12px;
     background: black;
-    box-shadow: 2px 2px 0px black;
+    box-shadow: none;
+    border: none;
     margin-top: -5px;
     cursor: pointer;
 }
 
 .minimal-range:active::-webkit-slider-thumb {
-    background: white;
+    background: black;
     box-shadow: none;
-    transform: translate(1px, 1px);
+    transform: none;
+}
+
+.minimal-range::-moz-range-track {
+    width: 100%;
+    height: 2px;
+    background: black;
+    border: none;
+}
+
+.minimal-range::-moz-range-thumb {
+    width: 3px;
+    height: 12px;
+    background: black;
+    box-shadow: none;
+    border: none;
+    border-radius: 0;
+    cursor: pointer;
 }
 
 .brutal-range.s-range {
@@ -744,6 +773,13 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
     height: 24px;
     border-left: 2px solid white;
     border-right: 2px solid white;
+}
+
+.minimal-range.s-range {
+    background: linear-gradient(to right, transparent calc(50% - 1px), black calc(50% - 1px), black calc(50% + 1px), transparent calc(50% + 1px));
+    background-size: 100% 10px;
+    background-position: center;
+    background-repeat: no-repeat;
 }
 
 .brutal-slider-wrapper {
@@ -780,6 +816,21 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
 .slider-reset-arrow:hover {
     background: black;
     color: white;
+}
+
+.minimal-slider-wrapper {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    height: 16px;
+    margin-top: 2px;
+}
+
+.minimal-slider-wrapper .slider-reset-arrow {
+    top: -6px;
+    width: 12px;
+    height: 11px;
 }
 
 /* TOOLBAR GROUPS */
@@ -2249,6 +2300,82 @@ textarea::-moz-selection,
     content: '▶';
 }
 
+/* SURFACE DEBRIS & WEAR DROPDOWN */
+.surface-debris-dropdown {
+    position: relative;
+}
+
+.surface-debris-toggle {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 6px;
+    border: 2px solid #000;
+    background: #fff;
+    color: #000;
+    font-family: inherit;
+    font-size: 9px;
+    font-weight: 800;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+.surface-debris-toggle:hover {
+    background: #efefef;
+}
+
+.surface-debris-menu {
+    border: 2px solid #000;
+    border-top: none;
+    background: #fff;
+    padding: 5px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.surface-debris-actions {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 2px;
+}
+
+.surface-debris-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 8.5px;
+    font-weight: 800;
+    text-transform: uppercase;
+    cursor: pointer;
+    user-select: none;
+    line-height: 1.15;
+}
+
+.surface-debris-item:hover {
+    background: #f2f2f2;
+}
+
+.surface-debris-item .checkbox-wrapper {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+}
+
+.surface-debris-item .checkbox-custom {
+    width: 15px;
+    height: 15px;
+}
+
+.surface-debris-item .checkbox-custom:after {
+    left: 4px;
+    top: 1px;
+    width: 4px;
+    height: 8px;
+    border-width: 0 2.5px 2.5px 0;
+}
+
 .board-ref-image, .selection-overlay-gpu {
     will-change: transform;
     backface-visibility: hidden;
@@ -2821,7 +2948,7 @@ textarea::-moz-selection,
 .loading-screen-overlay {
     position: fixed;
     inset: 0;
-    z-index: 9500;
+    z-index: 100000;
     background: rgba(240, 240, 240, 0.94);
     display: flex;
     align-items: center;

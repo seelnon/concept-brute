@@ -998,6 +998,12 @@ export function applyDryMediaPreset(app, presetName) {
 
 export function updateDryMediaUI(app) {
   const isDry = !!drySettings.enabled;
+  if (app?.activeTool === 'sumi') {
+    const topSumiBtn = document.getElementById('btn-sumi');
+    const topDryBtn = document.getElementById('btn-dry');
+    if (topSumiBtn) topSumiBtn.classList.toggle('active-tool', !isDry);
+    if (topDryBtn) topDryBtn.classList.toggle('active-tool', isDry);
+  }
   const titleEl = document.querySelector('#panel-sumi .panel-title');
   if (titleEl) {
     titleEl.innerText = isDry ? 'DRY MEDIA // CHARCOAL·WAX' : 'SUMI-E INK';
@@ -1038,10 +1044,16 @@ export function updateDryMediaUI(app) {
 
   // Sidebar & Advanced category visibility sync
   const spanCtrl = document.getElementById('sumi-span-control');
+  const bristlesCtrl = document.getElementById('sumi-bristles-control');
   const splitCtrl = document.getElementById('sumi-split-control');
+  const dryLoadCtrl = document.getElementById('dry-load-control');
+  const dryToothCtrl = document.getElementById('dry-tooth-control');
   const isSumiTool = app?.activeTool === 'sumi';
   if (spanCtrl) spanCtrl.style.display = (isSumiTool && !isDry) ? 'block' : 'none';
+  if (bristlesCtrl) bristlesCtrl.style.display = isSumiTool ? 'block' : 'none';
   if (splitCtrl) splitCtrl.style.display = (isSumiTool && !isDry) ? 'block' : 'none';
+  if (dryLoadCtrl) dryLoadCtrl.style.display = (isSumiTool && isDry) ? 'block' : 'none';
+  if (dryToothCtrl) dryToothCtrl.style.display = (isSumiTool && isDry) ? 'block' : 'none';
 
   const catSumiBrush = document.getElementById('cat-sumi-brush');
   const catSumiPaper = document.getElementById('cat-sumi-paper');

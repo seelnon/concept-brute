@@ -51,8 +51,11 @@
           <button id="btn-air" class="tool-btn" title="Watercolor (8) / (A)">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="miter"><path d="M12 2s8 6 8 11a8 8 0 0 1-16 0c0-5 8-11 8-11z"/></svg>
           </button>
-          <button id="btn-sumi" class="tool-btn" title="Sumi-e Ink (9)">
+          <button id="btn-sumi" class="tool-btn" title="Sumi-e Ink (9) / (Q)">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="miter"><path d="M18 3l3 3-9.5 9.5-3.5.5.5-3.5L18 3z"/><path d="M7.5 16.5c-2 .5-3.5 2-4 4 2-.5 3.5-1.5 4.5-3.5"/></svg>
+          </button>
+          <button id="btn-dry" class="tool-btn" title="Dry Media (0) / (V)">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="miter"><path d="M17 3l4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/><path d="M14 6l4 4"/><path d="M3 22h18"/></svg>
           </button>
 
           <button id="btn-ref_move" class="tool-btn" title="Ref Move" style="display: none;">
@@ -423,6 +426,57 @@
                     <input type="range" id="brush-sumi-split" min="0" max="100" step="1" value="48" class="minimal-range" style="width: 100%;">
                   </div>
 
+                  <div id="dry-load-control" class="brush-setting" style="display: none;" title="Hardness / Softness: low = hard (8H: thin liny marks, hard to break, light), high = soft (8B: breaks easily, dark rich marks)">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">SOFTNESS (8H ↔ 8B)</span>
+                      <span id="val-dry-load" class="font-black" style="font-size: 9px; font-weight: 900;">82%</span>
+                    </div>
+                    <input type="range" id="slider-dry-load" min="0" max="100" value="82" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="dry-tooth-control" class="brush-setting" style="display: none;" title="Paper peak-catching range (0% = light crisp catch, 100% = full heavy catch; probabilistic with paper grain)">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">TOOTH CATCH</span>
+                      <span id="val-dry-tooth" class="font-black" style="font-size: 9px; font-weight: 900;">14%</span>
+                    </div>
+                    <input type="range" id="slider-dry-tooth" min="0" max="100" value="14" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="oil-row-impasto" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">IMPASTO RELIEF</span>
+                      <span id="val-oil-impasto" class="font-black" style="font-size: 9px; font-weight: 900;">75%</span>
+                    </div>
+                    <div class="minimal-slider-wrapper">
+                      <button id="btn-reset-oil-impasto" class="slider-reset-arrow" data-target="slider-oil-impasto" title="Reset to 0%" style="display: none;">▼</button>
+                      <input type="range" id="slider-oil-impasto" min="0" max="100" value="75" class="minimal-range" style="width: 100%;">
+                    </div>
+                  </div>
+
+                  <div id="oil-row-load" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">PAINT LOAD SPAN</span>
+                      <span id="val-oil-load" class="font-black" style="font-size: 9px; font-weight: 900;">750px</span>
+                    </div>
+                    <input type="range" id="slider-oil-load" min="100" max="2000" step="10" value="750" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="oil-row-clumps" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">BRISTLE CLUMPS</span>
+                      <span id="val-oil-clumps" class="font-black" style="font-size: 9px; font-weight: 900;">22</span>
+                    </div>
+                    <input type="range" id="slider-oil-clumps" min="8" max="48" step="1" value="22" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="oil-row-clump-size" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;" title="Relative size of each bristle clump compared to brush size">CLUMP RELATIVE SIZE</span>
+                      <span id="val-oil-clump-size" class="font-black" style="font-size: 9px; font-weight: 900;">100%</span>
+                    </div>
+                    <input type="range" id="slider-oil-clump-size" min="25" max="250" step="1" value="100" class="minimal-range" style="width: 100%;">
+                  </div>
+
                   <button id="btn-advanced-brush" class="brutal-btn full-width" style="margin-top: 2px; font-size: 9px; height: 22px;">ADVANCED</button>
               </div>
              <div id="tip-palette">
@@ -648,137 +702,189 @@
                      <label class="settings-label">CANVAS BACKGROUND</label>
                      <input type="color" id="settings-bg-color" value="#ffffff" class="settings-input-color">
                   </div>
-                  <div class="settings-group">
-                     <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px; margin-bottom: 4px;">
-                        <label class="settings-label" style="margin: 0;">SURFACE TEXTURE (FLUID / AIR / SUMI)</label>
-                        <button id="btn-surface-upload" class="mini-btn" style="padding: 2px 6px; font-size: 9px; font-weight: 900;">UPLOAD IMG</button>
-                        <input type="file" id="input-surface-file" accept="image/*" style="display: none;">
-                     </div>
-                     <select id="settings-surface-type" class="full-width" style="border: 2px solid #000; font-family: inherit; font-size: 10px; font-weight: 800; padding: 3px 4px;">
-                        <option value="none">FLAT / OFF (100% DIRECT)</option>
-                        <option value="raw_xuan">RAW XUAN (SHENG)</option>
-                        <option value="half_xuan">HALF-SIZED XUAN</option>
-                        <option value="sized_xuan">SIZED XUAN (SHU)</option>
-                        <option value="hemp">MULBERRY / HEMP (MA ZHI)</option>
-                        <option value="paper">COLD-PRESS PAPER</option>
-                        <option value="canvas">WOVEN LINEN CANVAS</option>
-                        <option value="wood">OAK WOOD GRAIN</option>
-                        <option value="stone">SLATE / STONE</option>
-                        <option value="cloth">TWILL CLOTH</option>
-                        <option value="ceramic">GLAZED CERAMIC</option>
-                        <option value="glass">SLICK GLASS</option>
-                        <option value="custom">CUSTOM UPLOADED IMAGE</option>
-                     </select>
-                  </div>
-                  <div id="surface-controls-box" class="settings-group hidden" style="border: 2px solid #000; padding: 8px; background: #f6f6f6; margin-top: 6px;">
-                     <div style="display: flex; gap: 8px; align-items: flex-start; margin-bottom: 8px;">
-                        <canvas id="surface-preview-canvas" width="96" height="96" style="width: 72px; height: 72px; border: 2px solid #000; background: #fff; flex-shrink: 0;"></canvas>
-                        <div style="flex: 1; display: flex; flex-direction: column; gap: 4px; min-width: 0;">
-                           <div style="display: flex; gap: 4px;">
-                              <button id="btn-surface-preview-mode" class="mini-btn" style="flex: 1; font-size: 8px; padding: 3px 4px; font-weight: 900;">HEIGHTMAP</button>
-                              <button id="btn-surface-regen" class="mini-btn" style="font-size: 8px; padding: 3px 6px; font-weight: 900;">SEED</button>
+                  <div class="settings-category" id="cat-general-surface">
+                     <div class="category-header"><span>SURFACE / PAPER</span></div>
+                     <div class="category-content">
+                        <div class="settings-group" style="margin-bottom: 6px;">
+                           <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px; margin-bottom: 4px;">
+                              <label class="settings-label" style="margin: 0;">SURFACE TEXTURE (FLUID / AIR / SUMI)</label>
+                              <button id="btn-surface-upload" class="mini-btn" style="padding: 2px 6px; font-size: 9px; font-weight: 900;">UPLOAD IMG</button>
+                              <input type="file" id="input-surface-file" accept="image/*" style="display: none;">
                            </div>
-                           <span id="surface-gen-info" style="font-size: 8px; font-weight: 800; color: #333; line-height: 1.25;">READY</span>
-                           <span id="surface-preset-hint" style="font-size: 8px; color: #555; line-height: 1.2;"></span>
+                           <select id="settings-surface-type" class="full-width" style="border: 2px solid #000; font-family: inherit; font-size: 10px; font-weight: 800; padding: 3px 4px;">
+                              <option value="none">FLAT / OFF (100% DIRECT)</option>
+                              <option value="raw_xuan">RAW XUAN (SHENG)</option>
+                              <option value="half_xuan">HALF-SIZED XUAN</option>
+                              <option value="sized_xuan">SIZED XUAN (SHU)</option>
+                              <option value="hemp">MULBERRY / HEMP (MA ZHI)</option>
+                              <option value="paper">COLD-PRESS PAPER</option>
+                              <option value="canvas">WOVEN LINEN CANVAS</option>
+                              <option value="wood">OAK WOOD GRAIN</option>
+                              <option value="stone">SLATE / STONE</option>
+                              <option value="cloth">TWILL CLOTH</option>
+                              <option value="ceramic">GLAZED CERAMIC</option>
+                              <option value="glass">SLICK GLASS</option>
+                              <option value="custom">CUSTOM UPLOADED IMAGE</option>
+                           </select>
                         </div>
-                     </div>
-                     <div class="settings-row" style="margin-bottom: 6px;">
-                        <label class="settings-label">SEAMLESS TILE</label>
-                        <div class="checkbox-wrapper">
-                           <input type="checkbox" id="settings-surface-seamless" checked class="settings-input-check">
-                           <span class="checkbox-custom"></span>
+                        <div id="surface-controls-box" class="settings-group hidden" style="border: 2px solid #000; padding: 8px; background: #f6f6f6; margin-top: 6px; margin-bottom: 0;">
+                           <div style="display: flex; gap: 8px; align-items: flex-start; margin-bottom: 8px;">
+                              <canvas id="surface-preview-canvas" width="96" height="96" style="width: 72px; height: 72px; border: 2px solid #000; background: #fff; flex-shrink: 0;"></canvas>
+                              <div style="flex: 1; display: flex; flex-direction: column; gap: 4px; min-width: 0;">
+                                 <div style="display: flex; gap: 4px;">
+                                    <button id="btn-surface-preview-mode" class="mini-btn" style="flex: 1; font-size: 8px; padding: 3px 4px; font-weight: 900;">HEIGHTMAP</button>
+                                    <button id="btn-surface-regen" class="mini-btn" style="font-size: 8px; padding: 3px 6px; font-weight: 900;">SEED</button>
+                                 </div>
+                                 <span id="surface-gen-info" style="font-size: 8px; font-weight: 800; color: #333; line-height: 1.25;">READY</span>
+                                 <span id="surface-preset-hint" style="font-size: 8px; color: #555; line-height: 1.2;"></span>
+                              </div>
+                           </div>
+                           <div class="settings-row" style="margin-bottom: 6px;">
+                              <label class="settings-label">SEAMLESS TILE</label>
+                              <div class="checkbox-wrapper">
+                                 <input type="checkbox" id="settings-surface-seamless" checked class="settings-input-check">
+                                 <span class="checkbox-custom"></span>
+                              </div>
+                           </div>
+                           <div class="settings-row" style="margin-bottom: 6px;">
+                              <label class="settings-label">INVERT HEIGHT</label>
+                              <div class="checkbox-wrapper">
+                                 <input type="checkbox" id="settings-surface-invert" class="settings-input-check">
+                                 <span class="checkbox-custom"></span>
+                              </div>
+                           </div>
+                           <div class="settings-group" style="margin-bottom: 6px;">
+                              <div style="display: flex; justify-content: space-between; align-items: center;">
+                                 <label class="settings-label">TILE SCALE</label>
+                                 <span id="surface-scale-val" style="font-size: 9px; font-weight: 900;">340px</span>
+                              </div>
+                              <input type="range" id="settings-surface-scale" min="64" max="800" step="8" value="340" class="brutal-range" style="width: 100%;">
+                           </div>
+                           <div class="settings-group" style="margin-bottom: 6px;">
+                              <div style="display: flex; justify-content: space-between; align-items: center;">
+                                 <label class="settings-label">SECTOR BIOMES (S/M/L BREAKUP)</label>
+                                 <span id="surface-biome-val" style="font-size: 9px; font-weight: 900;">88%</span>
+                              </div>
+                              <input type="range" id="settings-surface-biome" min="0" max="100" value="88" class="brutal-range" style="width: 100%;">
+                           </div>
+                           <div class="settings-group" style="margin-bottom: 6px;">
+                              <div style="display: flex; justify-content: space-between; align-items: center;">
+                                 <label class="settings-label">DEBRIS &amp; WEAR PATCHES</label>
+                                 <span id="surface-patches-val" style="font-size: 9px; font-weight: 900;">58%</span>
+                              </div>
+                              <input type="range" id="settings-surface-patches" min="0" max="100" value="58" class="brutal-range" style="width: 100%;">
+                           </div>
+                           <div class="settings-group surface-debris-dropdown" style="margin-bottom: 6px;">
+                              <button type="button" id="btn-surface-debris-dropdown" class="surface-debris-toggle">
+                                 <span>DEBRIS / WEAR: <strong id="surface-debris-summary">ALL (6/6)</strong></span>
+                                 <span id="surface-debris-arrow">▼</span>
+                              </button>
+                              <div id="surface-debris-menu" class="surface-debris-menu hidden">
+                                 <div class="surface-debris-actions">
+                                    <button type="button" id="btn-surface-debris-all" class="mini-btn" style="flex: 1; font-size: 8px; padding: 2px 4px; font-weight: 900;">ALL</button>
+                                    <button type="button" id="btn-surface-debris-none" class="mini-btn" style="flex: 1; font-size: 8px; padding: 2px 4px; font-weight: 900;">NONE</button>
+                                 </div>
+                                 <label class="surface-debris-item">
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="specks" checked><span class="checkbox-custom"></span></span>
+                                    <span>SPECKS &amp; FLECKS</span>
+                                 </label>
+                                 <label class="surface-debris-item">
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="woodChips" checked><span class="checkbox-custom"></span></span>
+                                    <span>WOOD &amp; BARK CHIPS</span>
+                                 </label>
+                                 <label class="surface-debris-item">
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="fibers" checked><span class="checkbox-custom"></span></span>
+                                    <span>STRAY FIBERS</span>
+                                 </label>
+                                 <label class="surface-debris-item">
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="cracks" checked><span class="checkbox-custom"></span></span>
+                                    <span>HAIRLINE CRACKS</span>
+                                 </label>
+                                 <label class="surface-debris-item">
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="folds" checked><span class="checkbox-custom"></span></span>
+                                    <span>PAPER FOLDS</span>
+                                 </label>
+                                 <label class="surface-debris-item">
+                                    <span class="checkbox-wrapper"><input type="checkbox" class="settings-input-check surface-debris-check" data-debris-key="wear" checked><span class="checkbox-custom"></span></span>
+                                    <span>WEAR PATCHES</span>
+                                 </label>
+                              </div>
+                           </div>
+                           <div class="settings-group" style="margin-bottom: 6px;">
+                              <div style="display: flex; justify-content: space-between; align-items: center;">
+                                 <label class="settings-label">SLIP / GRIP</label>
+                                 <span id="surface-slip-val" style="font-size: 9px; font-weight: 900;">24% SLIP</span>
+                              </div>
+                              <input type="range" id="settings-surface-slip" min="0" max="100" value="24" class="brutal-range" style="width: 100%;">
+                           </div>
+                           <div class="settings-group" style="margin-bottom: 6px;">
+                              <div style="display: flex; justify-content: space-between; align-items: center;">
+                                 <label class="settings-label">RELIEF / VALLEY RESIST</label>
+                                 <span id="surface-relief-val" style="font-size: 9px; font-weight: 900;">58%</span>
+                              </div>
+                              <input type="range" id="settings-surface-relief" min="0" max="100" value="58" class="brutal-range" style="width: 100%;">
+                           </div>
+                           <div class="settings-group" style="margin-bottom: 6px;">
+                              <div style="display: flex; justify-content: space-between; align-items: center;">
+                                 <label class="settings-label">GRAIN CHANNELING</label>
+                                 <span id="surface-channel-val" style="font-size: 9px; font-weight: 900;">22%</span>
+                              </div>
+                              <input type="range" id="settings-surface-channel" min="0" max="100" value="22" class="brutal-range" style="width: 100%;">
+                           </div>
+                           <div class="settings-group" style="margin-bottom: 0;">
+                              <div style="display: flex; justify-content: space-between; align-items: center;">
+                                 <label class="settings-label">BG VISIBILITY</label>
+                                 <span id="surface-opacity-val" style="font-size: 9px; font-weight: 900;">62%</span>
+                              </div>
+                              <input type="range" id="settings-surface-opacity" min="0" max="100" value="62" class="brutal-range" style="width: 100%;">
+                           </div>
                         </div>
-                     </div>
-                     <div class="settings-row" style="margin-bottom: 6px;">
-                        <label class="settings-label">INVERT HEIGHT</label>
-                        <div class="checkbox-wrapper">
-                           <input type="checkbox" id="settings-surface-invert" class="settings-input-check">
-                           <span class="checkbox-custom"></span>
-                        </div>
-                     </div>
-                     <div class="settings-group" style="margin-bottom: 6px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
-                           <label class="settings-label">TILE SCALE</label>
-                           <span id="surface-scale-val" style="font-size: 9px; font-weight: 900;">340px</span>
-                        </div>
-                        <input type="range" id="settings-surface-scale" min="64" max="800" step="8" value="340" class="brutal-range" style="width: 100%;">
-                     </div>
-                     <div class="settings-group" style="margin-bottom: 6px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
-                           <label class="settings-label">SECTOR BIOMES (S/M/L BREAKUP)</label>
-                           <span id="surface-biome-val" style="font-size: 9px; font-weight: 900;">88%</span>
-                        </div>
-                        <input type="range" id="settings-surface-biome" min="0" max="100" value="88" class="brutal-range" style="width: 100%;">
-                     </div>
-                     <div class="settings-group" style="margin-bottom: 6px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
-                           <label class="settings-label">SLIP / GRIP</label>
-                           <span id="surface-slip-val" style="font-size: 9px; font-weight: 900;">24% SLIP</span>
-                        </div>
-                        <input type="range" id="settings-surface-slip" min="0" max="100" value="24" class="brutal-range" style="width: 100%;">
-                     </div>
-                     <div class="settings-group" style="margin-bottom: 6px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
-                           <label class="settings-label">RELIEF / VALLEY RESIST</label>
-                           <span id="surface-relief-val" style="font-size: 9px; font-weight: 900;">58%</span>
-                        </div>
-                        <input type="range" id="settings-surface-relief" min="0" max="100" value="58" class="brutal-range" style="width: 100%;">
-                     </div>
-                     <div class="settings-group" style="margin-bottom: 6px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
-                           <label class="settings-label">GRAIN CHANNELING</label>
-                           <span id="surface-channel-val" style="font-size: 9px; font-weight: 900;">22%</span>
-                        </div>
-                        <input type="range" id="settings-surface-channel" min="0" max="100" value="22" class="brutal-range" style="width: 100%;">
-                     </div>
-                     <div class="settings-group" style="margin-bottom: 0;">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
-                           <label class="settings-label">BG VISIBILITY</label>
-                           <span id="surface-opacity-val" style="font-size: 9px; font-weight: 900;">62%</span>
-                        </div>
-                        <input type="range" id="settings-surface-opacity" min="0" max="100" value="62" class="brutal-range" style="width: 100%;">
                      </div>
                   </div>
-                  <div class="settings-divider"></div>
-                  <div class="settings-group">
-                     <label class="settings-label">GRID PATTERN</label>
-                     <select id="settings-grid-pattern" class="full-width" style="border: 2px solid #000; font-family: inherit; font-size: 10px;">
-                         <option value="dots">DOTS</option>
-                         <option value="lines">LINES</option>
-                         <option value="squares">SQUARES</option>
-                         <option value="crosses">CROSSES</option>
-                     </select>
-                  </div>
-                  <div class="settings-group">
-                     <label class="settings-label">GRID COLOR</label>
-                     <input type="color" id="settings-grid-color" value="#cccccc" class="settings-input-color">
-                  </div>
-                  <div class="settings-group">
-                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <label class="settings-label">GRID SIZE</label>
-                        <span id="grid-size-val" style="font-size: 9px; font-weight: 900;">20px</span>
-                     </div>
-                     <input type="range" id="settings-grid-size" min="10" max="200" step="10" value="20" class="brutal-range" style="width: 100%;">
-                  </div>
-                  <div class="settings-group">
-                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <label class="settings-label">PATTERN SIZE</label>
-                        <span id="grid-thickness-val" style="font-size: 9px; font-weight: 900;">2px</span>
-                     </div>
-                     <input type="range" id="settings-grid-thickness" min="1" max="50" step="1" value="2" class="brutal-range" style="width: 100%;">
-                  </div>
-                  <div class="settings-group">
-                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <label class="settings-label">GRID INTENSITY</label>
-                        <span id="grid-intensity-val" style="font-size: 9px; font-weight: 900;">100%</span>
-                     </div>
-                     <input type="range" id="settings-grid-intensity" min="0" max="100" value="100" class="brutal-range" style="width: 100%;">
-                  </div>
-                  <div class="settings-row">
-                     <label class="settings-label">SHOW GRID</label>
-                     <div class="checkbox-wrapper">
-                        <input type="checkbox" id="settings-grid-show" checked class="settings-input-check">
-                        <span class="checkbox-custom"></span>
+                  <div class="settings-category" id="cat-general-grid">
+                     <div class="category-header"><span>BACKGROUND GRID</span></div>
+                     <div class="category-content">
+                        <div class="settings-group">
+                           <label class="settings-label">GRID PATTERN</label>
+                           <select id="settings-grid-pattern" class="full-width" style="border: 2px solid #000; font-family: inherit; font-size: 10px;">
+                               <option value="dots">DOTS</option>
+                               <option value="lines">LINES</option>
+                               <option value="squares">SQUARES</option>
+                               <option value="crosses">CROSSES</option>
+                           </select>
+                        </div>
+                        <div class="settings-group">
+                           <label class="settings-label">GRID COLOR</label>
+                           <input type="color" id="settings-grid-color" value="#cccccc" class="settings-input-color">
+                        </div>
+                        <div class="settings-group">
+                           <div style="display: flex; justify-content: space-between; align-items: center;">
+                              <label class="settings-label">GRID SIZE</label>
+                              <span id="grid-size-val" style="font-size: 9px; font-weight: 900;">20px</span>
+                           </div>
+                           <input type="range" id="settings-grid-size" min="10" max="200" step="10" value="20" class="brutal-range" style="width: 100%;">
+                        </div>
+                        <div class="settings-group">
+                           <div style="display: flex; justify-content: space-between; align-items: center;">
+                              <label class="settings-label">PATTERN SIZE</label>
+                              <span id="grid-thickness-val" style="font-size: 9px; font-weight: 900;">2px</span>
+                           </div>
+                           <input type="range" id="settings-grid-thickness" min="1" max="50" step="1" value="2" class="brutal-range" style="width: 100%;">
+                        </div>
+                        <div class="settings-group">
+                           <div style="display: flex; justify-content: space-between; align-items: center;">
+                              <label class="settings-label">GRID INTENSITY</label>
+                              <span id="grid-intensity-val" style="font-size: 9px; font-weight: 900;">100%</span>
+                           </div>
+                           <input type="range" id="settings-grid-intensity" min="0" max="100" value="100" class="brutal-range" style="width: 100%;">
+                        </div>
+                        <div class="settings-row" style="margin-bottom: 0;">
+                           <label class="settings-label">SHOW GRID</label>
+                           <div class="checkbox-wrapper">
+                              <input type="checkbox" id="settings-grid-show" checked class="settings-input-check">
+                              <span class="checkbox-custom"></span>
+                           </div>
+                        </div>
                      </div>
                   </div>
                   <div class="settings-divider"></div>
@@ -963,7 +1069,10 @@
                     <div class="hotkey-item"><span>[7] or [F]</span> <span>FLUID PAINT</span></div>
                     <div class="hotkey-item"><span>[8] or [A]</span> <span>WATERCOLOR</span></div>
                     <div class="hotkey-item"><span>[9] or [Q]</span> <span>SUMI-E INK</span></div>
-                    <div class="hotkey-item"><span>[SHIFT+1..4]</span> <span>SUMI DRAW/WATER/BLOW/DRY</span></div>
+                    <div class="hotkey-item"><span>[0] or [V]</span> <span>DRY MEDIA</span></div>
+                    <div class="hotkey-item"><span>[SHIFT+1..5]</span> <span>SUMI / DRY SUBTOOLS</span></div>
+                    <div class="hotkey-item"><span>[SHIFT+D]</span> <span>SUMI &lt;-&gt; DRY TOGGLE</span></div>
+                    <div class="hotkey-item"><span>[ALT+1..6]</span> <span>BRUSH TIP TEXTURE</span></div>
                     <div class="hotkey-item"><span>[I]</span> <span>REF LAYER &lt;-&gt; PAINT</span></div>
                     <div class="hotkey-item"><span>[ALT]</span> <span>EYEDROPPER PICK</span></div>
                     <div class="hotkey-item"><span>[[ / ]] / [W / E]</span> <span>BRUSH SIZE - / +</span></div>
@@ -1219,6 +1328,57 @@
                           <span id="adv-fluid-pressure-flow-val" style="font-size: 9px; font-weight: 900;">35%</span>
                       </div>
                       <input type="range" id="adv-fluid-pressure-flow" min="0" max="100" step="1" value="35" class="brutal-range" style="width: 100%;">
+                   </div>
+                </div>
+              </div>
+
+              <!-- OIL IMPASTO FINE TUNING CATEGORY -->
+              <div class="settings-category" id="cat-oil" style="display: none;">
+                <div class="category-header">OIL &amp; IMPASTO PHYSICS</div>
+                <div class="category-content">
+                   <div class="settings-group">
+                      <div style="display: flex; justify-content: space-between; align-items: center;">
+                          <label class="settings-label">BRISTLE FURROW DEPTH</label>
+                          <span id="val-oil-furrow" style="font-size: 9px; font-weight: 900;">42%</span>
+                      </div>
+                      <input type="range" id="slider-oil-furrow" min="0" max="100" step="1" value="42" class="brutal-range" style="width: 100%;">
+                   </div>
+                   <div class="settings-group">
+                      <div style="display: flex; justify-content: space-between; align-items: center;">
+                          <label class="settings-label">SUB-CLUMP CONTRAST</label>
+                          <span id="val-oil-hair-contrast" style="font-size: 9px; font-weight: 900;">48%</span>
+                      </div>
+                      <input type="range" id="slider-oil-hair-contrast" min="0" max="100" step="1" value="48" class="brutal-range" style="width: 100%;">
+                   </div>
+                   <div class="settings-group">
+                      <div style="display: flex; justify-content: space-between; align-items: center;">
+                          <label class="settings-label">TIP EDGE HARDNESS</label>
+                          <span id="val-oil-tip-hardness" style="font-size: 9px; font-weight: 900;">75%</span>
+                      </div>
+                      <input type="range" id="slider-oil-tip-hardness" min="0" max="100" step="1" value="75" class="brutal-range" style="width: 100%;">
+                   </div>
+                   <div class="settings-group">
+                      <div style="display: flex; justify-content: space-between; align-items: center;">
+                          <label class="settings-label">TIP / BLADE ANGLE</label>
+                          <span id="val-oil-tip-angle" style="font-size: 9px; font-weight: 900;">0°</span>
+                      </div>
+                      <input type="range" id="slider-oil-tip-angle" min="-180" max="180" step="5" value="0" class="brutal-range" style="width: 100%;">
+                   </div>
+                   <div class="settings-group">
+                      <div style="display: flex; justify-content: space-between; align-items: center;">
+                          <label class="settings-label">PAPER TOOTH SHIELD</label>
+                          <span id="val-oil-height-shield" style="font-size: 9px; font-weight: 900;">65%</span>
+                      </div>
+                      <input type="range" id="slider-oil-height-shield" min="0" max="100" step="1" value="65" class="brutal-range" style="width: 100%;">
+                   </div>
+                   <div class="settings-group" id="oil-row-deplete">
+                      <div class="settings-row">
+                         <label class="settings-label">DEPLETE RESERVOIR</label>
+                         <div class="checkbox-wrapper">
+                            <input type="checkbox" id="chk-oil-deplete" checked class="settings-input-check">
+                            <span class="checkbox-custom"></span>
+                         </div>
+                      </div>
                    </div>
                 </div>
               </div>
@@ -2048,15 +2208,38 @@
       <div style="position:absolute; top: -4px; left: -4px; width: 8px; height: 8px; background: #3b82f6;"></div>
     </div>
 
-    <!-- FLUID PAINTING PANEL -->
-    <div id="panel-fluid" class="ui-panel hidden" style="width: 180px; left: 20px; top: 120px; z-index: 10002;">
+    <!-- FLUID & OIL PAINTING PANEL -->
+    <div id="panel-fluid" class="ui-panel hidden" style="width: 216px; left: 20px; top: 120px; z-index: 10002;">
       <div id="handle-fluid" class="panel-handle">
         <span class="panel-title" style="letter-spacing: 0.05em; font-weight: 1000; font-size: 8px; display: inline-flex; align-items: center; gap: 4px;"><svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2M15.59 12A2 2 0 1 1 17 9H2"/></svg><span>PAINT SETTINGS</span></span>
         <button id="btn-fluid-collapse" class="panel-toggle">_</button>
       </div>
-      <div id="fluid-content" class="panel-content" style="padding: 10px; display: flex; flex-direction: column; gap: 8px;">
-        
-        <div style="display: flex; flex-direction: column; gap: 8px;">
+      <div id="fluid-content" class="panel-content" style="padding: 9px; display: flex; flex-direction: column; gap: 7px;">
+
+        <!-- 5-SUBTOOL SWITCHER (CTRL+1 .. CTRL+5) -->
+        <div id="fluid-subtools" style="display: flex; flex-direction: column; gap: 4px;">
+          <div style="display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;">
+            <button id="btn-fluid-mode-fluid" class="brutal-btn active-btn" title="Classic Navier-Stokes Fluid Paint (Ctrl+1)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2M15.59 12A2 2 0 1 1 17 9H2"/></svg>
+            </button>
+            <button id="btn-fluid-mode-oil" class="brutal-btn" title="Thick Bingham Oil Brush + 3D Impasto (Ctrl+2)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"><path d="M18 3l3 3-9 9-4 1 1-4z"/><path d="M4 20c3-4 6-2 9-5"/></svg>
+            </button>
+            <button id="btn-fluid-mode-spatula" class="brutal-btn" title="Spatula / Palette Knife Smear &amp; Shear (Ctrl+3)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"><path d="M14 4l6 6-7 7-6-6z"/><path d="M7 17l-4 4"/></svg>
+            </button>
+            <button id="btn-fluid-mode-blender" class="brutal-btn" title="Dry / Wet Oil Blending Tuft (Ctrl+4)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v6"/><path d="M8 9h8l2 10H6z"/><path d="M10 14v5"/><path d="M14 14v5"/></svg>
+            </button>
+            <button id="btn-fluid-mode-scraper" class="brutal-btn" title="Paint Scraper / Edge Carver (Ctrl+5)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"><path d="M4 17l13-13 3 3-13 13z"/><path d="M3 20h10"/></svg>
+            </button>
+          </div>
+          <div id="oil-mode-badge" style="font-size: 7px; font-weight: 900; letter-spacing: 0.04em; background: black; color: white; padding: 2px 5px; text-align: center;">CLASSIC FLUID (CTRL+1)</div>
+        </div>
+
+        <!-- CLASSIC DAVID LI FLUID PAINT CONTROLS (SUBTOOL 1) -->
+        <div id="fluid-classic-controls" style="display: flex; flex-direction: column; gap: 7px;">
           <!-- FLOW RATE -->
           <div class="slider-container">
             <div class="slider-header">
@@ -2130,27 +2313,97 @@
           </div>
 
           <!-- SURFACE SHADING CHECKBOX -->
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 6px; background: white; margin-top: 4px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
             <label for="chk-surface-shading" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;">SURFACE SHADING (3D IMPASTO)</label>
             <input type="checkbox" id="chk-surface-shading" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
           </div>
 
           <!-- PHYSICAL PIGMENT MIXING CHECKBOX -->
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 6px; background: white;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
             <label for="chk-fluid-physical-mix" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;">PHYSICAL PIGMENT (Y+B=G)</label>
             <input type="checkbox" id="chk-fluid-physical-mix" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
           </div>
+        </div>
 
-          <!-- PER-BRUSH-TIP PRESET CONTROLS -->
-          <div style="display: flex; flex-direction: column; gap: 4px; border-top: 2px solid black; padding-top: 6px; margin-top: 2px;">
-            <div style="display: flex; justify-content: space-between; align-items: center;">
-              <span style="font-size: 7px; font-weight: 900; letter-spacing: 0.04em;">TIP SETTINGS</span>
-              <span id="fluid-active-tip-label" style="font-size: 7px; font-weight: 900; background: black; color: white; padding: 1px 4px;">MAIN #1</span>
+        <!-- BINGHAM OIL / SPATULA / BLENDER / SCRAPER CONTROLS (SUBTOOLS 2..5) -->
+        <div id="oil-paint-controls" style="display: none; flex-direction: column; gap: 7px;">
+          <!-- BRISTLE / BLADE PREVIEW & PAINT LOAD -->
+          <div style="display: flex; gap: 6px; align-items: stretch; border: 1px solid black; padding: 4px; background: white;">
+            <canvas id="oil-bristle-preview" width="80" height="80" style="width: 60px; height: 60px; border: 1px solid black; flex-shrink: 0; background: #f5f3ec;"></canvas>
+            <div style="flex: 1; display: flex; flex-direction: column; justify-content: space-between; gap: 3px; min-width: 0;">
+              <span id="oil-load-state" style="font-size: 7px; font-weight: 900; letter-spacing: 0.03em; background: black; color: white; padding: 2px 4px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">LOAD 100%</span>
+              <button id="btn-oil-auto-reload" class="brutal-btn active-btn" style="font-size: 7px; height: 18px; padding: 0 4px;">AUTO LOAD</button>
+              <button id="btn-oil-reload" class="brutal-btn" style="font-size: 7px; height: 18px; padding: 0 4px;">CLEAN / LOAD</button>
             </div>
-            <div style="display: flex; gap: 4px;">
-              <button id="btn-fluid-save-tip" class="brutal-btn" style="flex: 1; font-size: 8px; height: 20px; background: black; color: white; padding: 0 4px;">SAVE TIP</button>
-              <button id="btn-fluid-reset-tip" class="brutal-btn" style="font-size: 8px; height: 20px; padding: 0 6px;">RESET</button>
+          </div>
+
+          <!-- BINGHAM VISCOSITY -->
+          <div id="oil-row-viscosity" class="slider-container" style="display: flex;">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;" title="Non-Newtonian yield stress: high = buttery rigid ridges, low = soft creamy smear">VISCOSITY (BINGHAM)</label>
+              <span id="val-oil-viscosity" class="slider-value" style="font-size: 8px; font-weight: bold;">70%</span>
             </div>
+            <input type="range" id="slider-oil-viscosity" min="0" max="100" value="70" class="brutal-range">
+          </div>
+
+          <!-- BRISTLE PICKUP & CONTAMINATION -->
+          <div id="oil-row-pickup" class="slider-container" style="display: flex;">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">PIGMENT PICKUP</label>
+              <span id="val-oil-pickup" class="slider-value" style="font-size: 8px; font-weight: bold;">55%</span>
+            </div>
+            <input type="range" id="slider-oil-pickup" min="0" max="100" value="55" class="brutal-range">
+          </div>
+
+          <!-- PRESSURE CRUSH CURVE -->
+          <div class="slider-container" title="Light pressure: narrow tuft &amp; tall ridges; Heavy pressure: splayed crush into canvas pores">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">PRESSURE CRUSH</label>
+              <span id="val-oil-pressure-crush" class="slider-value" style="font-size: 8px; font-weight: bold;">65%</span>
+            </div>
+            <input type="range" id="slider-oil-pressure-crush" min="0" max="100" value="65" class="brutal-range">
+          </div>
+
+          <!-- SPECULAR GLOSS -->
+          <div class="slider-container">
+            <div class="slider-header">
+              <label class="slider-label" style="font-size: 8px;">OIL SPECULAR GLOSS</label>
+              <span id="val-oil-gloss" class="slider-value" style="font-size: 8px; font-weight: bold;">85%</span>
+            </div>
+            <input type="range" id="slider-oil-gloss" min="0" max="100" value="85" class="brutal-range">
+          </div>
+
+          <!-- OIL CHECKBOXES -->
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
+            <label for="chk-oil-stack" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;">STACKABLE HEIGHTFIELD</label>
+            <input type="checkbox" id="chk-oil-stack" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+          </div>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
+            <label for="chk-oil-follow-stroke" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;">FOLLOW STROKE ANGLE</label>
+            <input type="checkbox" id="chk-oil-follow-stroke" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+          </div>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
+            <label for="chk-oil-shading" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;">SURFACE SHADING (3D IMPASTO)</label>
+            <input type="checkbox" id="chk-oil-shading" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+          </div>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
+            <label for="chk-oil-physical-mix" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;">PHYSICAL PIGMENT (Y+B=G)</label>
+            <input type="checkbox" id="chk-oil-physical-mix" checked style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
+          </div>
+        </div>
+
+        <!-- SHARED PER-BRUSH-TIP PRESET CONTROLS -->
+        <div style="display: flex; flex-direction: column; gap: 4px; border-top: 2px solid black; padding-top: 6px; margin-top: 2px;">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-size: 7px; font-weight: 900; letter-spacing: 0.04em;">TIP SETTINGS</span>
+            <span id="fluid-active-tip-label" style="font-size: 7px; font-weight: 900; background: black; color: white; padding: 1px 4px;">MAIN #1</span>
+          </div>
+          <div style="display: flex; gap: 4px;">
+            <button id="btn-fluid-save-tip" class="brutal-btn" style="flex: 1; font-size: 8px; height: 20px; background: black; color: white; padding: 0 4px;">SAVE TIP</button>
+            <button id="btn-fluid-reset-tip" class="brutal-btn" style="font-size: 8px; height: 20px; padding: 0 6px;">RESET</button>
           </div>
         </div>
 
@@ -2318,15 +2571,6 @@
             <button id="btn-dry-shape-mix" class="brutal-btn active-btn" title="Mixed Square &amp; Triangle Fragments" style="font-size: 7px; height: 18px; padding: 0 2px;">MIX</button>
           </div>
 
-          <!-- SOFTNESS (8H <-> 8B) -->
-          <div class="slider-container" title="Hardness / Softness: low = hard (8H: thin liny marks, hard to break, light), high = soft (8B: breaks easily, dark rich marks)">
-            <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">SOFTNESS (8H ↔ 8B)</label>
-              <span id="val-dry-load" class="slider-value" style="font-size: 8px; font-weight: bold;">82%</span>
-            </div>
-            <input type="range" id="slider-dry-load" min="0" max="100" value="82" class="brutal-range">
-          </div>
-
           <!-- CHARCOAL <-> WAX -->
           <div class="slider-container" title="0% = Dry Charcoal/Chalk (deep carbon tooth &amp; dusty), 45% = Graphite/Pastel, 100% = Wax Crayon (pressure valley-crushing)">
             <div class="slider-header">
@@ -2334,15 +2578,6 @@
               <span id="val-dry-wax" class="slider-value" style="font-size: 8px; font-weight: bold;">6%</span>
             </div>
             <input type="range" id="slider-dry-wax" min="0" max="100" value="6" class="brutal-range">
-          </div>
-
-          <!-- TOOTH THRESHOLD -->
-          <div class="slider-container" title="Paper peak-catching range (0% = light crisp catch, 100% = full heavy catch; probabilistic with paper grain)">
-            <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">TOOTH CATCH</label>
-              <span id="val-dry-tooth" class="slider-value" style="font-size: 8px; font-weight: bold;">14%</span>
-            </div>
-            <input type="range" id="slider-dry-tooth" min="0" max="100" value="14" class="brutal-range">
           </div>
 
           <!-- TIP WEAR -->
@@ -2473,7 +2708,7 @@
       </div>
       <div id="selection-content" class="panel-content" style="padding: 8px; display: flex; flex-direction: column; gap: 6px;">
         <!-- SUBTOOL MODES -->
-        <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px;">
+        <div id="selection-subtools" style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px;">
           <button id="btn-sel-sub-lasso" class="brutal-btn active-btn" title="Freehand Lasso (Shift: +Add, Alt: -Sub, Ctrl+Drag: Move)" style="font-size: 7.5px; height: 22px; padding: 0 2px;">LASSO</button>
           <button id="btn-sel-sub-shape" class="brutal-btn" title="Geometric Shape Selection" style="font-size: 7.5px; height: 22px; padding: 0 2px;">SHAPE</button>
           <button id="btn-sel-sub-wand" class="brutal-btn" title="Magic Wand Flood Selection" style="font-size: 7.5px; height: 22px; padding: 0 2px;">WAND</button>
@@ -2542,7 +2777,7 @@
       </div>
     </div>
 
-    <!-- HIDDEN DUMMY CONTAINER FOR REFERENCE CODE EXPECTATIONS -->
+    <!-- HIDDEN DUMMY CONTAINER FOR REFERENCE  CODE EXPECTATIONS -->
     <div id="fluid-paint-mocks" style="display: none !important;">
       <div id="fluidity-slider"></div>
       <div id="bristles-slider"></div>

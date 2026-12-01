@@ -1592,7 +1592,8 @@ export async function saveProject(app, force = false, targetProjectId = null) {
                 for (let l = 1; l < LAYERS_COUNT; l++) {
                     const canv = chunk.canvases[l];
                     if (canv && !isCanvasEmpty(canv)) {
-                        engine._markDirty(chunkId, l, false);
+                        if (chunk.isEmpty) chunk.isEmpty[l] = false;
+                        engine.dirtyChunks.add(`${chunkId}|${l}`);
                     }
                 }
             });

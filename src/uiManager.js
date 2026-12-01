@@ -1,5 +1,6 @@
 import { TOOLS, LAYERS_COUNT } from './constants.js';
 import { syncFluidSettingsFromTip } from './tools/fluidPaint.js';
+import { oilSettings, syncOilSettingsFromTip, updateOilSubtoolUI, renderOilBristlePreview, reloadOilBrush } from './tools/oilPaint.js';
 import { syncAirSettingsFromTip } from './tools/airPaint.js';
 import { sumiSettings, syncSumiSettingsFromTip, updateSumiSubtoolUI, syncSumiTip, reDipSumi, flushSumiToChunks, stopSumiSimulation, clearSumiPores } from './tools/sumiPaint.js';
 import { drySettings, syncDrySettingsFromTip, syncDryTip, sharpenDryTool, applyDryMediaPreset, updateDryMediaUI, warmDryBrushSolver } from './tools/dryBrush.js';
@@ -59,7 +60,9 @@ export function setupUI(app) {
     document.getElementById('btn-fluid').onclick = () => app.setTool(TOOLS.FLUID);
     document.getElementById('btn-air').onclick = () => app.setTool(TOOLS.AIR);
     const btnSumi = document.getElementById('btn-sumi');
-    if (btnSumi) btnSumi.onclick = () => app.setTool(TOOLS.SUMI);
+    if (btnSumi) btnSumi.onclick = () => app.selectSumiOrDryTool(false);
+    const btnDry = document.getElementById('btn-dry');
+    if (btnDry) btnDry.onclick = () => app.selectSumiOrDryTool(true);
 
     document.getElementById('btn-ref_move').onclick = () => app.setTool(TOOLS.REF_MOVE);
     document.getElementById('btn-save').onclick = () => {
@@ -607,10 +610,60 @@ export function setupUI(app) {
     const surfaceInvertEl = document.getElementById('settings-surface-invert');
     const surfaceScaleEl = document.getElementById('settings-surface-scale');
     const surfaceBiomeEl = document.getElementById('settings-surface-biome');
+    const surfacePatchEl = document.getElementById('settings-surface-patches');
+    const surfaceDebrisToggleBtn = document.getElementById('btn-surface-debris-dropdown');
+    const surfaceDebrisSummaryEl = document.getElementById('surface-debris-summary');
+    const surfaceDebrisArrowEl = document.getElementById('surface-debris-arrow');
+    const surfaceDebrisMenuEl = document.getElementById('surface-debris-menu');
+    const surfaceDebrisAllBtn = document.getElementById('btn-surface-debris-all');
+    const surfaceDebrisNoneBtn = document.getElementById('btn-surface-debris-none');
+    const surfaceDebrisChecks = Array.from(document.querySelectorAll('.surface-debris-check'));
     const surfaceSlipEl = document.getElementById('settings-surface-slip');
     const surfaceReliefEl = document.getElementById('settings-surface-relief');
     const surfaceChannelEl = document.getElementById('settings-surface-channel');
     const surfaceOpacityEl = document.getElementById('settings-surface-opacity');
+    let surfaceDebrisMenuOpen = false;
+
+    const DEBRIS_LABELS = {
+        specks: 'SPECKS',
+        woodChips: 'CHIPS',
+        fibers: 'FIBERS',
+        cracks: 'CRACKS',
+        folds: 'FOLDS',
+        wear: 'WEAR'
+    };
+
+    const syncSurfaceDebrisDropdownUI = (mgr) => {
+        const dt = mgr?.debrisTypes || { specks: true, woodChips: true, fibers: true, cracks: true, folds: true, wear: true };
+        const keys = Object.keys(DEBRIS_LABELS);
+        const enabledKeys = [];
+        for (let i = 0; i < surfaceDebrisChecks.length; i++) {
+            const cb = surfaceDebrisChecks[i];
+            const k = cb.dataset.debrisKey;
+            const on = dt[k] !== false;
+            cb.checked = on;
+        }
+        for (let i = 0; i < keys.length; i++) {
+            if (dt[keys[i]] !== false) enabledKeys.push(keys[i]);
+        }
+        if (surfaceDebrisSummaryEl) {
+            if (enabledKeys.length === keys.length) {
+                surfaceDebrisSummaryEl.innerText = `ALL (${keys.length}/${keys.length})`;
+            } else if (enabledKeys.length === 0) {
+                surfaceDebrisSummaryEl.innerText = `NONE (0/${keys.length})`;
+            } else if (enabledKeys.length <= 2) {
+                surfaceDebrisSummaryEl.innerText = enabledKeys.map((k) => DEBRIS_LABELS[k]).join(' + ');
+            } else {
+                surfaceDebrisSummaryEl.innerText = `${enabledKeys.length}/${keys.length} ACTIVE`;
+            }
+        }
+        if (surfaceDebrisMenuEl) {
+            surfaceDebrisMenuEl.classList.toggle('hidden', !surfaceDebrisMenuOpen);
+        }
+        if (surfaceDebrisArrowEl) {
+            surfaceDebrisArrowEl.innerText = surfaceDebrisMenuOpen ? '▲' : '▼';
+        }
+    };
 
     app.syncSurfaceUI = () => {
         const mgr = app.engine?.surfaceManager;
@@ -631,6 +684,14 @@ export function setupUI(app) {
             const pct = Math.round((mgr.biomeMix ?? 0.88) * 100);
             surfaceBiomeEl.value = pct;
             const vEl = document.getElementById('surface-biome-val');
+            if (vEl) vEl.innerText = `${pct}%`;
+        }
+        if (surfacePatchEl) {
+            const pct = Math.round((mgr.patchMix ?? 0.58) * 100);
+            if (document.activeElement !== surfacePatchEl) {
+                surfacePatchEl.value = pct;
+            }
+            const vEl = document.getElementById('surface-patches-val');
             if (vEl) vEl.innerText = `${pct}%`;
         }
         if (surfaceSlipEl) {
@@ -663,19 +724,21 @@ export function setupUI(app) {
                 : (surfacePreviewMode === 'height' ? 'PORES' : 'ALBEDO');
         }
         if (surfaceRegenBtn) {
-            surfaceRegenBtn.style.display = mgr.type === 'custom' ? 'none' : '';
+            surfaceRegenBtn.style.display = mgr.type === 'none' ? 'none' : '';
         }
         if (surfaceSeamlessEl && surfaceSeamlessEl.closest('.settings-row')) {
             surfaceSeamlessEl.closest('.settings-row').style.display = mgr.type === 'custom' ? 'flex' : 'none';
         }
         if (surfaceInfoEl) {
+            const chunks = mgr.layerCount || 4;
             surfaceInfoEl.innerText = mgr.isActive
-                ? `${mgr.width}x${mgr.height} TILE • ${mgr.lastGenMs}ms`
+                ? `${chunks}x${mgr.width}x${mgr.height} • #${mgr.seed | 0} • ${mgr.lastGenMs}ms`
                 : 'FLAT SURFACE';
         }
         if (surfaceHintEl) {
             surfaceHintEl.innerText = pDef.hint || '';
         }
+        syncSurfaceDebrisDropdownUI(mgr);
         if (surfacePreviewEl && mgr.isActive) {
             let srcCanvas = mgr.getColorCanvas();
             if (surfacePreviewMode === 'height') {
@@ -685,8 +748,112 @@ export function setupUI(app) {
             }
             if (srcCanvas) {
                 const pCtx = surfacePreviewEl.getContext('2d');
-                pCtx.clearRect(0, 0, surfacePreviewEl.width, surfacePreviewEl.height);
-                pCtx.drawImage(srcCanvas, 0, 0, surfacePreviewEl.width, surfacePreviewEl.height);
+                const pw = surfacePreviewEl.width;
+                const ph = surfacePreviewEl.height;
+                pCtx.clearRect(0, 0, pw, ph);
+                pCtx.drawImage(srcCanvas, 0, 0, pw, ph);
+
+                // Overlay deterministic seed-based preview cues for active debris/wear categories
+                const pm = mgr.patchMix ?? 0.58;
+                if (surfacePreviewMode === 'albedo' && pm > 0.02) {
+                    const dt = mgr.debrisTypes || {};
+                    const seedBase = ((mgr.seed | 0) || 1337) & 0xffff;
+                    const prand = (n, salt) => {
+                        const v = Math.sin(n * 12.9898 + salt * 78.233 + seedBase * 0.137) * 43758.5453;
+                        return v - Math.floor(v);
+                    };
+                    pCtx.save();
+                    if (dt.wear !== false) {
+                        const wCount = Math.max(1, Math.round(pm * 4));
+                        for (let i = 0; i < wCount; i++) {
+                            const x = prand(i, 61) * pw;
+                            const y = prand(i, 62) * ph;
+                            const r = 8 + prand(i, 63) * 14;
+                            pCtx.fillStyle = prand(i, 64) < 0.65 ? 'rgba(95, 80, 62, 0.14)' : 'rgba(255, 252, 245, 0.16)';
+                            pCtx.beginPath();
+                            pCtx.ellipse(x, y, r, r * (0.55 + prand(i, 65) * 0.5), prand(i, 66) * Math.PI, 0, Math.PI * 2);
+                            pCtx.fill();
+                        }
+                    }
+                    if (dt.folds !== false) {
+                        const fCount = Math.max(1, Math.round(pm * 3));
+                        for (let i = 0; i < fCount; i++) {
+                            const x = prand(i, 51) * pw;
+                            const y = prand(i, 52) * ph;
+                            const a = prand(i, 53) * Math.PI * 2;
+                            const len = 14 + prand(i, 54) * 18;
+                            pCtx.strokeStyle = 'rgba(70, 60, 50, 0.24)';
+                            pCtx.lineWidth = 2.0;
+                            pCtx.beginPath();
+                            pCtx.moveTo(x - Math.cos(a) * len * 0.5, y - Math.sin(a) * len * 0.5);
+                            pCtx.lineTo(x + Math.cos(a) * len * 0.5, y + Math.sin(a) * len * 0.5);
+                            pCtx.stroke();
+                        }
+                    }
+                    if (dt.cracks !== false) {
+                        const cCount = Math.max(1, Math.round(pm * 4));
+                        pCtx.strokeStyle = 'rgba(42, 34, 28, 0.42)';
+                        pCtx.lineWidth = 0.85;
+                        for (let i = 0; i < cCount; i++) {
+                            const x = prand(i, 41) * pw;
+                            const y = prand(i, 42) * ph;
+                            const a = prand(i, 43) * Math.PI * 2;
+                            const len = 8 + prand(i, 44) * 12;
+                            pCtx.beginPath();
+                            pCtx.moveTo(x, y);
+                            pCtx.lineTo(x + Math.cos(a) * len * 0.5 + (prand(i, 45) - 0.5) * 3, y + Math.sin(a) * len * 0.5);
+                            pCtx.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len);
+                            pCtx.stroke();
+                        }
+                    }
+                    if (dt.fibers !== false) {
+                        const fbCount = Math.max(2, Math.round(pm * 7));
+                        pCtx.lineWidth = 0.8;
+                        for (let i = 0; i < fbCount; i++) {
+                            const x = prand(i, 31) * pw;
+                            const y = prand(i, 32) * ph;
+                            const a = prand(i, 33) * Math.PI * 2;
+                            const len = 5 + prand(i, 34) * 9;
+                            pCtx.strokeStyle = prand(i, 35) < 0.6 ? 'rgba(68, 52, 40, 0.58)' : 'rgba(130, 108, 78, 0.55)';
+                            pCtx.beginPath();
+                            pCtx.moveTo(x, y);
+                            pCtx.quadraticCurveTo(
+                                x + Math.cos(a + 0.5) * len * 0.55,
+                                y + Math.sin(a + 0.5) * len * 0.55,
+                                x + Math.cos(a) * len,
+                                y + Math.sin(a) * len
+                            );
+                            pCtx.stroke();
+                        }
+                    }
+                    if (dt.woodChips !== false) {
+                        const chCount = Math.max(2, Math.round(pm * 8));
+                        for (let i = 0; i < chCount; i++) {
+                            const x = prand(i, 21) * pw;
+                            const y = prand(i, 22) * ph;
+                            const a = prand(i, 23) * Math.PI;
+                            const rx = 1.6 + prand(i, 24) * 2.4;
+                            const ry = 0.8 + prand(i, 25) * 1.1;
+                            pCtx.fillStyle = prand(i, 26) < 0.5 ? 'rgba(168, 108, 54, 0.78)' : 'rgba(116, 72, 36, 0.78)';
+                            pCtx.beginPath();
+                            pCtx.ellipse(x, y, rx, ry, a, 0, Math.PI * 2);
+                            pCtx.fill();
+                        }
+                    }
+                    if (dt.specks !== false) {
+                        const spCount = Math.max(4, Math.round(pm * 24));
+                        for (let i = 0; i < spCount; i++) {
+                            const x = prand(i, 11) * pw;
+                            const y = prand(i, 12) * ph;
+                            const r = 0.7 + prand(i, 13) * 1.1;
+                            pCtx.fillStyle = prand(i, 14) < 0.78 ? 'rgba(46, 40, 36, 0.68)' : 'rgba(84, 114, 138, 0.62)';
+                            pCtx.beginPath();
+                            pCtx.arc(x, y, r, 0, Math.PI * 2);
+                            pCtx.fill();
+                        }
+                    }
+                    pCtx.restore();
+                }
             }
         }
     };
@@ -809,6 +976,60 @@ export function setupUI(app) {
             app.engine.refreshGrid();
         };
         surfaceBiomeEl.onchange = () => queueSurfaceSettingsSave();
+    }
+
+    if (surfacePatchEl) {
+        surfacePatchEl.oninput = (e) => {
+            const mgr = app.engine?.surfaceManager;
+            if (!mgr) return;
+            const pct = parseInt(e.target.value, 10) || 0;
+            mgr.patchMix = pct / 100;
+            const vEl = document.getElementById('surface-patches-val');
+            if (vEl) vEl.innerText = `${pct}%`;
+            app.syncSurfaceUI();
+            app.engine.refreshGrid();
+        };
+        surfacePatchEl.onchange = () => queueSurfaceSettingsSave();
+    }
+
+    if (surfaceDebrisToggleBtn) {
+        surfaceDebrisToggleBtn.onclick = () => {
+            surfaceDebrisMenuOpen = !surfaceDebrisMenuOpen;
+            syncSurfaceDebrisDropdownUI(app.engine?.surfaceManager);
+        };
+    }
+
+    const applyAllDebrisTypes = (enabled) => {
+        const mgr = app.engine?.surfaceManager;
+        if (!mgr) return;
+        if (!mgr.debrisTypes) mgr.debrisTypes = {};
+        for (let i = 0; i < surfaceDebrisChecks.length; i++) {
+            const k = surfaceDebrisChecks[i].dataset.debrisKey;
+            if (k) mgr.debrisTypes[k] = enabled;
+        }
+        app.syncSurfaceUI();
+        app.engine.refreshGrid();
+        queueSurfaceSettingsSave();
+    };
+
+    if (surfaceDebrisAllBtn) {
+        surfaceDebrisAllBtn.onclick = () => applyAllDebrisTypes(true);
+    }
+    if (surfaceDebrisNoneBtn) {
+        surfaceDebrisNoneBtn.onclick = () => applyAllDebrisTypes(false);
+    }
+    for (let i = 0; i < surfaceDebrisChecks.length; i++) {
+        surfaceDebrisChecks[i].onchange = (e) => {
+            const mgr = app.engine?.surfaceManager;
+            if (!mgr) return;
+            const key = e.target.dataset.debrisKey;
+            if (!key) return;
+            if (!mgr.debrisTypes) mgr.debrisTypes = {};
+            mgr.debrisTypes[key] = !!e.target.checked;
+            app.syncSurfaceUI();
+            app.engine.refreshGrid();
+            queueSurfaceSettingsSave();
+        };
     }
 
     if (surfaceSlipEl) {
@@ -1426,7 +1647,8 @@ export function setupUI(app) {
                 // Sync current active brush size with the touch slider when opened
                 const activeSizeSlider = document.getElementById('touch-brush-size');
                 if (activeSizeSlider && app.activeTool) {
-                    const currentSize = app.brushSettings[app.activeTool].size;
+                    const tipCfg = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
+                    const currentSize = (tipCfg && tipCfg.size !== undefined) ? tipCfg.size : app.brushSettings[app.activeTool].size;
                     activeSizeSlider.value = app._mapSizeToSlider(currentSize);
                     const touchSizeValDisplay = document.getElementById('touch-size-val');
                     if (touchSizeValDisplay) touchSizeValDisplay.innerText = currentSize;
@@ -2177,6 +2399,105 @@ export function setupUI(app) {
     bindAdvFluidSlider('adv-fluid-bleed', 'adv-fluid-bleed-val', 'fluidBleed', '%');
     bindAdvFluidSlider('adv-fluid-tip-hardness', 'adv-fluid-tip-hardness-val', 'fluidTipHardness', '%');
     bindAdvFluidSlider('adv-fluid-pressure-flow', 'adv-fluid-pressure-flow-val', 'fluidPressureFlow', '%');
+
+    // Oil Paint 5-Subtool Switcher & Controls
+    ['fluid', 'oil', 'spatula', 'blender', 'scraper'].forEach((mode) => {
+        const btn = document.getElementById(`btn-fluid-mode-${mode}`);
+        if (btn) {
+            btn.onclick = () => {
+                if (app.setFluidMode) {
+                    app.setFluidMode(mode);
+                } else {
+                    updateOilSubtoolUI(mode, app.engine);
+                }
+            };
+        }
+    });
+
+    const syncOilLive = (refreshPreview = false) => {
+        if (app.getCurrentTipSettings) {
+            const ts = app.getCurrentTipSettings();
+            if (ts) syncOilSettingsFromTip(ts);
+        }
+        if (refreshPreview) {
+            renderOilBristlePreview(app.engine);
+        }
+    };
+
+    const bindOilSlider = (inputId, valId, settingKey, unit = '%', refreshPreview = false, formatSignedInBlender = false) => {
+        const el = document.getElementById(inputId);
+        if (!el) return;
+        el.oninput = (e) => {
+            const val = parseFloat(e.target.value);
+            const isBlender = oilSettings.mode === 'blender';
+            const valEl = document.getElementById(valId);
+            if (valEl) {
+                const r = Math.round(val);
+                if (isBlender && formatSignedInBlender) {
+                    valEl.innerText = `${r > 0 ? '+' : ''}${r}${unit}`;
+                } else {
+                    valEl.innerText = `${r}${unit}`;
+                }
+            }
+            app.updateActiveSetting(settingKey, val);
+            syncOilLive(refreshPreview);
+        };
+    };
+
+    bindOilSlider('slider-oil-load', 'val-oil-load', 'oilLoadSpan', 'px', false);
+    bindOilSlider('slider-oil-impasto', 'val-oil-impasto', 'oilImpasto', '%', false, true);
+    bindOilSlider('slider-oil-viscosity', 'val-oil-viscosity', 'oilViscosity', '%', false);
+    bindOilSlider('slider-oil-pickup', 'val-oil-pickup', 'oilPickup', '%', false);
+    bindOilSlider('slider-oil-clumps', 'val-oil-clumps', 'oilClumps', '', true);
+    bindOilSlider('slider-oil-clump-size', 'val-oil-clump-size', 'oilClumpSize', '%', true);
+    bindOilSlider('slider-oil-pressure-crush', 'val-oil-pressure-crush', 'oilPressureCrush', '%', false);
+    bindOilSlider('slider-oil-gloss', 'val-oil-gloss', 'oilGloss', '%', false);
+    bindOilSlider('slider-oil-furrow', 'val-oil-furrow', 'oilFurrowDepth', '%', false);
+    bindOilSlider('slider-oil-hair-contrast', 'val-oil-hair-contrast', 'oilHairContrast', '%', false);
+    bindOilSlider('slider-oil-tip-hardness', 'val-oil-tip-hardness', 'oilTipHardness', '%', true);
+    bindOilSlider('slider-oil-tip-angle', 'val-oil-tip-angle', 'oilTipAngle', '°', true);
+    bindOilSlider('slider-oil-height-shield', 'val-oil-height-shield', 'fluidHeightShield', '%', false);
+
+    const bindOilCheck = (inputId, settingKey) => {
+        const el = document.getElementById(inputId);
+        if (!el) return;
+        el.onchange = (e) => {
+            const checked = !!e.target.checked;
+            app.updateActiveSetting(settingKey, checked);
+            syncOilLive(false);
+        };
+    };
+
+    bindOilCheck('chk-oil-stack', 'oilStackHeight');
+    bindOilCheck('chk-oil-follow-stroke', 'oilFollowStroke');
+    bindOilCheck('chk-oil-deplete', 'oilDeplete');
+    bindOilCheck('chk-oil-shading', 'fluidShading');
+
+    const chkOilPhysicalMix = document.getElementById('chk-oil-physical-mix');
+    if (chkOilPhysicalMix) {
+        chkOilPhysicalMix.onchange = (e) => toggleCanvasPhysicalMix(!!e.target.checked);
+    }
+
+    const btnOilAutoReload = document.getElementById('btn-oil-auto-reload');
+    if (btnOilAutoReload) {
+        btnOilAutoReload.onclick = () => {
+            const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
+            const nextVal = !(ts && ts.oilAutoReload !== undefined ? !!ts.oilAutoReload : true);
+            app.updateActiveSetting('oilAutoReload', nextVal);
+            syncOilLive(false);
+            btnOilAutoReload.classList.toggle('active-btn', nextVal);
+            btnOilAutoReload.innerText = nextVal ? 'AUTO LOAD' : 'MANUAL LOAD';
+            app._status(nextVal ? 'OIL BRUSH: AUTO LOAD' : 'OIL BRUSH: MANUAL LOAD');
+        };
+    }
+
+    const btnOilReload = document.getElementById('btn-oil-reload');
+    if (btnOilReload) {
+        btnOilReload.onclick = () => {
+            if (app.engine) reloadOilBrush(app.engine);
+            app._status('OIL BRUSH CLEANED & RELOADED');
+        };
+    }
 
     const wireSaveTipBtn = (btnId, defaultLabel) => {
         const btn = document.getElementById(btnId);
