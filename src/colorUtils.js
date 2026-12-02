@@ -822,7 +822,7 @@ export function getContrastTextColor(hex) {
 
 export function isCanvasEmpty(canvas) {
     if (!canvas || canvas.width === 0 || canvas.height === 0) return true;
-    const ctx = canvas.getContext('2d', { alpha: true });
+    const ctx = canvas.getContext('2d', { alpha: true, willReadFrequently: true });
     const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const u32 = new Uint32Array(imageData.data.buffer);
     if (wasmCore && wasmCore.ready) {
@@ -1041,14 +1041,14 @@ vec3 mixPaintCol(vec3 colA, vec3 colB, float t, int phys) {
 vec4 mixPremulPaint(vec4 pA, vec4 pB, float t, int phys) {
   if (phys == 0) return mix(pA, pB, t);
   float outA = mix(pA.a, pB.a, t);
-  if (outA <= 0.002) return vec4(0.0);
-  if (pA.a <= 0.002) return pB * t;
-  if (pB.a <= 0.002) return pA * (1.0 - t);
+  if (outA <= 0.0035) return vec4(0.0);
+  if (pA.a <= 0.0035) return pB * t;
+  if (pB.a <= 0.0035) return pA * (1.0 - t);
   float wB = clamp((pB.a * t) / outA, 0.0, 1.0);
   vec3 rawA = clamp(pA.rgb / pA.a, 0.0, 1.0);
   vec3 rawB = clamp(pB.rgb / pB.a, 0.0, 1.0);
-  vec3 cA = mix(rawB, rawA, smoothstep(0.004, 0.025, pA.a));
-  vec3 cB = mix(rawA, rawB, smoothstep(0.004, 0.025, pB.a));
+  vec3 cA = mix(rawB, rawA, smoothstep(0.008, 0.035, pA.a));
+  vec3 cB = mix(rawA, rawB, smoothstep(0.008, 0.035, pB.a));
   vec3 cMix = mixPaintCol(cA, cB, wB, 1);
   return vec4(clamp(cMix * outA, 0.0, outA), outA);
 }

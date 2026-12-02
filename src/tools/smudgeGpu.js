@@ -205,9 +205,11 @@ void main() {
   vec4 nextSim = sim;
 
   if (u_alphaLock == 1) {
-    if (sim.a > 0.002 && carried.a > 0.002) {
-      vec3 dCol = sim.rgb / sim.a;
-      vec3 bCol = carried.rgb / carried.a;
+    if (sim.a > 0.003 && carried.a > 0.003) {
+      vec3 rawD = clamp(sim.rgb / sim.a, 0.0, 1.0);
+      vec3 rawB = clamp(carried.rgb / carried.a, 0.0, 1.0);
+      vec3 dCol = mix(rawB, rawD, smoothstep(0.008, 0.035, sim.a));
+      vec3 bCol = mix(rawD, rawB, smoothstep(0.008, 0.035, carried.a));
       vec3 mixCol = clamp(mixPaintCol(dCol, bCol, w, u_physicalMix), 0.0, 1.0);
       nextSim = vec4(mixCol * sim.a, sim.a);
     }
@@ -251,16 +253,19 @@ void main() {
   vec4 res = mixPremulPaint(orig, sim, c, u_physicalMix);
 
   if (u_alphaLock == 1) {
-    if (orig.a <= 0.001) {
+    if (orig.a <= 0.003) {
       res = vec4(0.0);
     } else {
-      float ratio = (res.a > 0.001) ? (orig.a / res.a) : 0.0;
-      res = vec4(clamp(res.rgb * ratio, 0.0, orig.a), orig.a);
+      vec3 rawRes = res.a > 0.003 ? clamp(res.rgb / res.a, 0.0, 1.0) : clamp(orig.rgb / orig.a, 0.0, 1.0);
+      vec3 safeOrig = clamp(orig.rgb / orig.a, 0.0, 1.0);
+      vec3 finalRgb = mix(safeOrig, rawRes, smoothstep(0.008, 0.035, res.a));
+      res = vec4(clamp(finalRgb * orig.a, 0.0, orig.a), orig.a);
     }
   }
 
   res = clamp(res, 0.0, 1.0);
-  res.rgb = min(res.rgb, vec3(res.a));
+  if (res.a <= 0.0035) res = vec4(0.0);
+  else res.rgb = min(res.rgb, vec3(res.a));
   outColor = res;
 }
 `;
@@ -273,7 +278,7 @@ uniform sampler2D u_tex;
 out vec4 outRgba;
 void main() {
   vec4 p = texture(u_tex, v_uv);
-  if (p.a <= 0.002) {
+  if (p.a <= 0.0035) {
     outRgba = vec4(0.0);
   } else {
     outRgba = vec4(clamp(p.rgb / p.a, 0.0, 1.0), p.a);
@@ -433,16 +438,16 @@ export class GpuSmudgeSolver {
     this.isFloat = useFloat;
     this.workSimA = testSim;
     this.workSimB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
-    this.workOrig = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
+    this.workOrig = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
     this.workCovA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
     this.workCovB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
-    this.workOut = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
+    this.workOut = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
 
     this.bufA = this._makeTexFBO(this.bufRes, this.bufRes, useFloat, true);
     this.bufB = this._makeTexFBO(this.bufRes, this.bufRes, useFloat, true);
 
     // Scratch FBOs for endStroke 256x256 tile commit + GPU chunk texture attach
-    this.tileCommitPre = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, true);
+    this.tileCommitPre = this._makeTexFBO(TILE_SIZE, TILE_SIZE, useFloat, true);
     this.tileCommitStraight = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, true);
     this.chunkBlitFbo = gl.createFramebuffer();
 
@@ -712,7 +717,7 @@ export class GpuSmudgeSolver {
   }
 
   _allocTileGpu() {
-    const orig = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, false);
+    const orig = this._makeTexFBO(TILE_SIZE, TILE_SIZE, this.isFloat, false);
     const sim = this._makeTexFBO(TILE_SIZE, TILE_SIZE, this.isFloat, false);
     const cov = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, false);
     if (!orig || !sim || !cov) {

@@ -356,21 +356,21 @@ class App {
         fluidBleed: 50,
         fluidTipHardness: 50,
         fluidPressureFlow: 35,
-        oilClumps: 22,
+        oilClumps: valid === 'blender' ? 24 : 22,
         oilClumpSize: 100,
         oilLoadSpan: 750,
         oilAutoReload: true,
         oilDeplete: true,
         oilImpasto: valid === 'blender' ? 0 : 75,
-        oilViscosity: valid === 'blender' ? 55 : 70,
+        oilViscosity: valid === 'blender' ? 65 : 70,
         oilPickup: valid === 'blender' ? 75 : 55,
-        oilPressureCrush: valid === 'spatula' ? 85 : (valid === 'blender' ? 50 : 65),
-        oilGloss: valid === 'scraper' ? 0 : (valid === 'blender' ? 70 : 85),
-        oilFurrowDepth: valid === 'blender' ? 35 : 42,
-        oilHairContrast: valid === 'blender' ? 40 : 48,
-        oilTipHardness: 75,
+        oilPressureCrush: valid === 'spatula' ? 85 : (valid === 'blender' ? 60 : 65),
+        oilGloss: valid === 'scraper' ? 0 : (valid === 'blender' ? 45 : 85),
+        oilFurrowDepth: valid === 'blender' ? 55 : 42,
+        oilHairContrast: valid === 'blender' ? 55 : 48,
+        oilTipHardness: valid === 'blender' ? 55 : 75,
         oilTipAngle: 0,
-        oilFollowStroke: true,
+        oilFollowStroke: valid !== 'blender',
         oilStackHeight: true
     };
   }
@@ -590,6 +590,7 @@ class App {
             sumiQuality: 3,
             sumiPauseWhilePainting: false,
             tip: null,
+            tips: {},
             spacing: 0.05,
             pressureEnabled: true,
             pressureInfluence: 1.0,
@@ -2023,6 +2024,7 @@ class App {
                     if (legacySumi.activeGeneratedIndex !== undefined) dryCfg.activeGeneratedIndex = legacySumi.activeGeneratedIndex;
                 }
                 if (legacySumi.tips && typeof legacySumi.tips === 'object') {
+                    if (!dryCfg.tips || typeof dryCfg.tips !== 'object') dryCfg.tips = {};
                     Object.keys(legacySumi.tips).forEach((tid) => {
                         const tp = legacySumi.tips[tid];
                         if (!tp || typeof tp !== 'object') return;
@@ -3482,27 +3484,27 @@ class App {
         } else {
             syncFluidUiSlider('slider-oil-impasto', 'val-oil-impasto', 'oilImpasto', 75);
         }
-        syncFluidUiSlider('slider-oil-viscosity', 'val-oil-viscosity', 'oilViscosity', isBlenderMode ? 55 : 70);
+        syncFluidUiSlider('slider-oil-viscosity', 'val-oil-viscosity', 'oilViscosity', isBlenderMode ? 65 : 70);
         syncFluidUiSlider('slider-oil-pickup', 'val-oil-pickup', 'oilPickup', isBlenderMode ? 75 : 55);
-        syncFluidUiSlider('slider-oil-clumps', 'val-oil-clumps', 'oilClumps', 22, '');
+        syncFluidUiSlider('slider-oil-clumps', 'val-oil-clumps', 'oilClumps', isBlenderMode ? 24 : 22, '');
         syncFluidUiSlider('slider-oil-clump-size', 'val-oil-clump-size', 'oilClumpSize', 100);
         syncFluidUiSlider(
             'slider-oil-pressure-crush',
             'val-oil-pressure-crush',
             'oilPressureCrush',
-            isBlenderMode ? 50 : (isKnifeMode ? 85 : 65)
+            isBlenderMode ? 60 : (isKnifeMode ? 85 : 65)
         );
-        syncFluidUiSlider('slider-oil-gloss', 'val-oil-gloss', 'oilGloss', isScraperMode ? 0 : (isBlenderMode ? 70 : 85));
-        syncFluidUiSlider('slider-oil-furrow', 'val-oil-furrow', 'oilFurrowDepth', isBlenderMode ? 35 : 42);
-        syncFluidUiSlider('slider-oil-hair-contrast', 'val-oil-hair-contrast', 'oilHairContrast', isBlenderMode ? 40 : 48);
-        syncFluidUiSlider('slider-oil-tip-hardness', 'val-oil-tip-hardness', 'oilTipHardness', 75);
+        syncFluidUiSlider('slider-oil-gloss', 'val-oil-gloss', 'oilGloss', isScraperMode ? 0 : (isBlenderMode ? 45 : 85));
+        syncFluidUiSlider('slider-oil-furrow', 'val-oil-furrow', 'oilFurrowDepth', isBlenderMode ? 55 : 42);
+        syncFluidUiSlider('slider-oil-hair-contrast', 'val-oil-hair-contrast', 'oilHairContrast', isBlenderMode ? 55 : 48);
+        syncFluidUiSlider('slider-oil-tip-hardness', 'val-oil-tip-hardness', 'oilTipHardness', isBlenderMode ? 55 : 75);
         syncFluidUiSlider('slider-oil-tip-angle', 'val-oil-tip-angle', 'oilTipAngle', 0, '°');
         syncFluidUiSlider('slider-oil-height-shield', 'val-oil-height-shield', 'fluidHeightShield', 65);
 
         const chkOilStack = el('chk-oil-stack');
         if (chkOilStack) chkOilStack.checked = getVal('oilStackHeight', true);
         const chkOilFollow = el('chk-oil-follow-stroke');
-        if (chkOilFollow) chkOilFollow.checked = getVal('oilFollowStroke', true);
+        if (chkOilFollow) chkOilFollow.checked = getVal('oilFollowStroke', !isBlenderMode);
         const chkOilShading = el('chk-oil-shading');
         if (chkOilShading) chkOilShading.checked = getVal('fluidShading', true);
         const chkOilPhys = el('chk-oil-physical-mix');
@@ -3513,7 +3515,11 @@ class App {
         if (btnOilAutoReload) {
             const autoLoad = getVal('oilAutoReload', true);
             btnOilAutoReload.classList.toggle('active-btn', !!autoLoad);
-            btnOilAutoReload.innerText = autoLoad ? 'AUTO LOAD' : 'MANUAL LOAD';
+            btnOilAutoReload.innerText = isBlenderMode
+                ? (autoLoad ? 'AUTO WRING' : 'HOLD PAINT')
+                : (isKnifeMode
+                    ? (autoLoad ? 'AUTO CLEAN' : 'HOLD PAINT')
+                    : (autoLoad ? 'AUTO LOAD' : 'MANUAL LOAD'));
         }
         updateOilSubtoolUI(activeFluidMode, this.engine);
     }
@@ -3724,21 +3730,21 @@ class App {
             fluidTipHardness: settings.fluidTipHardness ?? 50,
             fluidPressureFlow: settings.fluidPressureFlow ?? 35,
             fluidMode: isFluidTool ? activeFluidMode : (settings.fluidMode ?? 'fluid'),
-            oilClumps: settings.oilClumps ?? 22,
+            oilClumps: settings.oilClumps ?? (activeFluidMode === 'blender' ? 24 : 22),
             oilClumpSize: settings.oilClumpSize ?? 100,
             oilLoadSpan: settings.oilLoadSpan ?? 750,
             oilAutoReload: settings.oilAutoReload ?? true,
             oilDeplete: settings.oilDeplete ?? true,
             oilImpasto: settings.oilImpasto ?? (activeFluidMode === 'blender' ? 0 : 75),
-            oilViscosity: settings.oilViscosity ?? (activeFluidMode === 'blender' ? 55 : 70),
+            oilViscosity: settings.oilViscosity ?? (activeFluidMode === 'blender' ? 65 : 70),
             oilPickup: settings.oilPickup ?? (activeFluidMode === 'blender' ? 75 : 55),
-            oilPressureCrush: settings.oilPressureCrush ?? (activeFluidMode === 'spatula' ? 85 : (activeFluidMode === 'blender' ? 50 : 65)),
-            oilGloss: settings.oilGloss ?? (activeFluidMode === 'scraper' ? 0 : (activeFluidMode === 'blender' ? 70 : 85)),
-            oilFurrowDepth: settings.oilFurrowDepth ?? (activeFluidMode === 'blender' ? 35 : 42),
-            oilHairContrast: settings.oilHairContrast ?? (activeFluidMode === 'blender' ? 40 : 48),
-            oilTipHardness: settings.oilTipHardness ?? 75,
+            oilPressureCrush: settings.oilPressureCrush ?? (activeFluidMode === 'spatula' ? 85 : (activeFluidMode === 'blender' ? 60 : 65)),
+            oilGloss: settings.oilGloss ?? (activeFluidMode === 'scraper' ? 0 : (activeFluidMode === 'blender' ? 45 : 85)),
+            oilFurrowDepth: settings.oilFurrowDepth ?? (activeFluidMode === 'blender' ? 55 : 42),
+            oilHairContrast: settings.oilHairContrast ?? (activeFluidMode === 'blender' ? 55 : 48),
+            oilTipHardness: settings.oilTipHardness ?? (activeFluidMode === 'blender' ? 55 : 75),
             oilTipAngle: settings.oilTipAngle ?? 0,
-            oilFollowStroke: settings.oilFollowStroke ?? true,
+            oilFollowStroke: settings.oilFollowStroke ?? (activeFluidMode !== 'blender'),
             oilStackHeight: settings.oilStackHeight ?? true,
             sumiMode: settings.sumiMode ?? 'draw',
             sumiInk: settings.sumiInk ?? 78,
@@ -3867,7 +3873,7 @@ class App {
       fluid: 'CLASSIC FLUID PAINT',
       oil: 'OIL PAINT (BINGHAM IMPASTO)',
       spatula: 'OIL SPATULA KNIFE',
-      blender: 'OIL WET BLENDER',
+      blender: 'SPONGE BLENDER',
       scraper: 'OIL PAINT SCRAPER'
     };
     this._status(statusLabels[valid] || 'OIL PAINT');

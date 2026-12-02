@@ -1546,7 +1546,7 @@ export class GpuLiquifySolver {
         const pbo = gl.createBuffer();
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, maxBytes, gl.STREAM_READ);
-        this._pboRing.push({ pbo, inUse: false });
+        this._pboRing.push({ pbo, inUse: false, _needsRecreate: false });
       }
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     }
@@ -1651,8 +1651,17 @@ export class GpuLiquifySolver {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       slot.inUse = true;
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+      if (slot._needsRecreate || !slot.pbo) {
+        if (slot.pbo) gl.deleteBuffer(slot.pbo);
+        slot.pbo = gl.createBuffer();
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, COMMIT_TILE * COMMIT_TILE * 4, gl.STREAM_READ);
+        slot._needsRecreate = false;
+      } else {
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+      }
       gl.readPixels(0, 0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       this._inFlightPBOs.push({ slot, sync, tile });
       dispatched++;
@@ -1702,6 +1711,8 @@ export class GpuLiquifySolver {
         boundPbo = true;
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, u8, 0, byteLen);
         this._writeTileToCanvas2D(tile, imgData);
+      } else {
+        head.slot._needsRecreate = true;
       }
       head.slot.inUse = false;
 
@@ -1759,6 +1770,8 @@ export class GpuLiquifySolver {
           boundPbo = true;
           gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, u8, 0, byteLen);
           this._writeTileToCanvas2D(tile, imgData);
+        } else {
+          item.slot._needsRecreate = true;
         }
         item.slot.inUse = false;
       }
@@ -1808,6 +1821,9 @@ export class GpuLiquifySolver {
       }
     }
     for (let i = 0; i < this._pboRing.length; i++) {
+      if (this._pboRing[i].inUse) {
+        this._pboRing[i]._needsRecreate = true;
+      }
       this._pboRing[i].inUse = false;
     }
     this._inFlightPBOs.length = 0;

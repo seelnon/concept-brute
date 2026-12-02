@@ -2514,11 +2514,23 @@ export function setupUI(app) {
         btnOilAutoReload.onclick = () => {
             const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
             const nextVal = !(ts && ts.oilAutoReload !== undefined ? !!ts.oilAutoReload : true);
+            const isBlender = oilSettings.mode === 'blender';
+            const isSpatula = oilSettings.mode === 'spatula';
             app.updateActiveSetting('oilAutoReload', nextVal);
             syncOilLive(false);
             btnOilAutoReload.classList.toggle('active-btn', nextVal);
-            btnOilAutoReload.innerText = nextVal ? 'AUTO LOAD' : 'MANUAL LOAD';
-            app._status(nextVal ? 'OIL BRUSH: AUTO LOAD' : 'OIL BRUSH: MANUAL LOAD');
+            btnOilAutoReload.innerText = isBlender
+                ? (nextVal ? 'AUTO WRING' : 'HOLD PAINT')
+                : (isSpatula
+                    ? (nextVal ? 'AUTO CLEAN' : 'HOLD PAINT')
+                    : (nextVal ? 'AUTO LOAD' : 'MANUAL LOAD'));
+            app._status(
+                isBlender
+                    ? (nextVal ? 'SPONGE: AUTO WRING' : 'SPONGE: HOLD PAINT')
+                    : (isSpatula
+                        ? (nextVal ? 'SPATULA: AUTO CLEAN' : 'SPATULA: HOLD PAINT')
+                        : (nextVal ? 'OIL BRUSH: AUTO LOAD' : 'OIL BRUSH: MANUAL LOAD'))
+            );
         };
     }
 
@@ -2526,7 +2538,11 @@ export function setupUI(app) {
     if (btnOilReload) {
         btnOilReload.onclick = () => {
             if (app.engine) reloadOilBrush(app.engine);
-            app._status('OIL BRUSH CLEANED & RELOADED');
+            app._status(
+                oilSettings.mode === 'blender'
+                    ? 'SPONGE CLEANED & WRUNG OUT'
+                    : (oilSettings.mode === 'spatula' ? 'SPATULA BLADE CLEANED' : 'OIL BRUSH CLEANED & RELOADED')
+            );
         };
     }
 

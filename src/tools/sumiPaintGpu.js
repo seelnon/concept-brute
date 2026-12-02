@@ -2467,7 +2467,7 @@ export class GpuSumiSolver {
         const pbo = gl.createBuffer();
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, maxSyncBytes, gl.STREAM_READ);
-        this._syncPboRing.push({ pbo, inUse: false });
+        this._syncPboRing.push({ pbo, inUse: false, _needsRecreate: false, byteLen: maxSyncBytes });
       }
     }
     if (this._packPboRing.length === 0) {
@@ -2479,7 +2479,7 @@ export class GpuSumiSolver {
         const pboBase = gl.createBuffer();
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pboBase);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, maxPackBytes, gl.STREAM_READ);
-        this._packPboRing.push({ pboDry, pboBase, inUse: false });
+        this._packPboRing.push({ pboDry, pboBase, inUse: false, _needsRecreate: false, byteLen: maxPackBytes });
       }
     }
     if (this._probePboRing.length === 0) {
@@ -2487,10 +2487,43 @@ export class GpuSumiSolver {
         const pbo = gl.createBuffer();
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, 512, gl.STREAM_READ);
-        this._probePboRing.push({ pbo, inUse: false });
+        this._probePboRing.push({ pbo, inUse: false, _needsRecreate: false, byteLen: 512 });
       }
     }
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  }
+
+  _bindWritePboSlot(slot, fallbackBytes) {
+    const gl = this.gl;
+    if (slot._needsRecreate || !slot.pbo) {
+      const byteLen = slot.byteLen || fallbackBytes;
+      if (slot.pbo) gl.deleteBuffer(slot.pbo);
+      slot.pbo = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, byteLen, gl.STREAM_READ);
+      slot.byteLen = byteLen;
+      slot._needsRecreate = false;
+    } else {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+    }
+  }
+
+  _bindWritePackSlot(slot, fallbackBytes) {
+    const gl = this.gl;
+    if (slot._needsRecreate || !slot.pboDry || !slot.pboBase) {
+      const byteLen = slot.byteLen || fallbackBytes;
+      if (slot.pboDry) gl.deleteBuffer(slot.pboDry);
+      if (slot.pboBase) gl.deleteBuffer(slot.pboBase);
+      slot.pboDry = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pboDry);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, byteLen, gl.STREAM_READ);
+      slot.pboBase = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pboBase);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, byteLen, gl.STREAM_READ);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      slot.byteLen = byteLen;
+      slot._needsRecreate = false;
+    }
   }
 
   _destroyResBuffers() {
@@ -3564,6 +3597,8 @@ export class GpuSumiSolver {
           job.snapRef.entry = this._buildPackEntryFromBytes(job, drySub, baseSub);
           job.snapRef._packJob = null;
         }
+      } else if (job.pboSlot) {
+        job.pboSlot._needsRecreate = true;
       }
       if (job.pboSlot) {
         job.pboSlot.inUse = false;
@@ -3595,6 +3630,7 @@ export class GpuSumiSolver {
         const tr = job.res;
         slot.inUse = true;
         job.pboSlot = slot;
+        this._bindWritePackSlot(slot, TILE_SIZE * TILE_SIZE * 4);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, job.pair.dry.fbo);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pboDry);
@@ -5921,6 +5957,8 @@ export class GpuSumiSolver {
         }
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         this._applyProbeResultBytes(engine, this._probeBuf, wb, job);
+      } else if (job.slot) {
+        job.slot._needsRecreate = true;
       }
 
       if (job.slot) {
@@ -5978,7 +6016,7 @@ export class GpuSumiSolver {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       slot.inUse = true;
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+      this._bindWritePboSlot(slot, 512);
       gl.readPixels(0, 0, 3, 3, gl.RGBA, gl.UNSIGNED_BYTE, 0);
 
       if (doWet) {
@@ -6473,7 +6511,10 @@ export class GpuSumiSolver {
       if (job.sync && validGl) {
         try { gl.deleteSync(job.sync); } catch (_) {}
       }
-      if (job.slot) job.slot.inUse = false;
+      if (job.slot) {
+        job.slot._needsRecreate = true;
+        job.slot.inUse = false;
+      }
     }
     this._inFlightSyncs.length = 0;
 
@@ -6482,7 +6523,10 @@ export class GpuSumiSolver {
       if (job.sync && validGl) {
         try { gl.deleteSync(job.sync); } catch (_) {}
       }
-      if (job.slot) job.slot.inUse = false;
+      if (job.slot) {
+        job.slot._needsRecreate = true;
+        job.slot.inUse = false;
+      }
     }
     this._inFlightProbes.length = 0;
 
@@ -6491,7 +6535,10 @@ export class GpuSumiSolver {
       if (job.sync && validGl) {
         try { gl.deleteSync(job.sync); } catch (_) {}
       }
-      if (job.pboSlot) job.pboSlot.inUse = false;
+      if (job.pboSlot) {
+        job.pboSlot._needsRecreate = true;
+        job.pboSlot.inUse = false;
+      }
       if (job.pair) this._releasePackTexPair(job.pair);
       if (job.snapRef) job.snapRef._packJob = null;
       job.resolved = true;
@@ -6517,7 +6564,10 @@ export class GpuSumiSolver {
         job.entry._pendingBackupJob = null;
         job.entry = null;
       }
-      if (job.slot) job.slot.inUse = false;
+      if (job.slot) {
+        job.slot._needsRecreate = true;
+        job.slot.inUse = false;
+      }
       job.sync = null;
       job.resolved = true;
       job.cancelled = true;
@@ -6564,6 +6614,8 @@ export class GpuSumiSolver {
         boundPbo = true;
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, view, 0, byteLen);
         this._writeSyncBytesToChunks(engine, job, view);
+      } else if (job.slot) {
+        job.slot._needsRecreate = true;
       }
       if (job.slot) job.slot.inUse = false;
     }
@@ -6592,7 +6644,7 @@ export class GpuSumiSolver {
         const pbo = gl.createBuffer();
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, byteLen, gl.STREAM_READ);
-        this._chunkBackupPboRing.push({ pbo, inUse: false });
+        this._chunkBackupPboRing.push({ pbo, inUse: false, _needsRecreate: false, byteLen });
       }
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     }
@@ -6618,7 +6670,7 @@ export class GpuSumiSolver {
         const pbo = gl.createBuffer();
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, byteLen, gl.STREAM_READ);
-        this._largeBackupPboRing.push({ pbo, inUse: false });
+        this._largeBackupPboRing.push({ pbo, inUse: false, _needsRecreate: false, byteLen });
       }
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     }
@@ -6737,6 +6789,8 @@ export class GpuSumiSolver {
           if (!drainedMode) drainedMode = 'pbo_drain';
         }
         drainedBytes += job.byteLen;
+      } else if (job.slot) {
+        job.slot._needsRecreate = true;
       }
 
       if (job.entry) {
@@ -6813,6 +6867,8 @@ export class GpuSumiSolver {
       if (ctx) {
         ctx.putImageData(imgData, 0, 0);
       }
+    } else if (job.slot) {
+      job.slot._needsRecreate = true;
     }
 
     if (job.entry) {
@@ -6877,6 +6933,8 @@ export class GpuSumiSolver {
         if (ctx) {
           ctx.putImageData(imgData, 0, 0);
         }
+      } else if (job.slot) {
+        job.slot._needsRecreate = true;
       }
       if (job.entry) {
         job.entry._resolveSync = null;
@@ -7073,7 +7131,7 @@ export class GpuSumiSolver {
 
       if (slot) {
         slot.inUse = true;
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+        this._bindWritePboSlot(slot, byteLen);
         gl.readPixels(0, 0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, 0);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -7222,7 +7280,7 @@ export class GpuSumiSolver {
 
             if (slot) {
               slot.inUse = true;
-              gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+              this._bindWritePboSlot(slot, byteLen);
               gl.readPixels(0, 0, texW, texH, gl.RGBA, gl.UNSIGNED_BYTE, 0);
               gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
               const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -7351,7 +7409,7 @@ export class GpuSumiSolver {
 
       if (slot) {
         slot.inUse = true;
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+        this._bindWritePboSlot(slot, byteLen);
         gl.readPixels(0, 0, texW, texH, gl.RGBA, gl.UNSIGNED_BYTE, 0);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -7535,6 +7593,8 @@ export class GpuSumiSolver {
         boundPbo = true;
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, view, 0, byteLen);
         this._writeSyncBytesToChunks(engine, job, view);
+      } else if (job.slot) {
+        job.slot._needsRecreate = true;
       }
       if (job.slot) job.slot.inUse = false;
       done++;
@@ -7583,6 +7643,8 @@ export class GpuSumiSolver {
         boundPbo = true;
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, view, 0, byteLen);
         this._writeSyncBytesToChunks(engine, job, view);
+      } else if (job.slot) {
+        job.slot._needsRecreate = true;
       }
       if (job.slot) job.slot.inUse = false;
       done++;
@@ -7738,7 +7800,7 @@ export class GpuSumiSolver {
 
         slot.inUse = true;
         job.slot = slot;
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+        this._bindWritePboSlot(slot, TILE_SIZE * TILE_SIZE * 4);
         gl.readPixels(rx0, ry0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, 0);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         job.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);

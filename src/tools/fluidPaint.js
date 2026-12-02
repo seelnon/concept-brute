@@ -3,6 +3,7 @@ import { hexToRgb, rgbToHsl, hslToRgb, rgb255ToRyb01, ryb01ToRgb255, mixRgb255Ry
 import { GpuFluidSolver } from './fluidPaintGpu.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx } from './selection.js';
+import { FollowStrokeAngleTracker } from './followAngle.js';
 
 const _rybPatchTmp = new Float32Array(6);
 
@@ -944,8 +945,12 @@ export function startFluidPaintStroke(engine, worldPos) {
   const solver = getGpuFluidSolver(engine);
   const useGpu = !!(solver && solver.beginStroke(engine, worldPos, _tipRaw, _tipBump, _preparedTipVersionCounter));
 
+  const angleTracker = new FollowStrokeAngleTracker(0);
+  angleTracker.resetAt(worldPos.x, worldPos.y, 0);
+
   engine.activeFluidBrush = {
     useGpu,
+    angleTracker,
     dabHistory: [],
     lastDabDist: -999,
     streamers: [],
@@ -984,7 +989,7 @@ export function startFluidPaintStroke(engine, worldPos) {
 /**
  * Core Continuous Self-Feeding Tip-Guided Fluid Renderer
  */
-function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure, isTailFlush = false) {
+function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure, isTailFlush = false, isDab = false) {
   const rawDx = to.x - from.x;
   const rawDy = to.y - from.y;
   const dist = Math.hypot(rawDx, rawDy);
@@ -1030,7 +1035,16 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
   const strokeOpacity = Math.min(1.0, Math.max(0.01, opacity || 1.0));
 
   const curlFreq = 1.0 / Math.max(12.0, radius * 0.90);
-  const strokeFollowAngle = fluidSettings.followStroke ? Math.atan2(dirY, dirX) : 0.0;
+  let strokeFollowAngle = 0.0;
+  if (fluidSettings.followStroke) {
+    if (!fb.angleTracker) {
+      fb.angleTracker = new FollowStrokeAngleTracker(0);
+      fb.angleTracker.resetAt(from.x, from.y, 0);
+    }
+    strokeFollowAngle = isTailFlush
+      ? fb.angleTracker.angle
+      : fb.angleTracker.update(to.x, to.y, radius, isDab).angle;
+  }
   const tipOffsetAngle = ((fluidSettings.tipAngle ?? 0) * Math.PI) / 180.0;
   const rotAngle = (engine?.rotation || 0) + strokeFollowAngle + tipOffsetAngle + stepAngleJitter;
   const cosR = Math.cos(-rotAngle);
@@ -1930,6 +1944,7 @@ export function paintFluidOnChunks(engine, from, to, size, opacity, color, press
     fb.midPrev = { x: targetToX, y: targetToY };
     fb.lastPos = { x: targetToX, y: targetToY };
     fb.prevDir = null;
+    fb.angleTracker?.resetAt(targetToX, targetToY);
     return;
   }
 
@@ -1965,7 +1980,7 @@ export function endFluidPaintStroke(engine) {
       const dabAngle = Math.random() * Math.PI * 2;
       const dabDist = Math.max(0.8, Math.min(2.5, fb.radius * 0.06));
       const dabTo = { x: p.x + Math.cos(dabAngle) * dabDist, y: p.y + Math.sin(dabAngle) * dabDist };
-      runFluidStep(engine, fb, p, dabTo, fb.radius, op, fb.baseColor, pr, false);
+      runFluidStep(engine, fb, p, dabTo, fb.radius, op, fb.baseColor, pr, false, true);
     } else if (fb.p1 && fb.midPrev) {
       // Flush final half-segment smoothly to the exact pointerup coordinate
       runFluidStep(engine, fb, fb.midPrev, fb.p1, fb.radius, op, fb.baseColor, pr, false);

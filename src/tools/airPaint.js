@@ -3,6 +3,7 @@ import { hexToRgb, rgbToHsl, hslToRgb, mixRgb255Ryb } from '../colorUtils.js';
 import { GpuWatercolorSolver } from './airWatercolorGpu.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx } from './selection.js';
+import { FollowStrokeAngleTracker } from './followAngle.js';
 
 const _airMixTmp = new Float32Array(4);
 
@@ -874,10 +875,21 @@ function sampleCpuAirTip(u, v) {
   };
 }
 
-function computeAirTipAngle(engine, dirX, dirY, pointAngle = null) {
+function resolveAirFollowAngle(ab, targetX, targetY, radius, isDab = false) {
+  if (!airSettings.followStroke || !ab) return null;
+  if (!ab.angleTracker) {
+    ab.angleTracker = new FollowStrokeAngleTracker(0);
+    ab.angleTracker.resetAt(targetX, targetY, 0);
+  }
+  return ab.angleTracker.update(targetX, targetY, radius, isDab).angle;
+}
+
+function computeAirTipAngle(engine, dirX, dirY, pointAngle = null, followRadOverride = null) {
   const angleOffRad = ((airSettings.tipAngle || 0) * Math.PI) / 180.0;
   const baseRot = pointAngle !== null && pointAngle !== undefined ? pointAngle : (engine?.rotation || 0);
-  const followRad = airSettings.followStroke ? Math.atan2(dirY, dirX) : 0.0;
+  const followRad = airSettings.followStroke
+    ? (followRadOverride !== null && followRadOverride !== undefined ? followRadOverride : Math.atan2(dirY, dirX))
+    : 0.0;
   const angle = followRad + angleOffRad + baseRot;
   return {
     cosR: Math.cos(-angle),
@@ -1012,7 +1024,10 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
   const pushSpeed = Math.min(2.2, (dist / simStep) * 0.32) * jetScale;
   const curlSwirl = (0.28 + 0.95 * streamRatio) * (0.4 + 0.6 * wetnessRatio);
 
-  const dirAngle = computeAirTipAngle(engine, dirX, dirY, pointAngle);
+  const followRad = isSettleStep
+    ? (ab?.angleTracker ? ab.angleTracker.angle : null)
+    : resolveAirFollowAngle(ab, to.x, to.y, radius, isDab);
+  const dirAngle = computeAirTipAngle(engine, dirX, dirY, pointAngle, followRad);
   const rotCos = dirAngle.cosR;
   const rotSin = dirAngle.sinR;
   const invRadWorld = 1.0 / Math.max(1.0, radius);
@@ -2482,8 +2497,8 @@ function trackAirSimBounds(ab, minX, minY, maxX, maxY) {
   ab.simMaxY = Math.max(ab.simMaxY ?? -Infinity, maxY);
 }
 
-function buildTipInfo(engine, dirX, dirY, params, pointAngle = null, isDab = false, pressure = 1.0) {
-  const rot = computeAirTipAngle(engine, dirX, dirY, pointAngle);
+function buildTipInfo(engine, dirX, dirY, params, pointAngle = null, isDab = false, pressure = 1.0, followRadOverride = null) {
+  const rot = computeAirTipAngle(engine, dirX, dirY, pointAngle, followRadOverride);
   return {
     hasTip: _hasAirTip,
     cosR: rot.cosR,
@@ -2659,7 +2674,8 @@ function runGpuSmoothedBezier(engine, solver, ab, a, ctrl, b, radius, opacity, b
     const sL = Math.hypot(sDx, sDy);
     const dirX = sL > 0.0001 ? sDx / sL : (ab.prevDir ? ab.prevDir.x : 1.0);
     const dirY = sL > 0.0001 ? sDy / sL : (ab.prevDir ? ab.prevDir.y : 0.0);
-    const tipInfo = buildTipInfo(engine, dirX, dirY, params, pointAngle, isDab, pressure);
+    const followRad = resolveAirFollowAngle(ab, nextPt.x, nextPt.y, radius, isDab);
+    const tipInfo = buildTipInfo(engine, dirX, dirY, params, pointAngle, isDab, pressure, followRad);
     solver.injectSegment(engine, prevPt, nextPt, radius, baseColor, opacity, flowFactor, params, timeSec + i * 0.015, tipInfo);
     ab.prevDir = { x: dirX, y: dirY };
     prevPt = nextPt;
@@ -2690,8 +2706,12 @@ export function startAirPaintStroke(engine) {
   }
   const useGpu = !!(solver && solver.beginStroke(engine, startP, params.wetness));
 
+  const angleTracker = new FollowStrokeAngleTracker(0);
+  angleTracker.resetAt(startP.x, startP.y, 0);
+
   engine.activeAirBrush = {
     useGpu,
+    angleTracker,
     tiles: new Map(),
     streamers: [],
     p0: { x: startP.x, y: startP.y },
@@ -2754,6 +2774,7 @@ export function paintAirIncrementally(engine, j) {
     ab.midPrev = { x: p.x, y: p.y };
     ab.lastPos = { x: p.x, y: p.y };
     ab.prevDir = null;
+    ab.angleTracker?.resetAt(p.x, p.y);
     return;
   }
 
@@ -2775,7 +2796,8 @@ export function paintAirIncrementally(engine, j) {
         const dirX = sL > 0.0001 ? sDx / sL : (ab.prevDir ? ab.prevDir.x : 1.0);
         const dirY = sL > 0.0001 ? sDy / sL : (ab.prevDir ? ab.prevDir.y : 0.0);
         ab.prevDir = { x: dirX, y: dirY };
-        const tipInfo = buildTipInfo(engine, dirX, dirY, params, pointAngle, true, effPressure);
+        const followRad = resolveAirFollowAngle(ab, p.x, p.y, radius, true);
+        const tipInfo = buildTipInfo(engine, dirX, dirY, params, pointAngle, true, effPressure, followRad);
         const pad = Math.ceil(radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
         const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(ab, p.x, p.y, p.x, p.y, pad, params);
         trackAirSimBounds(ab, bMinX, bMinY, bMaxX, bMaxY);
@@ -2794,7 +2816,8 @@ export function paintAirIncrementally(engine, j) {
         const dirX = sL > 0.0001 ? sDx / sL : 1.0;
         const dirY = sL > 0.0001 ? sDy / sL : 0.0;
         ab.prevDir = { x: dirX, y: dirY };
-        const tipInfo = buildTipInfo(engine, dirX, dirY, params, pointAngle, false, effPressure);
+        const followRad = resolveAirFollowAngle(ab, mid.x, mid.y, radius, false);
+        const tipInfo = buildTipInfo(engine, dirX, dirY, params, pointAngle, false, effPressure, followRad);
         const pad = Math.ceil(radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
         const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(
           ab,
@@ -2868,7 +2891,8 @@ export function endAirPaintStroke(engine) {
       if (!ab.hasPainted) {
         const dirX = ab.prevDir ? ab.prevDir.x : 1.0;
         const dirY = ab.prevDir ? ab.prevDir.y : 0.0;
-        const tipInfo = buildTipInfo(engine, dirX, dirY, params, pAng, true, effPressure);
+        const followRad = resolveAirFollowAngle(ab, p.x, p.y, ab.radius, true);
+        const tipInfo = buildTipInfo(engine, dirX, dirY, params, pAng, true, effPressure, followRad);
         const pad = Math.ceil(ab.radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
         const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(ab, p.x, p.y, p.x, p.y, pad, params);
         trackAirSimBounds(ab, bMinX, bMinY, bMaxX, bMaxY);
@@ -2888,7 +2912,8 @@ export function endAirPaintStroke(engine) {
         const sL = Math.hypot(sDx, sDy);
         const dirX = sL > 0.0001 ? sDx / sL : (ab.prevDir ? ab.prevDir.x : 1.0);
         const dirY = sL > 0.0001 ? sDy / sL : (ab.prevDir ? ab.prevDir.y : 0.0);
-        const tipInfo = buildTipInfo(engine, dirX, dirY, params, pAng, false, effPressure);
+        const followRad = resolveAirFollowAngle(ab, ab.p1.x, ab.p1.y, ab.radius, false);
+        const tipInfo = buildTipInfo(engine, dirX, dirY, params, pAng, false, effPressure, followRad);
         const pad = Math.ceil(ab.radius * (1.12 + params.bloom * 0.35 + params.tipPour * 0.22)) + 16;
         const { bMinX, bMinY, bMaxX, bMaxY, segMaxY } = computeDripSimRange(
           ab,

@@ -14,21 +14,21 @@ const _smudgeMixTmp = new Float32Array(4);
 
 function mixPremul01Ryb(prA, pgA, pbA, aA, prB, pgB, pbB, aB, t, outArr, outOff) {
   const outA = aA + (aB - aA) * t;
-  if (outA <= 0.002) {
+  if (outA <= 0.0035) {
     outArr[outOff] = 0;
     outArr[outOff + 1] = 0;
     outArr[outOff + 2] = 0;
     outArr[outOff + 3] = 0;
     return;
   }
-  if (aA <= 0.002) {
+  if (aA <= 0.0035) {
     outArr[outOff] = prB * t;
     outArr[outOff + 1] = pgB * t;
     outArr[outOff + 2] = pbB * t;
     outArr[outOff + 3] = outA;
     return;
   }
-  if (aB <= 0.002) {
+  if (aB <= 0.0035) {
     const invT = 1.0 - t;
     outArr[outOff] = prA * invT;
     outArr[outOff + 1] = pgA * invT;
@@ -437,18 +437,18 @@ function writePatch(engine, boxX, boxY, boxW, boxH, alphaLock) {
       }
 
       if (alphaLock) {
-        if (oa <= 0.001) {
+        if (oa <= 0.003) {
           outPR = 0; outPG = 0; outPB = 0; outA = 0;
         } else {
-          const ratio = outA > 0.001 ? (oa / outA) : 0;
-          outPR *= ratio;
-          outPG *= ratio;
-          outPB *= ratio;
+          const ratio = outA > 0.003 ? (oa / outA) : 0;
+          outPR = Math.min(oa, Math.max(0, outPR * ratio));
+          outPG = Math.min(oa, Math.max(0, outPG * ratio));
+          outPB = Math.min(oa, Math.max(0, outPB * ratio));
           outA = oa;
         }
       }
 
-      if (outA <= 0.002) {
+      if (outA <= 0.0035) {
         dstPixels[di4] = 0;
         dstPixels[di4 + 1] = 0;
         dstPixels[di4 + 2] = 0;
@@ -785,29 +785,32 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
 
           if (alphaLock) {
             const dstA = _patchSim[si4 + 3];
-            if (dstA > 0.002 && bA > 0.002) {
+            if (dstA > 0.003 && bA > 0.006) {
               const sD = 255.0 / dstA;
               const sB = 255.0 / bA;
+              const bTrust = bA >= 0.035 ? 1.0 : Math.max(0.0, Math.min(1.0, (bA - 0.006) / 0.029));
+              const wEff = w * bTrust;
               if (physMix) {
                 mixRgb255Ryb(
                   _patchSim[si4] * sD, _patchSim[si4 + 1] * sD, _patchSim[si4 + 2] * sD,
                   bPR * sB, bPG * sB, bPB * sB,
-                  w, _smudgeMixTmp, 0
+                  wEff, _smudgeMixTmp, 0
                 );
                 const scaleD = dstA / 255.0;
                 _patchSim[si4] = _smudgeMixTmp[0] * scaleD;
                 _patchSim[si4 + 1] = _smudgeMixTmp[1] * scaleD;
                 _patchSim[si4 + 2] = _smudgeMixTmp[2] * scaleD;
               } else {
+                const invWEff = 1.0 - wEff;
                 const dr = _patchSim[si4] / dstA;
                 const dg = _patchSim[si4 + 1] / dstA;
                 const db = _patchSim[si4 + 2] / dstA;
                 const br = bPR / bA;
                 const bg = bPG / bA;
                 const bb = bPB / bA;
-                _patchSim[si4] = (dr * invW + br * w) * dstA;
-                _patchSim[si4 + 1] = (dg * invW + bg * w) * dstA;
-                _patchSim[si4 + 2] = (db * invW + bb * w) * dstA;
+                _patchSim[si4] = (dr * invWEff + br * wEff) * dstA;
+                _patchSim[si4 + 1] = (dg * invWEff + bg * wEff) * dstA;
+                _patchSim[si4 + 2] = (db * invWEff + bb * wEff) * dstA;
               }
             }
           } else if (physMix) {

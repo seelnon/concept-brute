@@ -444,7 +444,7 @@
 
                   <div id="oil-row-impasto" class="brush-setting" style="display: none;">
                     <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
-                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">IMPASTO RELIEF</span>
+                      <span id="lbl-oil-impasto" class="uppercase font-black" style="font-size: 9px; font-weight: 900;">IMPASTO RELIEF</span>
                       <span id="val-oil-impasto" class="font-black" style="font-size: 9px; font-weight: 900;">75%</span>
                     </div>
                     <div class="minimal-slider-wrapper">
@@ -463,7 +463,7 @@
 
                   <div id="oil-row-clumps" class="brush-setting" style="display: none;">
                     <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
-                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">BRISTLE CLUMPS</span>
+                      <span id="lbl-oil-clumps" class="uppercase font-black" style="font-size: 9px; font-weight: 900;">BRISTLE CLUMPS</span>
                       <span id="val-oil-clumps" class="font-black" style="font-size: 9px; font-weight: 900;">22</span>
                     </div>
                     <input type="range" id="slider-oil-clumps" min="8" max="48" step="1" value="22" class="minimal-range" style="width: 100%;">
@@ -471,7 +471,7 @@
 
                   <div id="oil-row-clump-size" class="brush-setting" style="display: none;">
                     <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
-                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;" title="Relative size of each bristle clump compared to brush size">CLUMP RELATIVE SIZE</span>
+                      <span id="lbl-oil-clump-size" class="uppercase font-black" style="font-size: 9px; font-weight: 900;" title="Relative size of each bristle clump or sponge wall thickness">CLUMP RELATIVE SIZE</span>
                       <span id="val-oil-clump-size" class="font-black" style="font-size: 9px; font-weight: 900;">100%</span>
                     </div>
                     <input type="range" id="slider-oil-clump-size" min="25" max="250" step="1" value="100" class="minimal-range" style="width: 100%;">
@@ -1334,18 +1334,18 @@
 
               <!-- OIL IMPASTO FINE TUNING CATEGORY -->
               <div class="settings-category" id="cat-oil" style="display: none;">
-                <div class="category-header">OIL &amp; IMPASTO PHYSICS</div>
+                <div id="lbl-cat-oil-header" class="category-header">OIL &amp; IMPASTO PHYSICS</div>
                 <div class="category-content">
                    <div class="settings-group">
                       <div style="display: flex; justify-content: space-between; align-items: center;">
-                          <label class="settings-label">BRISTLE FURROW DEPTH</label>
+                          <label id="lbl-oil-furrow" class="settings-label">BRISTLE FURROW DEPTH</label>
                           <span id="val-oil-furrow" style="font-size: 9px; font-weight: 900;">42%</span>
                       </div>
                       <input type="range" id="slider-oil-furrow" min="0" max="100" step="1" value="42" class="brutal-range" style="width: 100%;">
                    </div>
                    <div class="settings-group">
                       <div style="display: flex; justify-content: space-between; align-items: center;">
-                          <label class="settings-label">SUB-CLUMP CONTRAST</label>
+                          <label id="lbl-oil-hair-contrast" class="settings-label">SUB-CLUMP CONTRAST</label>
                           <span id="val-oil-hair-contrast" style="font-size: 9px; font-weight: 900;">48%</span>
                       </div>
                       <input type="range" id="slider-oil-hair-contrast" min="0" max="100" step="1" value="48" class="brutal-range" style="width: 100%;">
@@ -2228,8 +2228,8 @@
             <button id="btn-fluid-mode-spatula" class="brutal-btn" title="Spatula / Palette Knife Smear &amp; Shear (Ctrl+3)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
               <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"><path d="M14 4l6 6-7 7-6-6z"/><path d="M7 17l-4 4"/></svg>
             </button>
-            <button id="btn-fluid-mode-blender" class="brutal-btn" title="Dry / Wet Oil Blending Tuft (Ctrl+4)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v6"/><path d="M8 9h8l2 10H6z"/><path d="M10 14v5"/><path d="M14 14v5"/></svg>
+            <button id="btn-fluid-mode-blender" class="brutal-btn" title="Porous Sponge Blender (Ctrl+4)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10c0-3.3 2.7-5 7-5s7 1.7 7 5v5c0 2.5-2.2 4-7 4s-7-1.5-7-4z"/><circle cx="9.2" cy="10.2" r="1.2"/><circle cx="14.5" cy="9.6" r="1.4"/><circle cx="11.8" cy="14.2" r="1.5"/><circle cx="16.2" cy="13.8" r="1.0"/><circle cx="8.2" cy="14.5" r="0.9"/></svg>
             </button>
             <button id="btn-fluid-mode-scraper" class="brutal-btn" title="Paint Scraper / Edge Carver (Ctrl+5)" style="width: 100%; aspect-ratio: 1 / 1; height: auto; padding: 0; display: flex; align-items: center; justify-content: center;">
               <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"><path d="M4 17l13-13 3 3-13 13z"/><path d="M3 20h10"/></svg>
@@ -2337,28 +2337,28 @@
             </div>
           </div>
 
-          <!-- BINGHAM VISCOSITY -->
+          <!-- BINGHAM VISCOSITY / SPONGE DAMPNESS -->
           <div id="oil-row-viscosity" class="slider-container" style="display: flex;">
             <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;" title="Non-Newtonian yield stress: high = buttery rigid ridges, low = soft creamy smear">VISCOSITY (BINGHAM)</label>
+              <label id="lbl-oil-viscosity" class="slider-label" style="font-size: 8px;" title="Non-Newtonian yield stress or Sponge capillary dampness">VISCOSITY (BINGHAM)</label>
               <span id="val-oil-viscosity" class="slider-value" style="font-size: 8px; font-weight: bold;">70%</span>
             </div>
             <input type="range" id="slider-oil-viscosity" min="0" max="100" value="70" class="brutal-range">
           </div>
 
-          <!-- BRISTLE PICKUP & CONTAMINATION -->
+          <!-- BRISTLE PICKUP / SPONGE ABSORPTION -->
           <div id="oil-row-pickup" class="slider-container" style="display: flex;">
             <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">PIGMENT PICKUP</label>
+              <label id="lbl-oil-pickup" class="slider-label" style="font-size: 8px;">PIGMENT PICKUP</label>
               <span id="val-oil-pickup" class="slider-value" style="font-size: 8px; font-weight: bold;">55%</span>
             </div>
             <input type="range" id="slider-oil-pickup" min="0" max="100" value="55" class="brutal-range">
           </div>
 
-          <!-- PRESSURE CRUSH CURVE -->
-          <div class="slider-container" title="Light pressure: narrow tuft &amp; tall ridges; Heavy pressure: splayed crush into canvas pores">
+          <!-- PRESSURE CRUSH / SPONGE SQUISH -->
+          <div class="slider-container" title="Light pressure: light contact / pores; Heavy pressure: splayed crush or sponge squish">
             <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">PRESSURE CRUSH</label>
+              <label id="lbl-oil-pressure-crush" class="slider-label" style="font-size: 8px;">PRESSURE CRUSH</label>
               <span id="val-oil-pressure-crush" class="slider-value" style="font-size: 8px; font-weight: bold;">65%</span>
             </div>
             <input type="range" id="slider-oil-pressure-crush" min="0" max="100" value="65" class="brutal-range">
@@ -2367,7 +2367,7 @@
           <!-- SPECULAR GLOSS -->
           <div class="slider-container">
             <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">OIL SPECULAR GLOSS</label>
+              <label id="lbl-oil-gloss" class="slider-label" style="font-size: 8px;">OIL SPECULAR GLOSS</label>
               <span id="val-oil-gloss" class="slider-value" style="font-size: 8px; font-weight: bold;">85%</span>
             </div>
             <input type="range" id="slider-oil-gloss" min="0" max="100" value="85" class="brutal-range">

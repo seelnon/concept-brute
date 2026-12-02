@@ -7,6 +7,7 @@ import {
   updateDryMediaUI,
   flushDryBrushCaches
 } from './dryBrush.js';
+import { FollowStrokeAngleTracker } from './followAngle.js';
 
 /**
  * Sumi-e Ink & Paper Engine
@@ -281,6 +282,7 @@ class AlphaBristleBrush {
     this._lastTipRef = null;
     this._lastTipVer = -1;
     this._lastCount = -1;
+    this.angleTracker = new FollowStrokeAngleTracker(0);
 
     this.rebuildTufts(28, null);
   }
@@ -429,7 +431,7 @@ class AlphaBristleBrush {
     this.splitAmount = 0;
   }
 
-  beginStroke(dirX = 1, dirY = 0) {
+  beginStroke(dirX = 1, dirY = 0, startX = NaN, startY = NaN) {
     this.spineBendX = 0;
     this.spineBendY = 0;
     const len = Math.hypot(dirX, dirY);
@@ -437,9 +439,15 @@ class AlphaBristleBrush {
       this.lastDirX = dirX / len;
       this.lastDirY = dirY / len;
     }
+    const initAngle = len > 0.001 ? Math.atan2(this.lastDirY, this.lastDirX) : 0;
+    if (Number.isFinite(startX) && Number.isFinite(startY)) {
+      this.angleTracker.resetAt(startX, startY, initAngle);
+    } else {
+      this.angleTracker.reset(initAngle);
+    }
     let rotAngle = (sumiSettings.tipAngle || 0) * Math.PI / 180;
     if (sumiSettings.followStroke) {
-      rotAngle += Math.atan2(this.lastDirY, this.lastDirX);
+      rotAngle += this.angleTracker.angle;
     }
     const cosA = Math.cos(rotAngle);
     const sinA = Math.sin(rotAngle);
@@ -525,8 +533,12 @@ class AlphaBristleBrush {
 
     // Rotation angle for custom brush tip (follow stroke or fixed tipAngle)
     let rotAngle = (sumiSettings.tipAngle || 0) * Math.PI / 180;
+    let didSnapAngle = false;
     if (sumiSettings.followStroke) {
-      rotAngle += Math.atan2(dirY, dirX);
+      const isTap = (fromX === toX && fromY === toY);
+      const follow = this.angleTracker.update(toX, toY, contactRadiusPx, isTap);
+      rotAngle += follow.angle;
+      didSnapAngle = follow.didSnap;
     }
     const cosA = Math.cos(rotAngle);
     const sinA = Math.sin(rotAngle);
@@ -572,8 +584,8 @@ class AlphaBristleBrush {
         offY += Math.sin(b.clusterAngle + rotAngle) * push;
       }
 
-      const prevOffX = b.curX !== undefined ? b.curX : offX;
-      const prevOffY = b.curY !== undefined ? b.curY : offY;
+      const prevOffX = (!didSnapAngle && !snapDir && b.curX !== undefined) ? b.curX : offX;
+      const prevOffY = (!didSnapAngle && !snapDir && b.curY !== undefined) ? b.curY : offY;
       b.curX = offX;
       b.curY = offY;
 
@@ -1229,7 +1241,7 @@ export function startSumiPaintStroke(engine, worldPos, e = null) {
   if (sumiSettings.autoReDip) {
     _brush.reDip(false);
   }
-  _brush.beginStroke(1, 0);
+  _brush.beginStroke(1, 0, worldPos.x, worldPos.y);
   if (_sumiPerf) _sumiPerf.tuftMs += performance.now() - _t0;
 
   const startPres = worldPos.pressure ?? 1.0;

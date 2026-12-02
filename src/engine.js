@@ -1565,7 +1565,7 @@ export class Engine {
       }
       
       chunk.canvases.push(canv);
-      const ctx = canv.getContext('2d', { alpha: true });
+      const ctx = canv.getContext('2d', useGPU ? { alpha: true, willReadFrequently: true } : { alpha: true });
       if (scale !== 1) {
           ctx.scale(scale, scale);
       }

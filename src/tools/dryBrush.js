@@ -2,6 +2,7 @@ import { GpuDryBrushSolver } from './dryBrushGpu.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
 import { TOOLS } from '../constants.js';
+import { FollowStrokeAngleTracker } from './followAngle.js';
 
 /**
  * Dry Media Engine (Chalk, Charcoal, Graphite Pencil, Pastel, Wax Crayon)
@@ -152,6 +153,7 @@ class DryTuftBundle {
     this._lastCentered = false;
     this._extractedCache = null;
     this._previewDust = [];
+    this.angleTracker = new FollowStrokeAngleTracker(0);
 
     this.rebuildTufts(24, null);
   }
@@ -360,6 +362,7 @@ class DryTuftBundle {
     this.remainingRatio = 1.0;
     this.hasPrevDir = false;
     this._previewDust = [];
+    this.angleTracker.reset(0);
     const targetCount = Math.max(8, this._lastCount || 24);
     const centeredMode = drySettings.preset === 'graphite';
     this._lastCentered = centeredMode;
@@ -423,9 +426,13 @@ class DryTuftBundle {
       this.lastDirY = dirY;
       this.hasPrevDir = true;
     }
-    const strokeAngle = Math.atan2(dirY, dirX);
     const baseTipAngle = (drySettings.tipAngle || 0) * Math.PI / 180;
-    const rotAngle = drySettings.followStroke ? (strokeAngle + baseTipAngle) : (engineAngleRad + baseTipAngle);
+    let rotAngle = engineAngleRad + baseTipAngle;
+    if (drySettings.followStroke) {
+      const isTap = (fromX === toX && fromY === toY);
+      const follow = this.angleTracker.update(toX, toY, rBundle, isTap);
+      rotAngle = follow.angle + baseTipAngle;
+    }
     this.lastRotAngle = rotAngle;
     const cosR = Math.cos(rotAngle);
     const sinR = Math.sin(rotAngle);
@@ -1338,6 +1345,7 @@ export function startDryBrushStroke(engine, worldPos, e = null) {
   } else if ((_dryBundle.remainingRatio ?? 1.0) <= 0.34) {
     _dryBundle._promoteNextSlice();
   }
+  _dryBundle.angleTracker.resetAt(worldPos.x, worldPos.y, 0);
 
   const solver = getGpuDryBrushSolver(engine);
   _cpuActiveStroke = !(solver && solver.ready && solver.beginStroke());

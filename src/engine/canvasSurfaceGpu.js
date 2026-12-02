@@ -23,8 +23,14 @@ export function getDummySurfaceArrayTex(gl) {
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  const prevFlipY = !!gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
+  const prevPremul = !!gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+  if (prevFlipY) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  if (prevPremul) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
   const pixel = new Uint8Array([128, 128, 128, 255]);
-  gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  if (prevFlipY) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  if (prevPremul) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
   gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
   _dummySurfaceArrayCache.set(gl, tex);
   return tex;
@@ -2057,6 +2063,7 @@ export class CanvasSurfaceManager {
           packed.set(layers[l], l * layerBytes);
         }
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
         gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
         gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
@@ -2077,9 +2084,11 @@ export class CanvasSurfaceManager {
         gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
       };
 
+      const prevFlipY = !!gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
       uploadArray(this._glColorTex, this.colorLayers);
       uploadArray(this._glMapTex, this.mapLayers);
       uploadArray(this._glPoreTex, this.poreLayers || this.mapLayers);
+      if (prevFlipY) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       this._uploadedVersion = this.version;
@@ -2087,6 +2096,7 @@ export class CanvasSurfaceManager {
     } else if (this._uploadedDebrisVersion !== this.debrisVersion && this.colorLayers.length >= 2) {
       const uploadDebrisSlice = (tex, bytes) => {
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
         gl.texSubImage3D(
           gl.TEXTURE_2D_ARRAY,
@@ -2103,9 +2113,11 @@ export class CanvasSurfaceManager {
         );
         gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
       };
+      const prevFlipY = !!gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
       uploadDebrisSlice(this._glColorTex, this.colorLayers[1]);
       uploadDebrisSlice(this._glMapTex, this.mapLayers[1]);
       uploadDebrisSlice(this._glPoreTex, this.poreLayers[1] || this.mapLayers[1]);
+      if (prevFlipY) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       this._uploadedDebrisVersion = this.debrisVersion;
