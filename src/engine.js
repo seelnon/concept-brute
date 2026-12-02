@@ -1266,7 +1266,7 @@ export class Engine {
             e.preventDefault();
         }
 
-        if (key === 'r') {
+        if (key === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey) {
             if (e.repeat) return;
             const now = performance.now();
             if (now - this.lastRKeyTime < 300) {
@@ -1276,7 +1276,9 @@ export class Engine {
             this.lastRKeyTime = now;
         }
 
-        this.keys[key] = true;
+        if ((!e.ctrlKey && !e.metaKey && !e.altKey) || key === 'control' || key === 'meta' || key === 'alt' || key === 'shift') {
+            this.keys[key] = true;
+        }
         this._updateCursor();
         if (this.floatingSelection && (key === 'alt' || key === 'shift') && this.lastMousePos) {
             updateGizmoHoverUI(

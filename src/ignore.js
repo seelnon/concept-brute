@@ -78,34 +78,17 @@ export function setupIgnoreSystem(engine) {
                 e.preventDefault();
                 return;
             }
-            // Ctrl+S (Save), Ctrl+D (Deselect)
-            if (lowKey === 's' || lowKey === 'd') {
-                e.preventDefault();
-                return;
-            }
-            // Ctrl+Z (Undo), Ctrl+Y (Redo)
-            if (lowKey === 'z' || lowKey === 'y') {
-                e.preventDefault();
-                return;
-            }
-            // Ctrl+C (Copy), Ctrl+V (Paste), Ctrl+X (Cut)
-            if (lowKey === 'c' || lowKey === 'v' || lowKey === 'x') {
-                e.preventDefault();
-                return;
-            }
             // Ctrl+A (Select All text/elements)
-            if (lowKey === 'a') {
+            if (lowKey === 'a' || e.code === 'KeyA') {
                 e.preventDefault();
                 clearRogueSelection();
                 return;
             }
-            // Ctrl+P (Print)
-            if (lowKey === 'p') {
-                e.preventDefault();
-                return;
-            }
-            // Ctrl+F (Find)
-            if (lowKey === 'f') {
+            // Ctrl+Q/W/E/R/S/D/F/G/T & Ctrl+Z/Y/C/V/X/P (block browser defaults & workspace focus jumps)
+            if (
+                ['q', 'w', 'e', 'r', 's', 'd', 'f', 'g', 't', 'z', 'y', 'c', 'v', 'x', 'p'].includes(lowKey) ||
+                /^Key[QWERSDFGTZYCVXP]$/.test(e.code)
+            ) {
                 e.preventDefault();
                 return;
             }

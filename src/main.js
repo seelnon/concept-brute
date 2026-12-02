@@ -2628,57 +2628,63 @@ class App {
       }
 
       const key = e.key.toLowerCase();
+      const hasCtrl = e.ctrlKey || e.metaKey;
+      const noMod = !hasCtrl && !e.altKey;
       switch (key) {
-        case '1': if (!e.ctrlKey && !e.metaKey && !e.altKey) this.setTool(TOOLS.BRUSH); break;
-        case '2': if (!e.ctrlKey && !e.metaKey && !e.altKey) this.setTool(TOOLS.WIREFRAME); break;
-        case '3': if (!e.ctrlKey && !e.metaKey && !e.altKey) this.setTool(TOOLS.LASSO); break;
-        case '4': if (!e.ctrlKey && !e.metaKey && !e.altKey) this.setTool(TOOLS.SMUDGE); break;
-        case '5': if (!e.ctrlKey && !e.metaKey && !e.altKey) this.setTool(TOOLS.ERASER); break;
+        case '1': if (noMod) this.setTool(TOOLS.BRUSH); break;
+        case '2': if (noMod) this.setTool(TOOLS.WIREFRAME); break;
+        case '3': if (noMod) this.setTool(TOOLS.LASSO); break;
+        case '4': if (noMod) this.setTool(TOOLS.SMUDGE); break;
+        case '5': if (noMod) this.setTool(TOOLS.ERASER); break;
         case '6':
         case 'g':
-          this.setTool(TOOLS.LIQUIFY);
+          if (noMod) this.setTool(TOOLS.LIQUIFY);
           break;
         case '7':
         case 'f':
-          this.setTool(TOOLS.FLUID);
+          if (noMod) this.setTool(TOOLS.FLUID);
           break;
         case '8':
         case 'a':
-          this.setTool(TOOLS.AIR);
+          if (noMod) this.setTool(TOOLS.AIR);
           break;
         case '9':
         case 'q':
-          if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+          if (noMod && !e.shiftKey) {
             this.selectSumiOrDryTool(false);
           }
           break;
         case '0':
-          if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+          if (noMod && !e.shiftKey) {
             this.selectSumiOrDryTool(true);
           }
           break;
         case 'i':
-          if (this.engine.activeLayer === 0) {
-              this.setLayer(this.lastPaintLayer || 2);
-          } else {
-              this.lastPaintLayer = this.engine.activeLayer;
-              this.setLayer(0);
+          if (noMod) {
+            if (this.engine.activeLayer === 0) {
+                this.setLayer(this.lastPaintLayer || 2);
+            } else {
+                this.lastPaintLayer = this.engine.activeLayer;
+                this.setLayer(0);
+            }
           }
           break;
         case 'b': 
-          if (this.engine.floatingSelection) {
-              this.engine.toggleFloatingSelectionMirrorX();
-          } else if (this.activeTool === TOOLS.REF_MOVE && this.engine.selectedRefIndex !== -1) {
-              const ref = this.engine.referenceImages[this.engine.selectedRefIndex];
-              ref.mirrorX = !ref.mirrorX;
-              this.engine.refresh();
-              this._triggerAutoSave();
-          } else {
-              this.engine.toggleMirror(); 
+          if (noMod) {
+            if (this.engine.floatingSelection) {
+                this.engine.toggleFloatingSelectionMirrorX();
+            } else if (this.activeTool === TOOLS.REF_MOVE && this.engine.selectedRefIndex !== -1) {
+                const ref = this.engine.referenceImages[this.engine.selectedRefIndex];
+                ref.mirrorX = !ref.mirrorX;
+                this.engine.refresh();
+                this._triggerAutoSave();
+            } else {
+                this.engine.toggleMirror(); 
+            }
           }
           break;
         case 'd': 
-          if (e.ctrlKey) {
+          if (hasCtrl) {
             if (this.engine.floatingSelection) {
                 this.engine._applySelection();
             } else if (this.engine.activeSelectionPath) {
@@ -2687,7 +2693,7 @@ class App {
                 this.engine.clearSelection();
             }
             e.preventDefault();
-          } else {
+          } else if (noMod) {
             this._adjOpacity(5); 
           }
           break;
@@ -2703,25 +2709,27 @@ class App {
           }
           break;
         case 't':
-          this.engine.startTransform();
+          if (noMod) this.engine.startTransform();
           break;
-        case 'l': this.setTool(TOOLS.LASSO); break;
+        case 'l':
+          if (noMod) this.setTool(TOOLS.LASSO);
+          break;
         case 'c':
-          if (e.ctrlKey) {
+          if (hasCtrl) {
             this.engine.copy();
             e.preventDefault();
           }
           break;
         case 'v':
-          if (e.ctrlKey) {
+          if (hasCtrl) {
             this.engine.paste();
             e.preventDefault();
-          } else if (!e.metaKey && !e.altKey && !e.shiftKey) {
+          } else if (noMod && !e.shiftKey) {
             this.selectSumiOrDryTool(true);
           }
           break;
         case 's':
-          if (e.ctrlKey) {
+          if (hasCtrl) {
             e.preventDefault();
             if (e.shiftKey) {
               // Save into a file (export trigger)
@@ -2744,20 +2752,20 @@ class App {
               // Force save now to database
               this.save();
             }
-          } else {
+          } else if (noMod) {
             this._adjOpacity(-5);
           }
           break;
         case 'x':
-          if (e.ctrlKey) {
+          if (hasCtrl) {
             this.engine.cut();
             e.preventDefault();
-          } else {
+          } else if (noMod) {
             this.setTool(TOOLS.ERASER); 
           }
           break;
         case 'z': 
-          if (e.ctrlKey) {
+          if (hasCtrl) {
               if (e.shiftKey) this.engine.redo();
               else this.engine.undo();
               e.preventDefault();
@@ -2786,11 +2794,11 @@ class App {
           this.engine.isCapturingTip = false;
           document.getElementById('capture-reticle').style.display = 'none';
           break;
-        case 'y': if (e.ctrlKey) { this.engine.redo(); e.preventDefault(); } break;
-        case 'w': this._adjSize(-8, e.repeat); break; 
-        case 'e': this._adjSize(8, e.repeat); break;  
-        case '[': this._adjSize(-5, e.repeat); break;
-        case ']': this._adjSize(5, e.repeat); break;
+        case 'y': if (hasCtrl) { this.engine.redo(); e.preventDefault(); } break;
+        case 'w': if (noMod) this._adjSize(-8, e.repeat); break; 
+        case 'e': if (noMod) this._adjSize(8, e.repeat); break;  
+        case '[': if (noMod) this._adjSize(-5, e.repeat); break;
+        case ']': if (noMod) this._adjSize(5, e.repeat); break;
       }
     });
   }

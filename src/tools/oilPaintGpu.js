@@ -588,9 +588,10 @@ void main() {
       }
     }
   } else if (u_mode == 0 && resWet > 0.002) {
-    float wetCling = mix(0.22, 1.0, smoothstep(0.02, 0.36, resWet));
+    float wetCling = mix(0.75, 1.0, smoothstep(0.03, 0.28, resWet));
     float smudgeDrain = (max(0.004, u_depleteStep * 0.58) * (0.45 + 0.55 * u_pressure) + 0.006 * travelRatio) * wetCling;
     resWet = max(0.0, resWet - smudgeDrain);
+    if (resWet <= 0.005) resWet = 0.0;
     resZ = resWet <= 0.005 ? 0.0 : max(0.0, resZ * (1.0 - min(0.22, smudgeDrain * 1.2)));
   }
 
@@ -641,12 +642,9 @@ void main() {
     float normScale = (activeCount > 0.5 && weightSum > 0.001)
       ? clamp(activeCount / weightSum, 0.25, 2.50)
       : 1.0;
-    // Capillary / dry-film retention: loaded paint sheds freely, clings through a long dry scumble,
-    // lingers briefly as a shallow ~0.8% ghost tint, and eventually drains cleanly to 0.0
-    float dryCling = mix(0.14, 1.0, smoothstep(0.005, 0.46, resVol));
-    float pDeplete = u_depleteStep * (0.42 + 0.68 * u_pressure) * (myRawWeight * normScale) * dryCling;
+    float pDeplete = u_depleteStep * (0.42 + 0.68 * u_pressure) * (myRawWeight * normScale);
     resVol = max(0.0, resVol - pDeplete);
-    if (resVol <= 0.0004) resVol = 0.0;
+    if (resVol <= 0.008) resVol = 0.0;
   }
 
   if (row == 1) {
@@ -947,9 +945,9 @@ void main() {
 
       if (wEffCheck > 0.001 && wEff > 0.001) {
         covSum += wEff;
-        float clHasPaint = clamp((clLoad - 0.0004) / 0.34, 0.0, 1.0);
-        float clHasSmudge = clamp((clSmudge - 0.0004) / 0.28, 0.0, 1.0);
-        float gapFloor = mix(0.50, 0.03, clDry);
+        float clHasPaint = clamp((clLoad - 0.008) / 0.14, 0.0, 1.0);
+        float clHasSmudge = clamp((clSmudge - 0.004) / 0.22, 0.0, 1.0);
+        float gapFloor = mix(0.76, 0.03, clDry);
         float hairMask = gapFloor + (1.0 - gapFloor) * hairShaped;
         loadedCovSum += wEff * clHasPaint * hairMask;
         hairFactorSum += wEff * hairShaped;
@@ -976,20 +974,20 @@ void main() {
       }
     }
 
-    // Cohesive body when loaded & packed -> separates cleanly into small tufts & dry 2/4/8 bristle lines!
-    float clumpCov = clamp(covSum * 0.88, 0.0, 1.0);
+    // Cohesive knife-like body when loaded -> breaks sharply into jagged bristle notches & tooth specks on exit
+    float clumpCov = clamp(covSum * 0.92, 0.0, 1.0);
     float loadAvg = covSum > 0.001 ? clamp(loadWeightedSum / covSum, 0.0, 1.0) : texelFetch(u_reservoir, ivec2(0, 0), 0).a;
     float smudgeAvg = covSum > 0.001 ? clamp(smudgeWeightedSum / covSum, 0.0, 1.0) : 0.0;
     float clumpZCarry = clumpZWeight > 0.003 ? max(0.0, clumpZAccum / clumpZWeight) : 0.0;
     float contamAvg = clumpColW > 0.0005 ? clamp(clumpContamAccum / clumpColW, 0.0, 1.0) : 0.0;
     float activeLoadedLoad = loadedCovSum > 0.005 ? clamp(loadWeightedSum / max(loadedCovSum, 0.005), 0.0, 1.0) : 0.0;
-    float loadedMarksCov = clamp(loadedCovSum * 1.15, 0.0, 1.0) * smoothstep(0.01, 0.25, maxTipA + clumpCov * 0.35);
-    float effLoad = mix(loadAvg, max(loadAvg, activeLoadedLoad), smoothstep(0.04, 0.32, loadedMarksCov) * 0.72);
-    float dryCov = 1.0 - smoothstep(0.06, 0.56, effLoad);
-    float tipMaskScale = smoothstep(0.35, 0.92, u_clumpSizeScale) * (1.0 - dryCov * 0.72);
+    float loadedMarksCov = clamp(loadedCovSum * 1.22, 0.0, 1.0) * smoothstep(0.01, 0.22, maxTipA + clumpCov * 0.35);
+    float effLoad = mix(loadAvg, max(loadAvg, activeLoadedLoad), smoothstep(0.04, 0.28, loadedMarksCov) * 0.76);
+    float dryCov = 1.0 - smoothstep(0.03, 0.36, effLoad);
+    float tipMaskScale = smoothstep(0.35, 0.92, u_clumpSizeScale) * (1.0 - dryCov * 0.68);
     float rawBodyCov = clamp(max(maxTipA * tipMaskScale, clumpCov * smoothstep(0.01, 0.25, maxTipA + clumpCov * 0.35)), 0.0, 1.0);
-    float bodyCohesion = smoothstep(0.16, 0.68, clumpCov);
-    float solidFullBodyW = smoothstep(0.32, 0.72, effLoad) * bodyCohesion;
+    float bodyCohesion = smoothstep(0.14, 0.60, clumpCov);
+    float solidFullBodyW = smoothstep(0.14, 0.44, effLoad) * bodyCohesion;
     float normCov = clamp(mix(loadedMarksCov, rawBodyCov, solidFullBodyW), 0.0, 1.0);
 
     if (rawBodyCov <= 0.008) {
@@ -1008,9 +1006,9 @@ void main() {
     float f1Freq = min(maxSafeFreq, 28.0 / clamp(u_clumpSizeScale, 0.45, 2.0));
     float f2Freq = min(maxSafeFreq * 1.7, 62.0 / clamp(u_clumpSizeScale, 0.45, 2.0));
     float fineHair = 0.5 + 0.34 * sin(acrossU * f1Freq) + 0.16 * sin(acrossU * f2Freq + 1.3);
-    float dryStage = 1.0 - smoothstep(0.03, 0.50, effLoad);
+    float dryStage = 1.0 - smoothstep(0.015, 0.44, effLoad);
     float clumpHair = covSum > 0.001 ? clamp(hairFactorSum / covSum, 0.0, 1.0) : 0.75;
-    float rawHair = mix(clumpHair, fineHair, mix(0.32, 0.28, dryStage));
+    float rawHair = mix(clumpHair, fineHair, mix(0.28, 0.22, dryStage));
 
     // PRESSURE CRUSH TOPOLOGY:
     // Light touch / low crush = CONVEX ROUNDED HILL peaking in center with soft clean sides!
@@ -1018,7 +1016,7 @@ void main() {
     float crushAmt = clamp(u_pressureCrush, 0.0, 1.0);
     float crushCurve = smoothstep(0.04, 0.92, crushAmt);
     float hairVisibility = clamp(mix(0.18, 0.92, max(max(crushCurve, u_furrowDepth * 0.58), dryStage * 0.92)), 0.14, 0.98);
-    float dryHairSharp = smoothstep(mix(0.0, 0.22, dryStage), mix(1.0, 0.82, dryStage), rawHair);
+    float dryHairSharp = smoothstep(mix(0.04, 0.26, dryStage), mix(0.96, 0.76, dryStage), rawHair);
     float hairAvg = mix(1.0, mix(0.62, 1.0, dryHairSharp) * mix(1.0, dryHairSharp, dryStage * 0.72), hairVisibility * mix(u_hairContrast, 1.0, dryStage * 0.65));
 
     // Continuous capsule sweep weight -> ZERO 3.5px discrete cap striping!
@@ -1112,32 +1110,69 @@ void main() {
     float sealTop = mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief);
     float surfExpose = 1.0 - smoothstep(sealFloor, sealTop, projH) * shieldBias;
 
-    float resistVal = (u_hasSurface == 1) ? clamp(u_surfResist, 0.0, 1.0) : 0.55;
-    float toothSignal = (u_hasSurface == 1)
-      ? clamp(sHeight * (1.0 - 0.14 * resistVal) + 0.14 * (1.0 - sCavity) + 0.14 * u_surfRelief * (sHeight - 0.5) - sCavity * 0.22 * resistVal, 0.0, 1.0)
-      : clamp(0.50 + 0.26 * sin(wp.x * 0.72 + wp.y * 0.19) * sin(wp.y * 0.74 - wp.x * 0.17) + 0.14 * sin(wp.x * 1.45 - wp.y * 1.32), 0.0, 1.0);
+    // Organic multi-scale canvas grain + directional drag fibers (matches knife tooth grip)
+    vec2 ogCell = floor(wp * 0.55);
+    vec2 ogF = fract(wp * 0.55);
+    ogF = ogF * ogF * (3.0 - 2.0 * ogF);
+    float on00 = fract(sin(dot(ogCell, vec2(127.1, 311.7))) * 43758.5453);
+    float on10 = fract(sin(dot(ogCell + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
+    float on01 = fract(sin(dot(ogCell + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+    float on11 = fract(sin(dot(ogCell + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+    float fineGrain = mix(mix(on00, on10, ogF.x), mix(on01, on11, ogF.x), ogF.y);
 
-    float localDepositDrive = clamp(normCov * (0.42 + 0.58 * bestBump) * (0.55 + 0.45 * hairAvg), 0.0, 1.0);
-    float dryToothExhaust = dryStage * (1.0 - smoothstep(0.005, 0.26, max(effLoad, maxClumpLoad * 0.65)));
+    vec2 obCell = floor(wp * 0.085);
+    vec2 obF = fract(wp * 0.085);
+    obF = obF * obF * (3.0 - 2.0 * obF);
+    float ob00 = fract(sin(dot(obCell, vec2(269.5, 183.3))) * 43758.5453);
+    float ob10 = fract(sin(dot(obCell + vec2(1.0, 0.0), vec2(269.5, 183.3))) * 43758.5453);
+    float ob01 = fract(sin(dot(obCell + vec2(0.0, 1.0), vec2(269.5, 183.3))) * 43758.5453);
+    float ob11 = fract(sin(dot(obCell + vec2(1.0, 1.0), vec2(269.5, 183.3))) * 43758.5453);
+    float broadGrain = mix(mix(ob00, ob10, obF.x), mix(ob01, ob11, obF.x), obF.y);
+
+    vec2 odCoord = vec2(dot(wp, sDir) * 0.052, dot(wp, sPerp) * 0.76);
+    vec2 odC = floor(odCoord);
+    vec2 odF = fract(odCoord);
+    odF = odF * odF * (3.0 - 2.0 * odF);
+    float od00 = fract(sin(dot(odC, vec2(419.2, 371.9))) * 43758.5453);
+    float od10 = fract(sin(dot(odC + vec2(1.0, 0.0), vec2(419.2, 371.9))) * 43758.5453);
+    float od01 = fract(sin(dot(odC + vec2(0.0, 1.0), vec2(419.2, 371.9))) * 43758.5453);
+    float od11 = fract(sin(dot(odC + vec2(1.0, 1.0), vec2(419.2, 371.9))) * 43758.5453);
+    float dragFibers = mix(mix(od00, od10, odF.x), mix(od01, od11, odF.x), odF.y);
+
+    float resistVal = (u_hasSurface == 1) ? clamp(u_surfResist, 0.0, 1.0) : 0.72;
+    float rawPaperH = (u_hasSurface == 1)
+      ? clamp(sHeight * (0.82 - 0.08 * resistVal) + (1.0 - sCavity) * 0.18 + 0.14 * u_surfRelief * (sHeight - 0.5) - sCavity * 0.18 * resistVal, 0.0, 1.0)
+      : clamp(0.24 + 0.46 * fineGrain + 0.30 * broadGrain, 0.0, 1.0);
+    float basePaperTooth = (u_hasSurface == 1)
+      ? clamp(rawPaperH * 0.76 + fineGrain * 0.16 + broadGrain * 0.08, 0.0, 1.0)
+      : rawPaperH;
+
+    // Combine surface tooth with bristle notches & outer edge breakup so exit splits crisply into tooth islands
+    float bristleNotch = (dryHairSharp - 0.46) * mix(0.06, 0.34, dryStage) + (dragFibers - 0.50) * 0.14 * dryStage;
+    float edgeBreak = smoothstep(0.66, 1.0, absPerp) * (0.08 + 0.16 * dryStage);
+    float gripRelief = clamp(basePaperTooth + bristleNotch - edgeBreak, 0.0, 1.0);
+
+    float tailLoad = max(effLoad, maxClumpLoad * 0.65);
     float workEffort = clamp(u_pressure * 0.48 + crushCurve * 0.22 + u_paintSupply * 0.26 + srcP.a * 0.28, 0.0, 1.35);
-    float localPush = workEffort * (0.24 + 0.76 * localDepositDrive);
-    float wetFloor = clamp((0.82 - localPush * 0.62) * (0.28 + 0.72 * resistVal), 0.12, 0.78);
-    float dryFloor = clamp(0.46 + 0.26 * dryToothExhaust - u_pressure * 0.12, 0.26, 0.82);
-    float valleyFloor = mix(wetFloor, dryFloor, dryStage);
+    float wetThresh = clamp((0.26 - workEffort * 0.44) * resistVal, -0.25, 0.34);
+    float dryThresh = clamp(0.34 + 0.59 * dryStage - u_pressure * 0.08, 0.26, 0.94);
+    float toothThresh = mix(wetThresh, dryThresh, pow(dryStage, 0.78));
 
-    float featherHalf = mix(0.16, 0.11, dryStage);
-    float valleyPass = smoothstep(valleyFloor - featherHalf, valleyFloor + featherHalf, toothSignal);
-    float valleyKeepFloor = mix(0.18, 0.04, dryStage);
-    float softTooth = valleyKeepFloor + (1.0 - valleyKeepFloor) * valleyPass;
+    float toothEdge = mix(0.09, 0.032, smoothstep(0.15, 0.75, dryStage));
+    float crispTooth = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, gripRelief);
+    float valleyKeepFloor = mix(0.28, 0.0, smoothstep(0.06, 0.38, dryStage));
+    float softTooth = valleyKeepFloor + (1.0 - valleyKeepFloor) * crispTooth;
+    float dryGate = max(surfExpose, dryStage * 0.90);
     float toothInfluence = (u_hasSurface == 1)
-      ? clamp(mix(resistVal * max(0.65, u_surfToothWeight), max(resistVal, 0.72), dryStage) * surfExpose, 0.0, 1.0)
-      : clamp(0.85 * dryStage * surfExpose, 0.0, 1.0);
+      ? clamp(mix(resistVal * max(0.55, u_surfToothWeight), max(resistVal, 0.85), dryStage) * dryGate, 0.0, 1.0)
+      : clamp(mix(0.22, 0.96, dryStage) * dryGate, 0.0, 1.0);
     float toothCatch = mix(1.0, softTooth, toothInfluence);
-    toothCatch = clamp(mix(toothCatch, 1.0, crushCurve * (1.0 - dryStage) * (1.0 - surfExpose * 0.55) * 0.45), 0.04, 1.0);
+    float dryMinFloor = mix(0.04, 0.0, dryStage);
+    toothCatch = clamp(mix(toothCatch, 1.0, crushCurve * (1.0 - dryStage) * (1.0 - surfExpose * 0.55) * 0.45), dryMinFloor, 1.0);
 
-    // MODE 0: UNIFIED OIL PAINT (CONVEX HILL -> CONCAVE CRUSH + CONSERVING DRY SMUDGE + MATTE EXHAUSTION)
+    // MODE 0: UNIFIED OIL PAINT (CONVEX HILL -> CONCAVE CRUSH + KNIFE DISTRIBUTION + CRISP TOOTH EXIT)
     // When brush is out of paint & smudge carry over blank canvas, leave pixel untouched!
-    if (loadAvg <= 0.0005 && maxClumpLoad <= 0.0005 && smudgeAvg <= 0.001 && maxClumpSmudge <= 0.001 && srcP.a <= 0.003 && dirCarryP.a <= 0.003) {
+    if (loadAvg <= 0.008 && maxClumpLoad <= 0.008 && smudgeAvg <= 0.004 && maxClumpSmudge <= 0.004 && srcP.a <= 0.003 && dirCarryP.a <= 0.003) {
       outPaint = srcP;
       outState = srcS;
       return;
@@ -1153,16 +1188,14 @@ void main() {
       brushCol = clamp(brushCol + vec3(surfTone), 0.0, 1.0);
     }
 
-    // Natural exhaustion gating: full wet -> uneven bristles -> long dry scumble -> shallow ~0.8% ghost tint -> zero
-    // At 100% Opacity & 100% Flow, preserves full solid impasto coverage; below 100% Opacity uses normalized glaze density
-    float tailLoad = max(effLoad, maxClumpLoad * 0.65);
-    float loadAlphaGate = smoothstep(0.0004, 0.006, tailLoad);
-    float dryScumbleAlpha = mix(1.0, 0.10 + 0.90 * smoothstep(0.012, 0.36, tailLoad), dryStage);
-    float hairOpacityMod = mix(0.45 + 0.55 * hairAvg, 0.74 + 0.26 * hairAvg, dryStage);
+    // Cohesive knife-like solid coat while loaded; on exit, caught teeth stay crisp & opaque and stop cleanly at 0.8%
+    float loadAlphaGate = smoothstep(0.008, 0.024, tailLoad);
+    float dryScumbleAlpha = mix(1.0, 0.28 + 0.72 * smoothstep(0.012, 0.16, tailLoad), dryStage);
+    float hairOpacityMod = mix(mix(0.88, 1.0, hairAvg), 0.78 + 0.22 * dryHairSharp, dryStage);
     float flowRate = u_paintSupply <= 0.001 ? 0.0 : clamp(0.05 + 0.95 * pow(u_paintSupply, 1.1), 0.0, 1.0);
     float fullRaw = normCov * hairOpacityMod * toothCatch * dryScumbleAlpha * loadAlphaGate;
     float fullStep = isSameWake
-      ? clamp(fullRaw * max(0.24, wakeUpdateW / max(0.01, normCov)), 0.0, 1.0)
+      ? clamp(fullRaw * max(mix(0.26, 0.62, dryStage), wakeUpdateW / max(0.01, normCov)), 0.0, 1.0)
       : clamp(fullRaw, 0.0, 1.0);
     float opacCeil = clamp(u_strokeOpacity, 0.0, 0.995);
     float glazeStep;
@@ -1172,7 +1205,7 @@ void main() {
       float ds = clamp(u_safeDist / max(3.5, u_radius * 1.15), 0.004, 0.65);
       float wakeW = mix(0.32, 1.0, clamp(wakeUpdateW / max(0.01, normCov), 0.0, 1.0));
       float rateK = -log(max(0.005, 1.0 - opacCeil * flowRate));
-      float glazeShape = clamp(normCov * mix(1.0, hairOpacityMod * toothCatch, 0.30) * dryScumbleAlpha * loadAlphaGate, 0.0, 1.0);
+      float glazeShape = clamp(normCov * mix(1.0, hairOpacityMod * toothCatch, mix(0.30, 0.92, dryStage)) * dryScumbleAlpha * loadAlphaGate, 0.0, 1.0);
       glazeStep = clamp((1.0 - exp(-rateK * ds * wakeW)) * glazeShape, 0.0, 1.0);
     }
     float freshAlpha = mix(glazeStep, clamp(fullStep * flowRate, 0.0, 1.0), smoothstep(0.85, 0.995, u_strokeOpacity));
@@ -1288,8 +1321,8 @@ void main() {
     float freshMicroTex = (hairAvg - 0.85) * u_impasto * (0.85 + 3.0 * crushCurve) * u_furrowDepth * loadFactor * denseFlow;
 
     float toothRelief = (u_hasSurface == 1) ? mix(1.0, 0.72 + 0.56 * sHeight, clamp(u_surfRelief * surfExpose, 0.0, 1.0)) : 1.0;
-    float baseSlabH = rawSlabH * toothRelief;
-    float freshSlabTarget = max(0.0, baseSlabH * shapeProfile + bermLipH * sideExtrudeBoost * 0.48 + freshMicroTex);
+    float baseSlabH = rawSlabH * toothRelief * mix(1.0, toothCatch, dryStage * 0.85);
+    float freshSlabTarget = max(0.0, baseSlabH * shapeProfile + bermLipH * sideExtrudeBoost * 0.48 + freshMicroTex * mix(1.0, toothCatch, dryStage * 0.85));
 
     float dragH = mix(advH, dirCarryH, 0.45);
     float maxExistH = max(baseH, max(dragH, max(localAvgH, clumpZCarry)));
@@ -1332,7 +1365,7 @@ void main() {
 
     // Gate specular gloss strictly to genuinely loaded paint; empty/drying bristles progressively dry scuffed paint
     float freshWetLoad = smoothstep(0.45, 0.85, loadAvg);
-    float freshWet = normCov * freshWetLoad * loadFactor * smoothstep(0.05, 0.30, u_impasto) * denseFlow;
+    float freshWet = normCov * freshWetLoad * loadFactor * smoothstep(0.05, 0.30, u_impasto) * denseFlow * toothCatch;
     float baseWet = mix(srcS.g, dirCarryWet * mix(0.92, 0.16, dryStage), clamp(smudgeMoveW * 1.15, 0.0, 1.0));
     float wipeDry = clamp(dryStage * physWakeW * (0.45 + 0.55 * max(u_pressure, crushCurve)), 0.0, 0.94);
     float scuffedWet = baseWet * (1.0 - wipeDry);
