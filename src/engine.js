@@ -278,38 +278,25 @@ export class Engine {
         this._resizeObserver.observe(this.container);
     }
     this.offscreenDirty = new Set();
-    this._selectionLoopId = null;
-    this._ensureSelectionLoop();
+    this._startAnimationLoop();
   }
 
-  _hasActiveSelectionVisuals() {
-      if (this.isExportMode) return true;
-      if (this.lassoPath && this.lassoPath.length > 0) return true;
-      if (this.activeSelectionPath) return true;
-      if (this.floatingSelection && this.floatingSelection.sourcePath) return true;
-      return false;
-  }
-
-  _ensureSelectionLoop() {
-      if (this._selectionLoopId || !this._hasActiveSelectionVisuals()) return;
+  _startAnimationLoop() {
       const loop = () => {
-          this._selectionLoopId = null;
           this._drawSelectionViz();
-          if (this._hasActiveSelectionVisuals()) {
-              this._selectionLoopId = requestAnimationFrame(loop);
-          }
+          requestAnimationFrame(loop);
       };
-      this._selectionLoopId = requestAnimationFrame(loop);
+      requestAnimationFrame(loop);
   }
 
   hasPendingGpuCommits() {
       const sumi = this.gpuRenderer?.sumiSolver;
-      const oil = this.gpuRenderer?.oilSolver;
+const oil = this.gpuRenderer?.oilSolver;
       return !!(
-          liquify.hasPendingLiquifyCommits(this) ||
-          (sumi && sumi.hasPendingSyncs && sumi.hasPendingSyncs()) ||
+liquify.hasPendingLiquifyCommits(this) ||
+(sumi && sumi.hasPendingSyncs && sumi.hasPendingSyncs()) ||
           (oil && oil.hasPendingCommits && oil.hasPendingCommits())
-      );
+);
   }
 
   flushPendingGpuCommits(options = {}) {
@@ -354,14 +341,14 @@ export class Engine {
       if (this.activeOilBrush) {
           endOilPaintStroke(this);
       }
-      const oil = this.gpuRenderer?.oilSolver;
+const oil = this.gpuRenderer?.oilSolver;
       if (oil && oil.flushPendingCommits) {
           oil.flushPendingCommits(this);
       }
   }
 
   whenGpuCommitsDone(cb) {
-      if (typeof cb !== 'function') return;
+if (typeof cb !== 'function') return;
       const oil = this.gpuRenderer?.oilSolver;
       let pending = 2;
       const done = () => {
@@ -373,7 +360,7 @@ export class Engine {
           oil.whenCommitsDone(done);
       } else {
           done();
-      }
+}
   }
 
   invalidateLiquifySession() {
@@ -2153,7 +2140,6 @@ export class Engine {
           return;
       }
       this._selectionVizCleared = false;
-      this._ensureSelectionLoop();
       
       const ctx = this.selectionViz.getContext('2d');
       const rect = this.getContainerRect();
