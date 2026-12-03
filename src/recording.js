@@ -100,6 +100,7 @@ export class TimelapseRecorder {
     this.isPlaying = false;
     this.playbackIntervalId = null;
     this.playbackFps = 12;
+    this.gifQuality = 50;
 
     // Buffered capture, non-starving background encoder & paged IDB persistence
     this._workCanvas = null;
@@ -505,7 +506,8 @@ export class TimelapseRecorder {
         isBoxVisible: this.isBoxVisible,
         qualityScale: this.qualityScale,
         strideInterval: this.strideInterval,
-        playbackFps: this.playbackFps
+        playbackFps: this.playbackFps,
+        gifQuality: this.gifQuality
       };
       await storage.saveSetting('timelapse_data', meta, explicitProjectId);
       if (targetPid === this.app.currentProjectId) {
@@ -601,8 +603,23 @@ export class TimelapseRecorder {
       fpsIn.value = this.playbackFps;
     }
 
-    // 4. Update indicators
+    // 4. GIF Export Quality
+    const gifQSlider = document.getElementById('rec-gif-quality-slider');
+    if (gifQSlider) {
+      gifQSlider.value = this.gifQuality;
+    }
+    this._updateGifQualityLabel();
+
+    // 5. Update indicators
     this.updateRecordingIndicator();
+  }
+
+  _updateGifQualityLabel() {
+    const lab = document.getElementById('rec-gif-quality-val');
+    if (!lab) return;
+    const q = Math.max(0, Math.min(100, Number(this.gifQuality) || 0));
+    const tier = q < 30 ? 'LOW' : (q < 70 ? 'MID' : 'HIGH');
+    lab.innerText = `${q}% (${tier})`;
   }
 
   toggleSelectionBox(forceState = null) {
@@ -1128,8 +1145,9 @@ export class TimelapseRecorder {
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
 
+      const gifQ = Math.max(0, Math.min(100, Number(this.gifQuality) || 0));
       const schedule = buildGifSchedule(this.frames.length, this.playbackFps || 12, 10, 30);
-      const encoder = new GifEncoder(outW, outH, { loopCount: 0 });
+      const encoder = new GifEncoder(outW, outH, { loopCount: 0, quality: gifQ });
 
       const drawFrameRgba = async (srcIndex, preloadedImg = null) => {
         const img = preloadedImg || await loadFrameImage(this.frames[srcIndex]);
@@ -1139,8 +1157,8 @@ export class TimelapseRecorder {
         return ctx.getImageData(0, 0, outW, outH).data;
       };
 
-      // Pass 1: Pre-analyze colors across up to 36 keyframes to build a single jitter-free 255-color Global Palette
-      const maxPaletteSamples = 36;
+      // Pass 1: Pre-analyze colors across distributed keyframes (scales from 36 -> 80 with quality)
+      const maxPaletteSamples = Math.round(36 + 44 * (gifQ / 100));
       const sampleSlotIndices = [];
       if (schedule.length <= maxPaletteSamples) {
         for (let i = 0; i < schedule.length; i++) sampleSlotIndices.push(i);
@@ -1622,6 +1640,18 @@ export class TimelapseRecorder {
     const delFr = document.getElementById('btn-rec-del-frame');
     if (delFr) delFr.onclick = () => this.deleteCurrentFrame();
 
+    // GIF Quality slider
+    const gifQSlider = document.getElementById('rec-gif-quality-slider');
+    if (gifQSlider) {
+      gifQSlider.oninput = (e) => {
+        this.gifQuality = Math.max(0, Math.min(100, parseInt(e.target.value, 10) || 0));
+        this._updateGifQualityLabel();
+      };
+      gifQSlider.onchange = () => {
+        this.asyncSave();
+      };
+    }
+
     // Export showcase GIF (10 FPS, 450px max side, capped at 30s)
     const exportGifBtn = document.getElementById('btn-rec-export-gif');
     if (exportGifBtn) exportGifBtn.onclick = () => this.exportGif();
@@ -1690,6 +1720,7 @@ export class TimelapseRecorder {
       this.qualityScale = data.qualityScale !== undefined ? data.qualityScale : 0.25;
       this.strideInterval = data.strideInterval !== undefined ? data.strideInterval : 4;
       this.playbackFps = data.playbackFps !== undefined ? data.playbackFps : 12;
+      this.gifQuality = data.gifQuality !== undefined ? Math.max(0, Math.min(100, Number(data.gifQuality) || 0)) : 50;
 
       if (data.version === 2) {
         const pageCount = Math.max(0, data.pageCount || 0);
@@ -1729,6 +1760,7 @@ export class TimelapseRecorder {
       this.qualityScale = 0.25;
       this.strideInterval = 4;
       this.playbackFps = 12;
+      this.gifQuality = 50;
       this._persistedPageCount = 0;
       this._legacyNeedsPageMigration = false;
     }

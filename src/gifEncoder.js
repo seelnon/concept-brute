@@ -1,13 +1,15 @@
 // Lightweight, zero-dependency GIF89a showcase encoder
 // Features:
-// - Two-pass global palette pre-selection (6-6-6 perceptual Redmean median cut across the full timelapse)
-//   so a single shared Global Color Table eliminates palette-switching jitter across frames.
-// - Source-baseline dirty-rect diffing (immune to quantization error & subtle JPEG noise)
-//   plus visual-index coalescing for compact LZW file sizes.
-// - Adaptive deterministic 4x4 Bayer ordered dithering (smooth gradients without shimmer).
+// - Quality slider (0..100): scales smoothly from lightweight shared-GCT (~1x)
+//   to adaptive regional LCT with fine diffing (~2x mid, ~4x high).
+// - Two-pass global palette pre-analysis (6-6-6 perceptual Redmean median cut)
+//   for jitter-free background/static colors, plus source-baseline diffing
+//   (immune to quantization error & subtle JPEG noise) and RGB visual coalescing.
+// - Tamed ordered dither at low quality and gentle clamped serpentine error
+//   diffusion at mid/high quality (eliminates heavy 4x4 checkerboard texture).
 
 const HASH_SIZE = 5003; // Prime >= 4096 for LZW table
-const RGB_CACHE_SIZE = 65536; // Power of 2 persistent RGB -> GCT index cache
+const RGB_CACHE_SIZE = 65536; // Power of 2 persistent RGB -> index cache
 const RGB_CACHE_MASK = RGB_CACHE_SIZE - 1;
 const HIST6_SIZE = 262144; // 6-6-6 bit RGB histogram (64 * 64 * 64)
 
@@ -65,19 +67,56 @@ class ByteWriter {
 }
 
 export class GifEncoder {
-  constructor(width, height, { loopCount = 0 } = {}) {
+  constructor(width, height, { loopCount = 0, quality = 50 } = {}) {
     this.width = Math.max(1, width | 0);
     this.height = Math.max(1, height | 0);
     this.loopCount = loopCount | 0;
+    this.quality = Math.max(0, Math.min(100, Number(quality) || 0));
+    const t = this.quality / 100;
+
     this.writer = new ByteWriter(262144);
 
-    // Source RGB of the last committed pixel update (immune to palette quantization drift)
-    // and the currently displayed GCT palette index at each pixel.
+    // Source RGB of last committed pixel update + actual rendered RGB on screen
     this.prevCommittedSrcRgb = new Uint8Array(this.width * this.height * 3);
+    this.prevDisplayRgb = new Uint8Array(this.width * this.height * 3);
     this.prevIndices = new Uint8Array(this.width * this.height);
     this.frameScratchIndices = new Uint8Array(this.width * this.height);
     this.hasFirstFrame = false;
     this.headerWritten = false;
+
+    // Quality-scaled encoding parameters (0% LOW -> 50% MID -> 100% HIGH)
+    if (this.quality <= 50) {
+      const k = this.quality / 50;
+      this.diffMax = Math.round(5 - 3 * k);  // 5 -> 2
+      this.diffSum = Math.round(11 - 6 * k); // 11 -> 5
+    } else {
+      const k = (this.quality - 50) / 50;
+      this.diffMax = Math.round(2 - 1 * k);  // 2 -> 1
+      this.diffSum = Math.round(5 - 3 * k);  // 5 -> 2
+    }
+
+    // Adaptive LCT turns on from MID-LOW upwards (q >= 30) to multiply palette precision per stroke
+    this.useLct = this.quality >= 30;
+    this.useFrame0Lct = this.quality >= 40;
+    this.lctErrGate = this.quality >= 70
+      ? 0
+      : (this.quality >= 30 ? Math.round(55 * (1 - (this.quality - 30) / 40)) : 0x7fffffff);
+    this.coalesceTol = this.quality >= 70 ? 0 : (this.quality >= 30 ? 1 : 0);
+
+    // Tamed ordered dither at LOW vs clean clamped serpentine error diffusion at MID/HIGH
+    this.bayerAmp = this.quality < 30 ? (7.5 - 3.0 * (this.quality / 30)) : 0;
+    this.bayerErrSq = 420;
+    this.fsDiffusion = this.quality >= 30 ? (0.20 + 0.18 * ((t - 0.30) / 0.70)) : 0;
+    this.fsClamp = this.quality >= 70 ? 14 : 11;
+    this.fsMinErrSq = 64;
+
+    // Reusable serpentine error diffusion row buffers (lazy-allocated only when needed)
+    this._fsCurR = null;
+    this._fsCurG = null;
+    this._fsCurB = null;
+    this._fsNxtR = null;
+    this._fsNxtG = null;
+    this._fsNxtB = null;
 
     // Shared Global Color Table state
     this.globalPalette = null;
@@ -86,7 +125,7 @@ export class GifEncoder {
     this.gctMinCodeSize = 8;
     this.gctCount = 256;
 
-    // Last emitted frame's GCE delay pointer so identical frames can merge seamlessly
+    // Last emitted frame's GCE delay pointer so identical frames merge seamlessly
     this.lastDelayOffset = -1;
     this.lastDelayCs = 0;
 
@@ -95,14 +134,22 @@ export class GifEncoder {
     this.lzwCodes = new Uint16Array(HASH_SIZE);
     this.subBlock = new Uint8Array(256);
 
-    // Persistent 24-bit RGB -> GCT index cache (valid across all frames!)
+    // Persistent 24-bit RGB -> GCT index cache
     this.cacheKeys = new Int32Array(RGB_CACHE_SIZE);
     this.cacheVals = new Uint8Array(RGB_CACHE_SIZE);
     this.cacheErrs = new Int32Array(RGB_CACHE_SIZE);
     this.cacheKeys.fill(-1);
+
+    // Generation-tagged 24-bit RGB -> LCT index cache (O(1) reset between LCT frames)
+    this._lctCacheKeys = null;
+    this._lctCacheGen = null;
+    this._lctCacheVals = null;
+    this._lctCacheErrs = null;
+    this._lctGen = 0;
+
     this._lastLookupErr = 0;
 
-    // Pass-1 global histogram accumulators (lazy-allocated, released on finalizeGlobalPalette)
+    // Reusable 6-6-6 histogram accumulators (kept across LCT frames when useLct is enabled)
     this._histWeight = null;
     this._histSumR = null;
     this._histSumG = null;
@@ -120,6 +167,24 @@ export class GifEncoder {
     this._histSumB = new Float64Array(HIST6_SIZE);
     this._usedCells = new Int32Array(HIST6_SIZE);
     this._usedLen = 0;
+    this._sortBuckets = Array.from({ length: 64 }, () => []);
+  }
+
+  _resetHistogramUsed() {
+    if (!this._histWeight) return;
+    const hw = this._histWeight;
+    const hr = this._histSumR;
+    const hg = this._histSumG;
+    const hb = this._histSumB;
+    const used = this._usedCells;
+    for (let i = 0; i < this._usedLen; i++) {
+      const c = used[i];
+      hw[c] = 0;
+      hr[c] = 0;
+      hg[c] = 0;
+      hb[c] = 0;
+    }
+    this._usedLen = 0;
   }
 
   _releaseHistogramBuffers() {
@@ -132,16 +197,35 @@ export class GifEncoder {
     this._sortBuckets = null;
   }
 
+  _ensureLctCache() {
+    if (!this._lctCacheKeys) {
+      this._lctCacheKeys = new Int32Array(RGB_CACHE_SIZE);
+      this._lctCacheGen = new Uint16Array(RGB_CACHE_SIZE);
+      this._lctCacheVals = new Uint8Array(RGB_CACHE_SIZE);
+      this._lctCacheErrs = new Int32Array(RGB_CACHE_SIZE);
+    }
+    this._lctGen++;
+    if (this._lctGen >= 65535) {
+      this._lctCacheGen.fill(0);
+      this._lctGen = 1;
+    }
+  }
+
+  _ensureFsBuffers() {
+    if (this._fsCurR) return;
+    const len = this.width + 2;
+    this._fsCurR = new Float32Array(len);
+    this._fsCurG = new Float32Array(len);
+    this._fsCurB = new Float32Array(len);
+    this._fsNxtR = new Float32Array(len);
+    this._fsNxtG = new Float32Array(len);
+    this._fsNxtB = new Float32Array(len);
+  }
+
   /**
    * Pass-1 color analysis: accumulate pixels from a sampled timelapse frame.
    * When `prevSampleRgba` is supplied, newly changed pixels receive higher voting weight
    * so brief strokes and rare saturated accents stay represented in the shared 255-color palette.
-   *
-   * @param {Uint8ClampedArray|Uint8Array} rgba
-   * @param {object} [opts]
-   * @param {number} [opts.baseWeight=1]
-   * @param {Uint8ClampedArray|Uint8Array|null} [opts.prevSampleRgba=null]
-   * @param {boolean} [opts.isFinal=false]
    */
   collectPaletteSample(rgba, { baseWeight = 1, prevSampleRgba = null, isFinal = false } = {}) {
     this._ensureHistogramBuffers();
@@ -181,21 +265,13 @@ export class GifEncoder {
     this._usedLen = usedLen;
   }
 
-  /**
-   * Finalize the 255-color Global Color Table (leaving 1 slot for transparency)
-   * from all Pass-1 samples and write the GIF89a header + Global Color Table.
-   */
-  finalizeGlobalPalette() {
-    if (this.headerWritten) return;
-
-    const maxOpaque = 255;
-    let pal;
-
+  _buildPaletteFromHistogram(maxOpaque = 255) {
     if (!this._histWeight || this._usedLen === 0) {
-      pal = new Uint8Array([255, 255, 255]);
-    } else if (this._usedLen <= maxOpaque) {
+      return new Uint8Array([255, 255, 255]);
+    }
+    if (this._usedLen <= maxOpaque) {
       const len = this._usedLen;
-      pal = new Uint8Array(len * 3);
+      const pal = new Uint8Array(len * 3);
       for (let i = 0; i < len; i++) {
         const c = this._usedCells[i];
         const w = this._histWeight[c] || 1;
@@ -204,65 +280,77 @@ export class GifEncoder {
         pal[o + 1] = Math.min(255, Math.max(0, Math.round(this._histSumG[c] / w)));
         pal[o + 2] = Math.min(255, Math.max(0, Math.round(this._histSumB[c] / w)));
       }
-    } else {
-      this._sortBuckets = Array.from({ length: 64 }, () => []);
-      const boxes = [this._makeBox(0, this._usedLen)];
-
-      while (boxes.length < maxOpaque) {
-        let bestIdx = -1;
-        let bestScore = -1;
-        for (let i = 0; i < boxes.length; i++) {
-          const bx = boxes[i];
-          if (bx.end - bx.start < 2 || bx.maxSpan <= 0) continue;
-          // Sub-linear population weight preserves rare vivid brush hues & soft tonal nuances
-          const score = bx.maxSpan * Math.pow(bx.pop, 0.30);
-          if (score > bestScore) {
-            bestScore = score;
-            bestIdx = i;
-          }
-        }
-        if (bestIdx === -1) break;
-
-        const box = boxes[bestIdx];
-        this._sortCellsRange(box.start, box.end, box.axis);
-
-        const halfPop = box.pop * 0.5;
-        let accPop = 0;
-        let splitAt = box.start + 1;
-        for (let i = box.start; i < box.end - 1; i++) {
-          accPop += this._histWeight[this._usedCells[i]];
-          splitAt = i + 1;
-          if (accPop >= halfPop) break;
-        }
-
-        boxes[bestIdx] = this._makeBox(box.start, splitAt);
-        boxes.push(this._makeBox(splitAt, box.end));
-      }
-
-      pal = new Uint8Array(boxes.length * 3);
-      for (let i = 0; i < boxes.length; i++) {
-        const bx = boxes[i];
-        let sr = 0;
-        let sg = 0;
-        let sb = 0;
-        let tot = 0;
-        for (let j = bx.start; j < bx.end; j++) {
-          const c = this._usedCells[j];
-          sr += this._histSumR[c];
-          sg += this._histSumG[c];
-          sb += this._histSumB[c];
-          tot += this._histWeight[c];
-        }
-        const o = i * 3;
-        if (tot > 0) {
-          pal[o] = Math.min(255, Math.max(0, Math.round(sr / tot)));
-          pal[o + 1] = Math.min(255, Math.max(0, Math.round(sg / tot)));
-          pal[o + 2] = Math.min(255, Math.max(0, Math.round(sb / tot)));
-        }
-      }
+      return pal;
     }
 
-    this._releaseHistogramBuffers();
+    const boxes = [this._makeBox(0, this._usedLen)];
+    while (boxes.length < maxOpaque) {
+      let bestIdx = -1;
+      let bestScore = -1;
+      for (let i = 0; i < boxes.length; i++) {
+        const bx = boxes[i];
+        if (bx.end - bx.start < 2 || bx.maxSpan <= 0) continue;
+        const score = bx.maxSpan * Math.pow(bx.pop, 0.30);
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) break;
+
+      const box = boxes[bestIdx];
+      this._sortCellsRange(box.start, box.end, box.axis);
+
+      const halfPop = box.pop * 0.5;
+      let accPop = 0;
+      let splitAt = box.start + 1;
+      for (let i = box.start; i < box.end - 1; i++) {
+        accPop += this._histWeight[this._usedCells[i]];
+        splitAt = i + 1;
+        if (accPop >= halfPop) break;
+      }
+
+      boxes[bestIdx] = this._makeBox(box.start, splitAt);
+      boxes.push(this._makeBox(splitAt, box.end));
+    }
+
+    const pal = new Uint8Array(boxes.length * 3);
+    for (let i = 0; i < boxes.length; i++) {
+      const bx = boxes[i];
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let tot = 0;
+      for (let j = bx.start; j < bx.end; j++) {
+        const c = this._usedCells[j];
+        sr += this._histSumR[c];
+        sg += this._histSumG[c];
+        sb += this._histSumB[c];
+        tot += this._histWeight[c];
+      }
+      const o = i * 3;
+      if (tot > 0) {
+        pal[o] = Math.min(255, Math.max(0, Math.round(sr / tot)));
+        pal[o + 1] = Math.min(255, Math.max(0, Math.round(sg / tot)));
+        pal[o + 2] = Math.min(255, Math.max(0, Math.round(sb / tot)));
+      }
+    }
+    return pal;
+  }
+
+  /**
+   * Finalize the 255-color Global Color Table (leaving 1 slot for transparency)
+   * from all Pass-1 samples and write the GIF89a header + Global Color Table.
+   */
+  finalizeGlobalPalette() {
+    if (this.headerWritten) return;
+
+    const pal = this._buildPaletteFromHistogram(255);
+    if (this.useLct) {
+      this._resetHistogramUsed();
+    } else {
+      this._releaseHistogramBuffers();
+    }
 
     this.globalPalette = pal;
     this.opaqueCount = pal.length / 3;
@@ -362,12 +450,10 @@ export class GifEncoder {
     w.writeU16(this.height);
 
     const gctBits = (this.gctMinCodeSize - 1) & 0x07;
-    // Packed: GCT=1, colorRes=7 (8-bit source), sort=0, gctSize=gctBits
     w.writeByte(0x80 | 0x70 | gctBits);
     w.writeByte(0); // Background color index
     w.writeByte(0); // Pixel aspect ratio
 
-    // Global Color Table immediately follows Logical Screen Descriptor
     const pal = this.globalPalette;
     w.writeBytes(pal, 0, pal.length);
     const padBytes = this.gctCount * 3 - pal.length;
@@ -377,7 +463,6 @@ export class GifEncoder {
       w.pos += padBytes;
     }
 
-    // NETSCAPE2.0 application extension for looping
     if (this.loopCount >= 0) {
       w.writeByte(0x21);
       w.writeByte(0xff);
@@ -390,28 +475,68 @@ export class GifEncoder {
     }
   }
 
-  _lookupGlobalColor(r, g, b) {
+  _lookupPaletteColor(pal, count, r, g, b, isLocal) {
     const key = (r << 16) | (g << 8) | b;
     let slot = ((key * 2654435761) >>> 16) & RGB_CACHE_MASK;
-    let probes = 0;
-    const cacheKeys = this.cacheKeys;
-    const cacheVals = this.cacheVals;
-    const cacheErrs = this.cacheErrs;
 
-    while (cacheKeys[slot] !== -1 && probes < 12) {
-      if (cacheKeys[slot] === key) {
-        this._lastLookupErr = cacheErrs[slot];
-        return cacheVals[slot];
+    if (!isLocal) {
+      const cacheKeys = this.cacheKeys;
+      const cacheVals = this.cacheVals;
+      const cacheErrs = this.cacheErrs;
+      let probes = 0;
+      while (cacheKeys[slot] !== -1 && probes < 12) {
+        if (cacheKeys[slot] === key) {
+          this._lastLookupErr = cacheErrs[slot];
+          return cacheVals[slot];
+        }
+        slot = (slot + 1) & RGB_CACHE_MASK;
+        probes++;
+      }
+
+      let bestDist = 0x7fffffff;
+      let bestIdx = 0;
+      for (let i = 0, o = 0; i < count; i++, o += 3) {
+        const dr = r - pal[o];
+        const distR = 2 * dr * dr;
+        if (distR >= bestDist) continue;
+        const dg = g - pal[o + 1];
+        const distRG = distR + 4 * dg * dg;
+        if (distRG >= bestDist) continue;
+        const db = b - pal[o + 2];
+        const dist = distRG + 3 * db * db;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+          if (dist === 0) break;
+        }
+      }
+
+      if (cacheKeys[slot] === -1) {
+        cacheKeys[slot] = key;
+        cacheVals[slot] = bestIdx;
+        cacheErrs[slot] = bestDist;
+      }
+      this._lastLookupErr = bestDist;
+      return bestIdx;
+    }
+
+    const gen = this._lctGen;
+    const lKeys = this._lctCacheKeys;
+    const lGen = this._lctCacheGen;
+    const lVals = this._lctCacheVals;
+    const lErrs = this._lctCacheErrs;
+    let probes = 0;
+    while (lGen[slot] === gen && probes < 12) {
+      if (lKeys[slot] === key) {
+        this._lastLookupErr = lErrs[slot];
+        return lVals[slot];
       }
       slot = (slot + 1) & RGB_CACHE_MASK;
       probes++;
     }
 
-    const pal = this.globalPalette;
-    const count = this.opaqueCount;
     let bestDist = 0x7fffffff;
     let bestIdx = 0;
-
     for (let i = 0, o = 0; i < count; i++, o += 3) {
       const dr = r - pal[o];
       const distR = 2 * dr * dr;
@@ -428,10 +553,11 @@ export class GifEncoder {
       }
     }
 
-    if (cacheKeys[slot] === -1) {
-      cacheKeys[slot] = key;
-      cacheVals[slot] = bestIdx;
-      cacheErrs[slot] = bestDist;
+    if (lGen[slot] !== gen) {
+      lGen[slot] = gen;
+      lKeys[slot] = key;
+      lVals[slot] = bestIdx;
+      lErrs[slot] = bestDist;
     }
     this._lastLookupErr = bestDist;
     return bestIdx;
@@ -439,8 +565,6 @@ export class GifEncoder {
 
   /**
    * Append an RGBA frame (`width * height * 4` Uint8ClampedArray / Uint8Array).
-   * @param {Uint8ClampedArray|Uint8Array} rgba
-   * @param {number} delayMs Frame duration in milliseconds
    */
   addFrame(rgba, delayMs = 100) {
     if (!this.headerWritten) {
@@ -452,22 +576,25 @@ export class GifEncoder {
     const w = this.width;
     const h = this.height;
     const prevSrc = this.prevCommittedSrcRgb;
+    const prevDisp = this.prevDisplayRgb;
     const prevIdx = this.prevIndices;
     const scratch = this.frameScratchIndices;
-    const transIndex = this.transIndex;
+    const dm = this.diffMax;
+    const ds = this.diffSum;
 
     let minX = 0;
     let minY = 0;
     let maxX = w - 1;
     let maxY = h - 1;
+    let candCount = w * h;
 
     if (this.hasFirstFrame) {
       minX = w;
       minY = h;
       maxX = -1;
       maxY = -1;
+      candCount = 0;
 
-      // Compare against last committed source RGB so palette error and faint JPEG wobble do not re-encode static canvas
       for (let y = 0; y < h; y++) {
         const rowOff = y * w;
         for (let x = 0; x < w; x++) {
@@ -481,7 +608,8 @@ export class GifEncoder {
           const adG = dg < 0 ? -dg : dg;
           const adB = db < 0 ? -db : db;
           const maxC = adR > adG ? (adR > adB ? adR : adB) : (adG > adB ? adG : adB);
-          if (maxC > 5 || (adR + adG + adB) > 11) {
+          if (maxC > dm || (adR + adG + adB) > ds) {
+            candCount++;
             if (x < minX) minX = x;
             if (x > maxX) maxX = x;
             if (y < minY) minY = y;
@@ -504,17 +632,144 @@ export class GifEncoder {
       }
     }
 
-    // Map candidate pixels using adaptive deterministic 4x4 Bayer dithering + visual-index coalescing
+    // Decide whether to construct an adaptive Local Color Table tailored strictly to changed pixels
+    let pal = this.globalPalette;
+    let opaqueCount = this.opaqueCount;
+    let transIndex = this.transIndex;
+    let minCodeSize = this.gctMinCodeSize;
+    let isLocal = false;
+    let lctCount = 0;
+
+    if ((!this.hasFirstFrame && this.useFrame0Lct) ||
+        (this.hasFirstFrame && this.useLct && candCount >= 16)) {
+      let needLct = !this.hasFirstFrame || this.lctErrGate === 0;
+      if (!needLct) {
+        let errSum = 0;
+        let sampleCnt = 0;
+        for (let y = minY; y <= maxY; y++) {
+          const rowOff = y * w;
+          for (let x = minX; x <= maxX; x++) {
+            const p = rowOff + x;
+            const p4 = p << 2;
+            const p3 = p * 3;
+            const dr = rgba[p4] - prevSrc[p3];
+            const dg = rgba[p4 + 1] - prevSrc[p3 + 1];
+            const db = rgba[p4 + 2] - prevSrc[p3 + 2];
+            const adR = dr < 0 ? -dr : dr;
+            const adG = dg < 0 ? -dg : dg;
+            const adB = db < 0 ? -db : db;
+            const maxC = adR > adG ? (adR > adB ? adR : adB) : (adG > adB ? adG : adB);
+            if (maxC > dm || (adR + adG + adB) > ds) {
+              if ((sampleCnt & 3) === 0) {
+                this._lookupPaletteColor(this.globalPalette, this.opaqueCount, rgba[p4], rgba[p4 + 1], rgba[p4 + 2], false);
+                errSum += this._lastLookupErr;
+              }
+              sampleCnt++;
+            }
+          }
+        }
+        const checked = Math.max(1, (sampleCnt + 3) >> 2);
+        needLct = (errSum / checked) > this.lctErrGate;
+      }
+
+      if (needLct) {
+        this._ensureHistogramBuffers();
+        const hw = this._histWeight;
+        const hr = this._histSumR;
+        const hg = this._histSumG;
+        const hb = this._histSumB;
+        const used = this._usedCells;
+        let usedLen = 0;
+
+        for (let y = minY; y <= maxY; y++) {
+          const rowOff = y * w;
+          for (let x = minX; x <= maxX; x++) {
+            const p = rowOff + x;
+            const p4 = p << 2;
+            if (this.hasFirstFrame) {
+              const p3 = p * 3;
+              const dr = rgba[p4] - prevSrc[p3];
+              const dg = rgba[p4 + 1] - prevSrc[p3 + 1];
+              const db = rgba[p4 + 2] - prevSrc[p3 + 2];
+              const adR = dr < 0 ? -dr : dr;
+              const adG = dg < 0 ? -dg : dg;
+              const adB = db < 0 ? -db : db;
+              const maxC = adR > adG ? (adR > adB ? adR : adB) : (adG > adB ? adG : adB);
+              if (maxC <= dm && (adR + adG + adB) <= ds) continue;
+            }
+            const r = rgba[p4];
+            const g = rgba[p4 + 1];
+            const b = rgba[p4 + 2];
+            const cell = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
+            if (hw[cell] === 0) {
+              used[usedLen++] = cell;
+            }
+            hw[cell] += 1;
+            hr[cell] += r;
+            hg[cell] += g;
+            hb[cell] += b;
+          }
+        }
+        this._usedLen = usedLen;
+
+        if (usedLen > 0) {
+          pal = this._buildPaletteFromHistogram(255);
+          this._resetHistogramUsed();
+          opaqueCount = pal.length / 3;
+          transIndex = opaqueCount;
+          minCodeSize = Math.max(2, Math.ceil(Math.log2(Math.max(4, opaqueCount + 1))));
+          lctCount = 1 << minCodeSize;
+          isLocal = true;
+          this._ensureLctCache();
+        } else {
+          this._resetHistogramUsed();
+        }
+      }
+    }
+
+    const boxSpanW = maxX - minX + 1;
+    const fsD = this.fsDiffusion;
+    const fsClamp = this.fsClamp;
+    const fsMinErrSq = this.fsMinErrSq;
+    let curR = null, curG = null, curB = null;
+    let nxtR = null, nxtG = null, nxtB = null;
+    if (fsD > 0) {
+      this._ensureFsBuffers();
+      curR = this._fsCurR;
+      curG = this._fsCurG;
+      curB = this._fsCurB;
+      nxtR = this._fsNxtR;
+      nxtG = this._fsNxtG;
+      nxtB = this._fsNxtB;
+      curR.fill(0, 0, boxSpanW + 2);
+      curG.fill(0, 0, boxSpanW + 2);
+      curB.fill(0, 0, boxSpanW + 2);
+    }
+
     let tightMinX = w;
     let tightMinY = h;
     let tightMaxX = -1;
     let tightMaxY = -1;
     let changedPixels = 0;
+    const coalesceTol = this.coalesceTol;
+    const bayerAmp = this.bayerAmp;
+    const bayerErrSq = this.bayerErrSq;
 
     for (let y = minY; y <= maxY; y++) {
       const rowOff = y * w;
       const bayerRow = (y & 3) << 2;
-      for (let x = minX; x <= maxX; x++) {
+      const rev = fsD > 0 && ((y - minY) & 1) === 1;
+      if (fsD > 0) {
+        nxtR.fill(0, 0, boxSpanW + 2);
+        nxtG.fill(0, 0, boxSpanW + 2);
+        nxtB.fill(0, 0, boxSpanW + 2);
+      }
+
+      const startX = rev ? maxX : minX;
+      const endX = rev ? minX - 1 : maxX + 1;
+      const stepX = rev ? -1 : 1;
+
+      for (let x = startX; x !== endX; x += stepX) {
         const p = rowOff + x;
         const p4 = p << 2;
         const p3 = p * 3;
@@ -530,17 +785,30 @@ export class GifEncoder {
           const adG = dg < 0 ? -dg : dg;
           const adB = db < 0 ? -db : db;
           const maxC = adR > adG ? (adR > adB ? adR : adB) : (adG > adB ? adG : adB);
-          if (maxC <= 5 && (adR + adG + adB) <= 11) {
+          if (maxC <= dm && (adR + adG + adB) <= ds) {
             scratch[p] = transIndex;
             continue;
           }
         }
 
-        let ci = this._lookupGlobalColor(r, g, b);
+        let tr = r;
+        let tg = g;
+        let tb = b;
+        const bx = x - minX + 1;
+        if (fsD > 0) {
+          tr = (r + curR[bx] + 0.5) | 0;
+          tg = (g + curG[bx] + 0.5) | 0;
+          tb = (b + curB[bx] + 0.5) | 0;
+          if (tr < 0) tr = 0; else if (tr > 255) tr = 255;
+          if (tg < 0) tg = 0; else if (tg > 255) tg = 255;
+          if (tb < 0) tb = 0; else if (tb > 255) tb = 255;
+        }
+
+        let ci = this._lookupPaletteColor(pal, opaqueCount, tr, tg, tb, isLocal);
         const errSq = this._lastLookupErr;
-        // Apply deterministic Bayer dithering only on colors falling between palette entries
-        if (errSq > 180) {
-          const amp = Math.min(1.0, (Math.sqrt(errSq) - 13.0) / 22.0) * 20.0;
+
+        if (bayerAmp > 0 && errSq > bayerErrSq) {
+          const amp = Math.min(1.0, (Math.sqrt(errSq) - 20.5) / 25.0) * bayerAmp;
           const off = BAYER_4X4[bayerRow | (x & 3)] * amp;
           let dr = (r + off + 0.5) | 0;
           let dg = (g + off + 0.5) | 0;
@@ -548,14 +816,59 @@ export class GifEncoder {
           if (dr < 0) dr = 0; else if (dr > 255) dr = 255;
           if (dg < 0) dg = 0; else if (dg > 255) dg = 255;
           if (db < 0) db = 0; else if (db > 255) db = 255;
-          ci = this._lookupGlobalColor(dr, dg, db);
+          ci = this._lookupPaletteColor(pal, opaqueCount, dr, dg, db, isLocal);
         }
 
-        if (this.hasFirstFrame && ci === prevIdx[p]) {
+        const co = ci * 3;
+        const pr = pal[co];
+        const pg = pal[co + 1];
+        const pb = pal[co + 2];
+
+        if (fsD > 0 && errSq > fsMinErrSq) {
+          let er = (tr - pr) * fsD;
+          let eg = (tg - pg) * fsD;
+          let eb = (tb - pb) * fsD;
+          if (er > fsClamp) er = fsClamp; else if (er < -fsClamp) er = -fsClamp;
+          if (eg > fsClamp) eg = fsClamp; else if (eg < -fsClamp) eg = -fsClamp;
+          if (eb > fsClamp) eb = fsClamp; else if (eb < -fsClamp) eb = -fsClamp;
+          curR[bx + stepX] += er * 0.4375;
+          curG[bx + stepX] += eg * 0.4375;
+          curB[bx + stepX] += eb * 0.4375;
+          nxtR[bx - stepX] += er * 0.1875;
+          nxtG[bx - stepX] += eg * 0.1875;
+          nxtB[bx - stepX] += eb * 0.1875;
+          nxtR[bx] += er * 0.3125;
+          nxtG[bx] += eg * 0.3125;
+          nxtB[bx] += eb * 0.3125;
+          nxtR[bx + stepX] += er * 0.0625;
+          nxtG[bx + stepX] += eg * 0.0625;
+          nxtB[bx + stepX] += eb * 0.0625;
+        }
+
+        let sameVisual = false;
+        if (this.hasFirstFrame) {
+          if (!isLocal && prevIdx[p] === ci && pr === prevDisp[p3] && pg === prevDisp[p3 + 1] && pb === prevDisp[p3 + 2]) {
+            sameVisual = true;
+          } else {
+            const vdR = pr - prevDisp[p3];
+            const vdG = pg - prevDisp[p3 + 1];
+            const vdB = pb - prevDisp[p3 + 2];
+            if ((vdR < 0 ? -vdR : vdR) <= coalesceTol &&
+                (vdG < 0 ? -vdG : vdG) <= coalesceTol &&
+                (vdB < 0 ? -vdB : vdB) <= coalesceTol) {
+              sameVisual = true;
+            }
+          }
+        }
+
+        if (sameVisual) {
           scratch[p] = transIndex;
         } else {
           scratch[p] = ci;
-          prevIdx[p] = ci;
+          if (!isLocal) prevIdx[p] = ci;
+          prevDisp[p3] = pr;
+          prevDisp[p3 + 1] = pg;
+          prevDisp[p3 + 2] = pb;
           prevSrc[p3] = r;
           prevSrc[p3 + 1] = g;
           prevSrc[p3 + 2] = b;
@@ -566,6 +879,12 @@ export class GifEncoder {
           if (y > tightMaxY) tightMaxY = y;
         }
       }
+
+      if (fsD > 0) {
+        let tmp = curR; curR = nxtR; nxtR = tmp;
+        tmp = curG; curG = nxtG; nxtG = tmp;
+        tmp = curB; curB = nxtB; nxtB = tmp;
+      }
     }
 
     if (this.hasFirstFrame && changedPixels === 0) {
@@ -575,6 +894,10 @@ export class GifEncoder {
         this.writer.buf[this.lastDelayOffset + 1] = (this.lastDelayCs >> 8) & 0xff;
         return;
       }
+      isLocal = false;
+      pal = this.globalPalette;
+      transIndex = this.transIndex;
+      minCodeSize = this.gctMinCodeSize;
       tightMinX = 0;
       tightMinY = 0;
       tightMaxX = 0;
@@ -584,8 +907,7 @@ export class GifEncoder {
 
     const boxW = tightMaxX - tightMinX + 1;
     const boxH = tightMaxY - tightMinY + 1;
-    const boxPixels = boxW * boxH;
-    const indices = new Uint8Array(boxPixels);
+    const indices = new Uint8Array(boxW * boxH);
 
     let outPos = 0;
     let hasAnyTrans = false;
@@ -600,12 +922,11 @@ export class GifEncoder {
 
     const useTrans = this.hasFirstFrame && hasAnyTrans;
 
-    // Write Graphic Control Extension (GCE)
+    // Graphic Control Extension
     const wr = this.writer;
     wr.writeByte(0x21);
     wr.writeByte(0xf9);
     wr.writeByte(0x04);
-    // Disposal = 1 (leave in place), transparent flag = useTrans ? 1 : 0
     wr.writeByte(0x04 | (useTrans ? 0x01 : 0x00));
     this.lastDelayOffset = wr.pos;
     this.lastDelayCs = delayCs;
@@ -613,16 +934,26 @@ export class GifEncoder {
     wr.writeByte(useTrans ? (transIndex & 0xff) : 0x00);
     wr.writeByte(0x00);
 
-    // Write Image Descriptor using Global Color Table (LCT = 0)
+    // Image Descriptor (with optional Local Color Table for regional precision)
     wr.writeByte(0x2c);
     wr.writeU16(tightMinX);
     wr.writeU16(tightMinY);
     wr.writeU16(boxW);
     wr.writeU16(boxH);
-    wr.writeByte(0x00);
+    if (isLocal) {
+      wr.writeByte(0x80 | ((minCodeSize - 1) & 0x07));
+      wr.writeBytes(pal, 0, pal.length);
+      const padBytes = lctCount * 3 - pal.length;
+      if (padBytes > 0) {
+        wr.ensure(padBytes);
+        wr.buf.fill(0, wr.pos, wr.pos + padBytes);
+        wr.pos += padBytes;
+      }
+    } else {
+      wr.writeByte(0x00);
+    }
 
-    // LZW compress and write image data blocks using shared GCT minCodeSize
-    this._writeLzwImageData(indices, this.gctMinCodeSize);
+    this._writeLzwImageData(indices, minCodeSize);
     this.hasFirstFrame = true;
   }
 
@@ -709,11 +1040,22 @@ export class GifEncoder {
       subBlock[blockLen++] = bitBuf & 0xff;
     }
     flushSubBlock();
-    wr.writeByte(0x00); // Block terminator
+    wr.writeByte(0x00);
   }
 
   finish() {
-    this.writer.writeByte(0x3b); // GIF Trailer
+    this._releaseHistogramBuffers();
+    this._lctCacheKeys = null;
+    this._lctCacheGen = null;
+    this._lctCacheVals = null;
+    this._lctCacheErrs = null;
+    this._fsCurR = null;
+    this._fsCurG = null;
+    this._fsCurB = null;
+    this._fsNxtR = null;
+    this._fsNxtG = null;
+    this._fsNxtB = null;
+    this.writer.writeByte(0x3b);
     return new Blob([this.writer.toUint8Array()], { type: 'image/gif' });
   }
 }
@@ -736,12 +1078,6 @@ export function computeTargetDimensions(srcWidth, srcHeight, maxSide = 450) {
  * If the recorded sequence at `srcFps` exceeds `maxDurationSec`, the ENTIRE sequence from start
  * to end is uniformly resampled into 30 seconds at 10 FPS, collapsing identical consecutive indices
  * into longer frame delays to keep file size compact.
- *
- * @param {number} totalFrames
- * @param {number} srcFps
- * @param {number} targetFps
- * @param {number} maxDurationSec
- * @returns {Array<{ srcIndex: number, delayMs: number }>}
  */
 export function buildGifSchedule(totalFrames, srcFps = 12, targetFps = 10, maxDurationSec = 30) {
   const n = Math.max(0, totalFrames | 0);
@@ -751,8 +1087,8 @@ export function buildGifSchedule(totalFrames, srcFps = 12, targetFps = 10, maxDu
   const safeSrcFps = Math.max(1, Number(srcFps) || 12);
   const rawDuration = n / safeSrcFps;
   const outDuration = Math.min(maxDurationSec, rawDuration);
-  const maxSlots = Math.round(maxDurationSec * targetFps); // 300 slots
-  const slotDelayMs = 1000 / targetFps; // 100ms per slot
+  const maxSlots = Math.round(maxDurationSec * targetFps);
+  const slotDelayMs = 1000 / targetFps;
 
   let slotCount = Math.min(maxSlots, Math.round(outDuration * targetFps));
   if (slotCount < 2) slotCount = Math.min(n, 2);
