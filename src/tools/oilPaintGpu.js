@@ -312,7 +312,8 @@ void main() {
     localMaxZ = max(localMaxZ, sampleBladeMaxZ(u_to + vec2(-rProbe2, -rProbe2) * 0.7071, knifeWakeSpan));
   }
 
-  float digFrac = clamp(u_pressureCrush, 0.0, 1.0);
+  float viscKnife = clamp(u_viscosity, 0.0, 1.0);
+  float digFrac = clamp(u_pressureCrush * clamp(1.28 - 0.40 * viscKnife, 0.88, 1.28), 0.0, 1.0);
   float hoverMargin = 0.12;
   float digCurve = pow(digFrac, 1.12);
   float targetZ = localMaxZ * max(0.0, 1.0 - digCurve);
@@ -622,7 +623,7 @@ void main() {
       float avgCanvasZ = pickA > 0.02 ? (pickH / pickA) : 0.0;
       float covGate = smoothstep(0.025, 0.55, meanA);
       float lowLoadBoost = 1.0 + (1.0 - resVol) * 0.95;
-      float stiffShield = 1.0 - u_viscosity * 0.35;
+      float stiffShield = mix(1.24, 0.56, clamp(u_viscosity, 0.0, 1.0));
       float pickRate = (pickW > 0.03)
         ? clamp(u_pickupRatio * 0.34 * (0.4 + 0.6 * u_pressure) * thickFactor * lowLoadBoost * stiffShield * max(0.04, travelRatio) * mix(0.22, 1.0, covGate), 0.0, 0.72)
         : 0.0;
@@ -641,7 +642,9 @@ void main() {
         float moveGate = smoothstep(0.01, 0.35, u_safeDist);
         float stepMove = clamp(u_safeDist / max(3.0, u_radius * 0.45), 0.06, 1.0) * moveGate;
         float radialPush = 1.0 - 0.35 * clamp(length(sampleCenter - u_to) / max(u_radius, 2.0), 0.0, 1.0);
-        float crushCurve = smoothstep(0.04, 0.92, clamp(u_pressureCrush, 0.0, 1.0));
+        float vPick = clamp(u_viscosity, 0.0, 1.0);
+        float viscPickCrush = clamp(1.50 - 0.18 * vPick - 1.08 * vPick * vPick * vPick, 0.24, 1.50);
+        float crushCurve = clamp(smoothstep(0.04, 0.92, clamp(u_pressureCrush, 0.0, 1.0)) * viscPickCrush, 0.0, 1.0);
         float pressForce = clamp((0.14 + 0.86 * crushCurve) * (0.25 + 0.75 * u_pressure), 0.05, 1.0);
         float stepCrushFrac = clamp(pressForce * (0.16 + 0.34 * u_pickupRatio) * stepMove * radialPush, 0.0, 0.60);
         float estFlatH = extAvgZ * extMeanA * stepCrushFrac;
@@ -873,7 +876,11 @@ void main() {
 
   // Sample swept u_tip silhouette along u_from -> u_to for ALL modes so oil brushes
   // produce cohesive creamy slabs with crisp perimeter lips and zero ///// banding.
-  float spreadScale = (u_mode == 0) ? (1.0 + pow(u_pressure, 1.25) * u_pressureCrush * 0.14) : 1.0;
+  float visc = clamp(u_viscosity, 0.0, 1.0);
+  float waterFluid = 1.0 - smoothstep(0.0, 0.70, visc);
+  float honeyCohes = smoothstep(0.70, 1.0, visc);
+  float viscPushScale = clamp(0.42 - 0.34 * visc - 0.06 * visc * visc, 0.02, 0.42);
+  float spreadScale = (u_mode == 0) ? (1.0 + pow(u_pressure, 1.15) * u_pressureCrush * viscPushScale) : 1.0;
   float invR = 1.0 / max(2.0, u_radius * spreadScale);
   float sMin = max(0.0, proj - u_radius * spreadScale * 1.12);
   float sMax = min(u_safeDist, proj + u_radius * spreadScale * 1.12);
@@ -1014,8 +1021,10 @@ void main() {
 
       // As paint dries out, paint cohesion breaks: each large wet tuft contracts
       // and splits progressively into 2 -> 4 -> 8 crisp individual dry bristle lines!
+      // High viscosity honey resists breaking apart and coherently bridges minor splits.
       float clDry = 1.0 - smoothstep(0.04, 0.56, clLoad);
-      float shrinkScale = mix(1.0, 0.60, clDry * 0.74);
+      float honeyCohesion = honeyCohes * (1.0 - clDry * 0.65);
+      float shrinkScale = mix(mix(1.0, 0.60, clDry * 0.74), 1.0, honeyCohesion * 0.62);
       float tightNormD = clamp(normD / shrinkScale, 0.0, 1.0);
       float tightCoreW = clamp(1.0 - tightNormD, 0.0, 1.0);
       tightCoreW = tightCoreW * tightCoreW * (3.0 - 2.0 * tightCoreW);
@@ -1035,7 +1044,7 @@ void main() {
       float t48 = smoothstep(0.42, 0.90, clDry);
       float fiberField = mix(split2, mix(split2 * 0.30 + s4 * 0.70, s4 * 0.25 + s8 * 0.75, t48), t24);
       float fiberSharp = smoothstep(mix(0.06, 0.34, clDry), mix(0.92, 0.72, clDry), fiberField);
-      float hairMix = mix(u_hairContrast * 0.45, max(0.76, u_hairContrast), smoothstep(0.12, 0.80, clDry));
+      float hairMix = mix(u_hairContrast * 0.45, max(0.76, u_hairContrast), smoothstep(0.12, 0.80, clDry)) * (1.0 - honeyCohesion * 0.65);
       float hairShaped = mix(1.0, fiberSharp, clamp(hairMix, 0.0, 0.98));
 
       float dryCoreW = mix(coreW, tightCoreW, clDry);
@@ -1045,7 +1054,7 @@ void main() {
         covSum += wEff;
         float clHasPaint = clamp((clLoad - 0.008) / 0.14, 0.0, 1.0);
         float clHasSmudge = clamp((clSmudge - 0.004) / 0.22, 0.0, 1.0);
-        float gapFloor = mix(0.76, 0.03, clDry);
+        float gapFloor = mix(mix(0.76, 0.03, clDry), 0.94, honeyCohesion * 0.75);
         float hairMask = gapFloor + (1.0 - gapFloor) * hairShaped;
         loadedCovSum += wEff * clHasPaint * hairMask;
         hairFactorSum += wEff * hairShaped;
@@ -1108,14 +1117,19 @@ void main() {
     float clumpHair = covSum > 0.001 ? clamp(hairFactorSum / covSum, 0.0, 1.0) : 0.75;
     float rawHair = mix(clumpHair, fineHair, mix(0.28, 0.22, dryStage));
 
-    // PRESSURE CRUSH TOPOLOGY:
-    // Light touch / low crush = CONVEX ROUNDED HILL peaking in center with soft clean sides!
-    // Heavy pressure / high crush = CONCAVE CRUSHED TROUGH pushing paint out to side berms!
+    // PRESSURE CRUSH & BINGHAM VISCOSITY TOPOLOGY:
+    // Watery paint (0%) obeys pressure crush strongly -> flattens & pushes out to the edges.
+    // Buttery oil (70%) keeps balanced sculptural hills & berms.
+    // Heavy honey (100%) resists flattening and coherently reassembles into a smooth convex dome!
     float crushAmt = clamp(u_pressureCrush, 0.0, 1.0);
-    float crushCurve = smoothstep(0.04, 0.92, crushAmt);
-    float hairVisibility = clamp(mix(0.18, 0.92, max(max(crushCurve, u_furrowDepth * 0.58), dryStage * 0.92)), 0.14, 0.98);
+    float baseCrushCurve = smoothstep(0.04, 0.92, crushAmt);
+    float viscCrushMult = clamp(1.50 - 0.18 * visc - 1.08 * visc * visc * visc, 0.24, 1.50);
+    float crushCurve = clamp(baseCrushCurve * viscCrushMult, 0.0, 1.0);
+    float hairReassemble = honeyCohes * 0.72 * (1.0 - dryStage * 0.60);
+    float hairVisibility = clamp(mix(0.18, 0.92, max(max(crushCurve, u_furrowDepth * 0.58), dryStage * 0.92)) * (1.0 - hairReassemble * 0.65), 0.10, 0.98);
     float dryHairSharp = smoothstep(mix(0.04, 0.26, dryStage), mix(0.96, 0.76, dryStage), rawHair);
     float hairAvg = mix(1.0, mix(0.62, 1.0, dryHairSharp) * mix(1.0, dryHairSharp, dryStage * 0.72), hairVisibility * mix(u_hairContrast, 1.0, dryStage * 0.65));
+    hairAvg = mix(hairAvg, 1.0, hairReassemble);
 
     // Continuous capsule sweep weight -> ZERO 3.5px discrete cap striping!
     float stepTravelFrac = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(2.2, u_radius * 0.30), 0.08, 1.0);
@@ -1132,14 +1146,14 @@ void main() {
     float shearBaseH = (u_stackHeight == 1) ? max(0.0, srcS.r) : 0.0;
     float shearSurfExpose = 1.0 - smoothstep(mix(0.28, 0.06, u_heightShield), mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief), shearBaseH) * smoothstep(0.0, 0.12, u_heightShield);
     float dryShearContract = mix(1.0, 0.68, dryStage * 0.65);
-    float dispScale = mix(0.95, 0.48, u_viscosity) * (0.35 + 0.65 * clamp(srcS.r * 0.22 + srcS.g, 0.0, 1.0)) * dryShearContract;
+    float dispScale = mix(1.38, 0.42, visc) * (0.35 + 0.65 * clamp(srcS.r * 0.22 + srcS.g, 0.0, 1.0)) * dryShearContract;
     float slipVelMult = (u_hasSurface == 1) ? mix(1.0, mix(0.70, 1.45, u_surfSlip), shearSurfExpose) : 1.0;
     float tanSign = (dot(sTangent, sDir) >= 0.0) ? 1.0 : -1.0;
     vec2 grainPush = (u_hasSurface == 1)
-      ? (sTangent * (tanSign * u_surfChannel * 0.90) - sSlope * (u_surfChannel * 0.45)) * (1.0 - u_viscosity * 0.45) * rawBodyCov * shearSurfExpose
+      ? (sTangent * (tanSign * u_surfChannel * 0.90) - sSlope * (u_surfChannel * 0.45)) * (1.15 - visc * 0.60) * rawBodyCov * shearSurfExpose
       : vec2(0.0);
     float latNorm = clamp(dot(segRVec, sPerp) * invR * 2.0, -1.0, 1.0);
-    vec2 pullVec = (sDir * (1.2 + min(4.5, u_safeDist * 0.35)) + sPerp * (latNorm * crushCurve * 1.4) - worldTipPush * 1.4) * dispScale * slipVelMult + grainPush;
+    vec2 pullVec = (sDir * (1.2 + min(4.5, u_safeDist * 0.35)) + sPerp * (latNorm * crushCurve * mix(1.4, 2.2, waterFluid)) - worldTipPush * 1.4) * dispScale * slipVelMult + grainPush;
     float advLen = length(pullVec);
     if (advLen > 6.0) pullVec *= (6.0 / advLen);
     vec2 advUv = clamp(v_uv - pullVec * u_texel, u_uvClamp.xy, u_uvClamp.zw);
@@ -1193,20 +1207,23 @@ void main() {
     float existH = max(baseH, localAvgH * 0.85);
     float loadFactor = clamp(smoothstep(0.10, 0.44, effLoad) * (0.32 + 0.68 * effLoad), 0.0, 1.0);
     float denseFlow = clamp(u_paintSupply * u_strokeOpacity, 0.0, 1.0);
-    float rawSlabH = max(0.0, u_impasto) * 5.0 * (0.45 + 0.55 * bestBump) * normCov * loadFactor * denseFlow;
-    float hillDome = pow(clamp(1.0 - absPerp * absPerp, 0.0, 1.0), 0.72);
+    float viscHeightScale = clamp(0.16 + 1.20 * pow(visc, 1.02), 0.16, 1.38);
+    float domeRebound = honeyCohes * 0.42 * (1.0 - dryStage * 0.55);
+    float effShapeCrush = clamp(crushCurve * (1.0 - domeRebound), 0.0, 1.0);
+    float rawSlabH = max(0.0, u_impasto) * 5.0 * (0.45 + 0.55 * bestBump) * normCov * loadFactor * denseFlow * viscHeightScale;
+    float hillDome = pow(clamp(1.0 - absPerp * absPerp, 0.0, 1.0), mix(0.72, 0.56, honeyCohes));
     float convexProfile = mix(0.32, 1.38, hillDome);
-    float concaveProfile = mix(1.0, 0.20, centerMask);
-    float shapeProfile = mix(convexProfile, concaveProfile, crushCurve);
-    float sideExtrudeBoost = 1.0 + outerBermMask * crushCurve * 1.45;
-    float bermLipH = outerBermMask * crushCurve * u_impasto * (4.2 + 5.2 * crushCurve) * loadFactor * denseFlow;
+    float concaveProfile = mix(1.0, mix(0.20, 0.08, waterFluid), effShapeCrush);
+    float shapeProfile = mix(convexProfile, concaveProfile, effShapeCrush);
+    float sideExtrudeBoost = 1.0 + outerBermMask * crushCurve * mix(1.45, 0.65, honeyCohes);
+    float bermLipH = outerBermMask * crushCurve * u_impasto * (4.2 + 5.2 * crushCurve) * loadFactor * denseFlow * viscHeightScale;
     float estFreshH = rawSlabH * shapeProfile + bermLipH * sideExtrudeBoost * 0.48;
     float projH = max(existH, existH * 0.65 + estFreshH * (1.0 - dryStage * 0.55));
 
     float shieldBias = smoothstep(0.0, 0.12, u_heightShield);
     float sealFloor = mix(0.28, 0.06, u_heightShield);
     float sealTop = mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief);
-    float surfExpose = 1.0 - smoothstep(sealFloor, sealTop, projH) * shieldBias;
+    float surfExpose = (1.0 - smoothstep(sealFloor, sealTop, projH) * shieldBias) * (1.0 - honeyCohes * 0.45 * (1.0 - dryStage));
 
     // Organic multi-scale canvas grain + directional drag fibers (matches knife tooth grip)
     vec2 ogCell = floor(wp * 0.55);
@@ -1252,7 +1269,7 @@ void main() {
 
     float tailLoad = max(effLoad, maxClumpLoad * 0.65);
     float workEffort = clamp(u_pressure * 0.48 + crushCurve * 0.22 + u_paintSupply * 0.26 + srcP.a * 0.28, 0.0, 1.35);
-    float wetThresh = clamp((0.26 - workEffort * 0.44) * resistVal, -0.25, 0.34);
+    float wetThresh = clamp((0.26 - workEffort * 0.44) * resistVal + waterFluid * crushCurve * centerMask * 0.24, -0.25, 0.46);
     float dryThresh = clamp(0.34 + 0.59 * dryStage - u_pressure * 0.08, 0.26, 0.94);
     float toothThresh = mix(wetThresh, dryThresh, pow(dryStage, 0.78));
 
@@ -1291,7 +1308,13 @@ void main() {
     float dryScumbleAlpha = mix(1.0, 0.28 + 0.72 * smoothstep(0.012, 0.16, tailLoad), dryStage);
     float hairOpacityMod = mix(mix(0.88, 1.0, hairAvg), 0.78 + 0.22 * dryHairSharp, dryStage);
     float flowRate = u_paintSupply <= 0.001 ? 0.0 : clamp(0.05 + 0.95 * pow(u_paintSupply, 1.1), 0.0, 1.0);
-    float fullRaw = normCov * hairOpacityMod * toothCatch * dryScumbleAlpha * loadAlphaGate;
+    // Under heavy crush, watery (0%) paint squeezes thinner in the center & pools at pushed edges;
+    // viscous oil/honey retains opaque body across the stroke.
+    float centerPushThin = waterFluid * crushCurve * centerMask * (0.26 + 0.22 * u_pressure) * (1.0 - dryStage * 0.65);
+    float rimPoolBoost = waterFluid * crushCurve * smoothstep(0.42, 0.92, absPerp) * 0.18;
+    float viscCoatMod = clamp((1.0 - centerPushThin) + rimPoolBoost, 0.38, 1.15);
+
+    float fullRaw = clamp(normCov * viscCoatMod, 0.0, 1.0) * hairOpacityMod * toothCatch * dryScumbleAlpha * loadAlphaGate;
     float fullStep = isSameWake
       ? clamp(fullRaw * max(mix(0.26, 0.62, dryStage), wakeUpdateW / max(0.01, normCov)), 0.0, 1.0)
       : clamp(fullRaw, 0.0, 1.0);
@@ -1303,7 +1326,7 @@ void main() {
       float ds = clamp(u_safeDist / max(3.5, u_radius * 1.15), 0.004, 0.65);
       float wakeW = mix(0.32, 1.0, clamp(wakeUpdateW / max(0.01, normCov), 0.0, 1.0));
       float rateK = -log(max(0.005, 1.0 - opacCeil * flowRate));
-      float glazeShape = clamp(normCov * mix(1.0, hairOpacityMod * toothCatch, mix(0.30, 0.92, dryStage)) * dryScumbleAlpha * loadAlphaGate, 0.0, 1.0);
+      float glazeShape = clamp(normCov * viscCoatMod * mix(1.0, hairOpacityMod * toothCatch, mix(0.30, 0.92, dryStage)) * dryScumbleAlpha * loadAlphaGate, 0.0, 1.0);
       glazeStep = clamp((1.0 - exp(-rateK * ds * wakeW)) * glazeShape, 0.0, 1.0);
     }
     float freshAlpha = mix(glazeStep, clamp(fullStep * flowRate, 0.0, 1.0), smoothstep(0.85, 0.995, u_strokeOpacity));
@@ -1314,7 +1337,7 @@ void main() {
     vec4 smudgeEffP = (dirCarryP.a > 0.012) ? dirCarryP : localAvgP;
     float smudgeAvail = smoothstep(0.008, 0.08, max(dirCarryP.a, localAvgP.a));
     float dryFiberRake = mix(1.0, clamp(dryHairSharp * 1.25 * (0.32 + 0.68 * toothCatch), 0.0, 1.0), dryStage);
-    float visMove = mix(0.28 + 0.44 * (1.0 - u_viscosity) + 0.28 * u_pickupRatio, 0.58 + 0.42 * u_pickupRatio, dryStage);
+    float visMove = mix(0.24 + 0.56 * (1.0 - visc) + 0.24 * u_pickupRatio, 0.58 + 0.42 * u_pickupRatio, dryStage);
     float smudgeMoveW = clamp(
       max(wakeUpdateW, physWakeW * (0.35 + 0.65 * max(u_pressure, crushCurve * 0.85))) * dryFiberRake * visMove * smudgeAvail,
       0.0,
@@ -1354,10 +1377,10 @@ void main() {
           // Flattening thick z-height keeps paint opaque as it spreads into a thinner weave-hugging coat.
           float zCoverFloor = smoothstep(0.015, 0.22, existH);
           float conservEqA = max(max(localAvgP.a, dirCarryP.a), zCoverFloor);
-          float thinWipe = (1.0 - zCoverFloor) * clamp(crushCurve * u_pressure * dryStage * 0.12, 0.0, 0.12);
+          float thinWipe = (1.0 - zCoverFloor * (1.0 - waterFluid * 0.45)) * clamp(crushCurve * u_pressure * mix(0.12, 0.34, waterFluid) * (1.0 - honeyCohes * 0.75), 0.0, 0.34);
           float eqA = clamp(conservEqA * (1.0 - thinWipe), 0.0, 1.0);
           outBaseA = (srcP.a > eqA)
-            ? mix(srcP.a, eqA, clamp(smudgeMoveW * 0.22, 0.0, 0.25))
+            ? mix(srcP.a, eqA, clamp(smudgeMoveW * mix(0.22, 0.48, waterFluid), 0.0, 0.48))
             : srcP.a;
         }
         vec3 safeSrcCol = srcP.a > 0.006 ? clamp(srcP.rgb / srcP.a, 0.0, 1.0) : dragCol;
@@ -1399,7 +1422,8 @@ void main() {
 
     // Heightfield Geometry & Mass-Conserving Spread:
     // Fresh impasto relief ONLY applies while brush holds paint mass; at <= 10% (8% dirty ghost tail), mass is 0!
-    float freshMicroTex = (hairAvg - 0.85) * u_impasto * (0.85 + 3.0 * crushCurve) * u_furrowDepth * loadFactor * denseFlow;
+    float furrowViscMod = mix(0.45, 1.0, smoothstep(0.0, 0.55, visc)) * (1.0 - honeyCohes * 0.52 * (1.0 - dryStage));
+    float freshMicroTex = (hairAvg - 0.85) * u_impasto * (0.85 + 3.0 * effShapeCrush) * u_furrowDepth * loadFactor * denseFlow * viscHeightScale * furrowViscMod;
 
     float toothRelief = (u_hasSurface == 1) ? mix(1.0, 0.72 + 0.56 * sHeight, clamp(u_surfRelief * surfExpose, 0.0, 1.0)) : 1.0;
     float baseSlabH = rawSlabH * toothRelief * mix(1.0, toothCatch, dryStage * 0.85);
@@ -1413,10 +1437,10 @@ void main() {
       float carryPullW = clamp(dryCarryTarget * 0.78 * dryStage, 0.0, 0.68);
       advectedH = mix(advectedH, max(advectedH, carryTargetH), carryPullW);
     }
-    float crushDrop = crushCurve * centerMask * (0.08 + 0.40 * u_pressure) * physWakeW;
-    float crushedCenterH = advectedH * (1.0 - clamp(crushDrop, 0.0, 0.62));
-    float displacedPool = advectedH * crushCurve * (0.12 + 0.24 * u_pressure);
-    float bermLift = outerBermMask * physWakeW * displacedPool * 0.52;
+    float crushDrop = crushCurve * centerMask * (0.08 + 0.40 * u_pressure) * physWakeW * mix(1.0, 0.35, honeyCohes);
+    float crushedCenterH = advectedH * (1.0 - clamp(crushDrop, 0.0, mix(0.62, 0.80, waterFluid)));
+    float displacedPool = advectedH * crushCurve * (0.12 + 0.24 * u_pressure) * mix(1.0, 0.45, honeyCohes);
+    float bermLift = outerBermMask * physWakeW * displacedPool * mix(0.52, 0.24, waterFluid);
     float pushedH = min(maxExistH, crushedCenterH + bermLift);
     float dryFurrowDepth = clamp(u_furrowDepth * 0.44 + crushCurve * 0.14, 0.04, 0.42);
     float furrowFactor = 1.0 - (1.0 - clamp(hairAvg, 0.25, 1.0)) * dryFurrowDepth * physWakeW * dryStage;
@@ -1441,12 +1465,26 @@ void main() {
       float slabMixW = clamp(wakeUpdateW * 0.72, 0.0, 1.0);
       float loadedH = mix(smoothLongH, max(wakeConservedH, effFreshSlabTarget), slabMixW);
       nextH = mix(wakeConservedH, loadedH, smoothstep(0.01, 0.12, loadFactor));
+      if (honeyCohes > 0.01 || waterFluid > 0.01) {
+        vec2 stepP1 = sPerp * (1.6 * u_texel);
+        float hP1 = texture(u_state, clamp(v_uv + stepP1, u_uvClamp.xy, u_uvClamp.zw)).r;
+        float hM1 = texture(u_state, clamp(v_uv - stepP1, u_uvClamp.xy, u_uvClamp.zw)).r;
+        float smoothAcrossH = (hP1 + hM1) * 0.5;
+        float interiorGate = smoothstep(0.28, 0.72, rawBodyCov);
+        if (honeyCohes > 0.01) {
+          nextH = mix(nextH, max(nextH * 0.94, smoothAcrossH), honeyCohes * 0.36 * interiorGate);
+        }
+        if (waterFluid > 0.01) {
+          nextH = mix(nextH, min(nextH, smoothAcrossH * 0.88), waterFluid * 0.30 * interiorGate);
+        }
+      }
     }
     if (finalP.a <= 0.002) nextH = 0.0;
 
     // Gate specular gloss strictly to genuinely loaded paint; empty/drying bristles progressively dry scuffed paint
     float freshWetLoad = smoothstep(0.45, 0.85, loadAvg);
     float freshWet = normCov * freshWetLoad * loadFactor * smoothstep(0.05, 0.30, u_impasto) * denseFlow * toothCatch;
+    freshWet = clamp(freshWet * mix(0.68, 1.24, visc), 0.0, 1.0);
     float baseWet = mix(srcS.g, dirCarryWet * mix(0.92, 0.16, dryStage), clamp(smudgeMoveW * 1.15, 0.0, 1.0));
     float wipeDry = clamp(dryStage * physWakeW * (0.45 + 0.55 * max(u_pressure, crushCurve)), 0.0, 0.94);
     float scuffedWet = baseWet * (1.0 - wipeDry);
@@ -1614,7 +1652,7 @@ void main() {
 
   float bladeCov = smoothstep(0.16, 0.48, maxTipA);
   float bladeMove = smoothstep(0.01, 0.14, u_safeDist);
-  float digFrac = clamp(u_pressureCrush, 0.0, 1.0);
+  float digFrac = clamp(u_pressureCrush * clamp(1.28 - 0.40 * visc, 0.88, 1.28), 0.0, 1.0);
   float curH = (u_stackHeight == 1) ? max(0.0, srcS.r) : 0.0;
 
   float hoverMargin = 0.12;
@@ -1646,7 +1684,7 @@ void main() {
     }
     float latSignOut = dot(segRVec, sPerp) >= 0.0 ? 1.0 : -1.0;
     vec2 inwardDirWorld = -sPerp * latSignOut;
-    float reachPx = clamp(2.0 + squeezeSource * min(7.0, u_radius * 0.14), 2.0, 8.0);
+    float reachPx = clamp(2.0 + squeezeSource * min(7.0, u_radius * 0.14) * mix(1.30, 0.78, visc), 2.0, 9.5);
     float inTipHit = 0.0;
     float edgeProx = 0.0;
     for (int m = 1; m <= 3; m++) {
@@ -1674,7 +1712,7 @@ void main() {
     float beadSrcA = clamp(max(bladeAlpha, srcP.a * hitTall), 0.0, 1.0);
     float beadA = clamp(beadMask * (0.32 + 0.62 * bladeMass) * u_paintSupply * u_strokeOpacity * squeezeStep * beadSrcA, 0.0, 0.94);
     float beadH = (u_stackHeight == 1)
-      ? clamp(beadMask * squeezeSource * u_impasto * (0.60 + 0.40 * bladeMass) * clamp(0.18 + 0.82 * beadSrcA, 0.0, 1.0), 0.0, 4.5)
+      ? clamp(beadMask * squeezeSource * u_impasto * (0.60 + 0.40 * bladeMass) * clamp(0.18 + 0.82 * beadSrcA, 0.0, 1.0) * clamp(0.35 + 0.93 * visc, 0.35, 1.32), 0.0, 4.5)
       : 0.0;
     vec4 nextBeadP = srcP;
     if (beadA > 0.004 && u_alphaLock == 0) {
@@ -1720,7 +1758,7 @@ void main() {
 
   // Pure stroke-aligned forward shear (zero unprovoked lateralPush -> zero bell shape or interior streaks!)
   float cutContact = max(hitTall, scrapeCanvas * smoothstep(0.015, 0.12, srcP.a));
-  float forwardDrag = clamp(max(u_safeDist, 0.65) * (0.48 + 0.34 * digFrac) * (1.02 - u_viscosity * 0.14), 0.0, 2.8) * bladeMove;
+  float forwardDrag = clamp(max(u_safeDist, 0.65) * (0.48 + 0.34 * digFrac) * mix(1.42, 0.68, visc), 0.0, 3.6) * bladeMove;
   vec2 pullVec = sDir * forwardDrag;
   vec2 uvBack = clamp(v_uv - pullVec * u_texel, u_uvClamp.xy, u_uvClamp.zw);
   if (!inSelWorld(u_simOrigin + uvBack * 1024.0)) uvBack = v_uv;
@@ -1897,7 +1935,8 @@ void main() {
   float clampedBackH = (curH > knifeZ) ? min(hBack, knifeZ) : curH;
   float shearedH = mix(clampedCurH, clampedBackH, clamp(localShearW * 0.70, 0.0, 0.80));
   float alphaThickness = clamp(0.18 + 0.82 * bladeAlpha, 0.0, 1.0);
-  float carriedSpreadH = bladeMass * contactMask * bladeCov * u_impasto * (0.50 * (1.0 - digFrac * 0.42) + min(0.35, bladeZCarry * 0.09)) * depActive * alphaThickness;
+  float knifeHeightVisc = clamp(0.28 + 1.03 * pow(visc, 1.02), 0.28, 1.32);
+  float carriedSpreadH = bladeMass * contactMask * bladeCov * u_impasto * (0.50 * (1.0 - digFrac * 0.42) + min(0.35, bladeZCarry * 0.09)) * depActive * alphaThickness * knifeHeightVisc;
   float fillRoom = max(0.0, knifeZ - shearedH);
   float carriedFilmH = clamp(carriedSpreadH * 0.78, 0.0, 1.25);
   float addedH = max(min(fillRoom, carriedSpreadH), carriedFilmH);

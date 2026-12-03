@@ -474,14 +474,15 @@ class OilBristleModel {
       this.spineBendY = 0;
       this.splayMemory = 0;
     } else {
-      const comply = 0.85 - viscosity * 0.55;
-      const targetBendX = -dirX * Math.min(0.24, dist * 0.018) * comply;
-      const targetBendY = -dirY * Math.min(0.24, dist * 0.018) * comply;
+      const comply = 1.15 - viscosity * 0.65;
+      const targetBendX = -dirX * Math.min(0.28, dist * 0.020) * comply;
+      const targetBendY = -dirY * Math.min(0.28, dist * 0.020) * comply;
       this.spineBendX = this.spineBendX * 0.68 + targetBendX * 0.32;
       this.spineBendY = this.spineBendY * 0.68 + targetBendY * 0.32;
 
-      const heavyPress = Math.max(0.0, (pressure - 0.35) / 0.65);
-      const targetSplay = Math.pow(heavyPress, 1.35) * (0.14 + 0.26 * pressureCrush);
+      const viscSplayScale = 1.65 - viscosity * 1.15;
+      const heavyPress = Math.max(0.0, (pressure - 0.25) / 0.75);
+      const targetSplay = Math.pow(heavyPress, 1.25) * (0.14 + 0.30 * pressureCrush) * viscSplayScale;
       if (targetSplay >= this.splayMemory) {
         this.splayMemory = this.splayMemory * 0.40 + targetSplay * 0.60;
       } else {
@@ -490,8 +491,9 @@ class OilBristleModel {
       }
     }
 
-    const splaySpread = isRigidBlade ? 1.0 : (1.0 + this.splayMemory * 0.20);
-    const clumpWidthScale = isRigidBlade ? 1.0 : (0.90 + 0.22 * pressure * (0.4 + 0.6 * pressureCrush));
+    const splaySpread = isRigidBlade ? 1.0 : (1.0 + this.splayMemory * 0.28);
+    const clumpViscWidth = 1.28 - viscosity * 0.50;
+    const clumpWidthScale = isRigidBlade ? 1.0 : (0.90 + 0.22 * pressure * (0.4 + 0.6 * pressureCrush) * clumpViscWidth);
 
     // Paint load depletion tracking (strictly proportional to travel distance & flow rate across subdivided substeps)
     const sizeRatio = Math.max(0.4, Math.min(2.6, (radius * 2) / 50.0));
@@ -1211,7 +1213,8 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
       clumpSizeScale: isRigidBlade ? 1.0 : clumpSizeScale,
       snapRot: didSnapAngle
     });
-    sweepR = isRigidBlade ? (radius * 1.38) : (radius * (1.28 + _bristleModel.splayMemory * 0.45));
+    const viscSpreadPad = (modeInt === 0) ? ((1.0 - viscosity) * pressureCrush * Math.pow(effPressure, 1.1) * 0.36) : 0.0;
+    sweepR = isRigidBlade ? (radius * 1.38) : (radius * (1.28 + _bristleModel.splayMemory * 0.48 + viscSpreadPad));
     minX = Math.min(stepInfo.minX, Math.min(from.x, to.x) - sweepR);
     minY = Math.min(stepInfo.minY, Math.min(from.y, to.y) - sweepR);
     maxX = Math.max(stepInfo.maxX, Math.max(from.x, to.x) + sweepR);
