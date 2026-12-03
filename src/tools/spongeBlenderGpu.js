@@ -966,7 +966,7 @@ export function renderSpongePreviewCanvas(ctx, w, h, engine, spongeState, oilSet
     const tmp = document.createElement('canvas');
     tmp.width = w;
     tmp.height = h;
-    const tctx = tmp.getContext('2d');
+    const tctx = tmp.getContext('2d', { willReadFrequently: true });
     if (tctx) {
       tctx.translate(cx, cy);
       tctx.rotate(rotRad);

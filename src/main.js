@@ -1376,6 +1376,10 @@ class App {
           solver = await warmOilSolverAsync(this.engine, compileOpts);
         } else {
           solver = await warmFluidSolverAsync(this.engine, compileOpts);
+          if (isLazy && solver && !shouldAbort()) {
+            const oilSolver = await warmOilSolverAsync(this.engine, compileOpts);
+            if (!oilSolver && !shouldAbort()) solver = null;
+          }
         }
       } else if (tool === TOOLS.AIR) {
         solver = await warmAirSolverAsync(this.engine, compileOpts);

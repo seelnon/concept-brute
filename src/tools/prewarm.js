@@ -38,7 +38,15 @@ import {
   endFluidPaintStroke,
   cancelFluidAfterEffect
 } from './fluidPaint.js';
-import { oilSettings, warmOilSolverAsync } from './oilPaint.js';
+import {
+  oilSettings,
+  warmOilSolverAsync,
+  startOilPaintStroke,
+  paintOilOnChunks,
+  endOilPaintStroke,
+  cancelOilPaintStroke,
+  clearOilPassiveArchive
+} from './oilPaint.js';
 import {
   airSettings,
   warmAirSolverAsync,
@@ -202,6 +210,8 @@ function createIsolatedGpuProxy(realGr) {
     set smudgeSolver(v) { realGr.smudgeSolver = v; },
     get fluidSolver() { return realGr.fluidSolver; },
     set fluidSolver(v) { realGr.fluidSolver = v; },
+    get oilSolver() { return realGr.oilSolver; },
+    set oilSolver(v) { realGr.oilSolver = v; },
     get airSolver() { return realGr.airSolver; },
     set airSolver(v) { realGr.airSolver = v; },
     get sumiSolver() { return realGr.sumiSolver; },
@@ -352,6 +362,7 @@ function createScratchEngine(realEngine, app, scratchChunk, gpuProxy) {
     liquifySteps: [],
     liquifyChunkData: null,
     activeFluidBrush: null,
+    activeOilBrush: null,
     activeAirBrush: null,
 
     _getChunk(cx, cy) {
@@ -636,6 +647,7 @@ function cleanupScratchResources(realEngine, scratchEngine, scratchChunk, realGr
   try { cancelWireframeStroke(scratchEngine); } catch (_) {}
   try { cancelSmudgeStroke(scratchEngine); } catch (_) {}
   try { cancelFluidAfterEffect(scratchEngine); } catch (_) {}
+  try { cancelOilPaintStroke(scratchEngine); } catch (_) {}
   try { cancelAirParticles(scratchEngine); } catch (_) {}
   try { cancelSumiStroke(scratchEngine); } catch (_) {}
   try { cancelEraserStroke(scratchEngine); } catch (_) {}
@@ -654,6 +666,13 @@ function cleanupScratchResources(realEngine, scratchEngine, scratchChunk, realGr
   try {
     clearSumiPassiveArchive(scratchEngine, null);
   } catch (_) {}
+  try {
+    clearOilPassiveArchive(scratchEngine, null);
+  } catch (_) {}
+  if (realEngine?.gpuRenderer?.oilSolver) {
+    realEngine.gpuRenderer.oilSolver.hasReservoir = false;
+    realEngine.gpuRenderer.oilSolver._beforePassiveSnap = null;
+  }
 
   const realGr = realEngine?.gpuRenderer;
   const gl = realGr?.gl;
@@ -1236,15 +1255,15 @@ export async function runPhantomToolsPrewarm(app, {
       if (isAborted()) return false;
       await nextAnimationFrame();
       if (isAborted()) return false;
-      progress(3, TOTAL_STEPS, 'FLUID PAINT', 'COMPILING OIL IMPASTO & BLENDING SHADERS...', 2.35);
+      progress(3, TOTAL_STEPS, 'FLUID PAINT', 'COMPILING OIL IMPASTO & SPONGE SHADERS...', 2.30);
       await warmOilSolverAsync(
         realEngine,
-        makeStepCompileOpts(3, 'FLUID PAINT', 'COMPILING OIL IMPASTO & BLENDING SHADERS...', 2.35, 2.70)
+        makeStepCompileOpts(3, 'FLUID PAINT', 'COMPILING OIL IMPASTO & SPONGE SHADERS...', 2.30, 2.65)
       );
       if (isAborted()) return false;
       await nextAnimationFrame();
       if (isAborted()) return false;
-      progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING FLUID IMPASTO STROKE...', 2.70);
+      progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING FLUID IMPASTO STROKE...', 2.65);
       const flStart = { x: snakeFluid[0].x, y: snakeFluid[0].y, size: 38, opacity: 1.0, color: '#ea580c', pressure: 0.95 };
       startFluidPaintStroke(scratchEngine, flStart);
 
@@ -1263,10 +1282,34 @@ export async function runPhantomToolsPrewarm(app, {
           if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
           updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: seg.to.size }, toolTag: 'FLUID' });
           const strokeT = (idx + 1) / Math.max(1, flSegments.length);
-          progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING FLUID IMPASTO STROKE...', 2.70 + strokeT * 0.30);
+          progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING FLUID IMPASTO STROKE...', 2.65 + strokeT * 0.25);
         }
       );
       endFluidPaintStroke(scratchEngine);
+      if (okFluid && !isAborted()) {
+        // Warm Porous Sponge Blender end-to-end GPU pickup/deposit/pack path cleanly
+        progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING SPONGE BLENDER...', 2.90);
+        await nextAnimationFrame();
+        if (!isAborted()) {
+          oilSettings.mode = 'blender';
+          scratchEngine.brush.tip = roundTip;
+          scratchEngine.brush.size = 34;
+          scratchEngine.brush.opacity = 0.85;
+          scratchEngine.brush.flow = 0.90;
+          const midIdx = Math.max(1, Math.floor(snakeFluid.length * 0.45));
+          const spPts = snakeFluid.slice(midIdx, Math.min(snakeFluid.length, midIdx + 5));
+          if (spPts.length >= 2) {
+            const spStart = { x: spPts[0].x, y: spPts[0].y, size: 34, opacity: 0.85, color: '#ea580c', pressure: 0.85 };
+            startOilPaintStroke(scratchEngine, spStart);
+            for (let i = 1; i < spPts.length; i++) {
+              paintOilOnChunks(scratchEngine, spPts[i - 1], spPts[i], 34, 0.85, '#ea580c', 0.85, performance.now(), spPts[i].vFactor);
+            }
+            endOilPaintStroke(scratchEngine);
+            clearOilPassiveArchive(scratchEngine, null);
+          }
+          scratchEngine.brush.tip = bristleTip;
+        }
+      }
     } finally {
       oilSettings.mode = prevOilMode;
     }

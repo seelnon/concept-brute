@@ -2218,7 +2218,7 @@ export class GpuOilSolver {
         vs: QUAD_UNIT_VS,
         fs: SPONGE_PICKUP_FS,
         label: 'Sponge:pickup',
-        tier: 'secondary',
+        tier: 'core',
         uniforms: [
           'u_reservoirPrev', 'u_clumpTex', 'u_paint', 'u_state', 'u_selMask',
           'u_workOrigin', 'u_workSize', 'u_uvClamp', 'u_clumpCount',
@@ -2233,7 +2233,7 @@ export class GpuOilSolver {
         vs: QUAD_UNIT_VS,
         fs: SPONGE_DEPOSIT_FS,
         label: 'Sponge:deposit',
-        tier: 'secondary',
+        tier: 'core',
         uniforms: [
           'u_paint', 'u_state', 'u_tip', 'u_clumpTex', 'u_reservoir', 'u_surfaceMap', 'u_selMask',
           'u_simOrigin', 'u_texel', 'u_uvClamp', 'u_from', 'u_to', 'u_dir', 'u_prevDir',
@@ -2254,7 +2254,7 @@ export class GpuOilSolver {
         vs: QUAD_UNIT_VS,
         fs: PACK_STATE_FS,
         label: 'Oil:packState',
-        tier: 'aux',
+        tier: 'core',
         uniforms: ['u_state']
       },
       {
@@ -2263,7 +2263,7 @@ export class GpuOilSolver {
         vs: QUAD_UNIT_VS,
         fs: UNPACK_STATE_FS,
         label: 'Oil:unpackState',
-        tier: 'aux',
+        tier: 'core',
         uniforms: ['u_packed']
       }
     ];
@@ -2694,14 +2694,65 @@ export class GpuOilSolver {
     gl.scissor(0, 0, 4, 4);
     gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.workPaintA.fbo);
-    gl.clearColor(0, 0, 0, 0);
+    gl.clearColor(0.45, 0.28, 0.18, 0.85);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.workStateA.fbo);
-    gl.clearColor(0, 0, -100000.0, 0);
+    gl.clearColor(0.8, 0.55, -100000.0, 0.5);
     gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workOrigLit.fbo);
+    gl.clearColor(0.45, 0.28, 0.18, 0.85);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    this.clumpUploadBuf.fill(0);
+    this.clumpUploadBuf[0] = 1.0;
+    this.clumpUploadBuf[1] = 1.0;
+    this.clumpUploadBuf[2] = 2.0;
+    this.clumpUploadBuf[3] = 2.0;
+    const row1 = MAX_CLUMPS * 4;
+    this.clumpUploadBuf[row1] = 8.0;
+    this.clumpUploadBuf[row1 + 1] = 1.0;
+    this.clumpUploadBuf[row1 + 2] = 1.0;
+    this.clumpUploadBuf[row1 + 3] = 0.25;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, MAX_CLUMPS, 2, gl.RGBA, gl.FLOAT, this.clumpUploadBuf);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  }
+
+  _uploadPrewarmSpongeZones(gl) {
+    this.clumpUploadBuf.fill(0);
+    const gridN = 6;
+    for (let gy = 0; gy < gridN; gy++) {
+      const ly = ((gy + 0.5) / gridN - 0.5) * 1.68;
+      for (let gx = 0; gx < gridN; gx++) {
+        const lx = ((gx + 0.5) / gridN - 0.5) * 1.68;
+        const idx = gy * gridN + gx;
+        const r0 = idx * 4;
+        this.clumpUploadBuf[r0] = lx;
+        this.clumpUploadBuf[r0 + 1] = ly;
+        this.clumpUploadBuf[r0 + 2] = 2.0;
+        this.clumpUploadBuf[r0 + 3] = 2.0;
+        const r1 = (MAX_CLUMPS + idx) * 4;
+        this.clumpUploadBuf[r1] = 1.0;
+        this.clumpUploadBuf[r1 + 1] = 2.0;
+        this.clumpUploadBuf[r1 + 2] = Math.min(1.0, Math.hypot(lx, ly));
+        this.clumpUploadBuf[r1 + 3] = 1.0;
+      }
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, MAX_CLUMPS, 2, gl.RGBA, gl.FLOAT, this.clumpUploadBuf);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
   }
 
   _runPrewarmStep(gl, stepIdx) {
+    const texel = 1.0 / WORK_SIZE;
+    const minUv = 0.5 * texel;
+    const maxUv = 1.0 - minUv;
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.gpuRenderer.vao);
 
@@ -2738,17 +2789,26 @@ export class GpuOilSolver {
       gl.uniform1i(this.pickupLocs.u_clumpCount, 4);
       gl.uniform1i(this.pickupLocs.u_mode, 0);
       gl.uniform1i(this.pickupLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.pickupLocs.u_selMaskRect, 0, 0, 1, 1);
       gl.uniform1i(this.pickupLocs.u_physicalMix, 1);
       gl.uniform1i(this.pickupLocs.u_stackHeight, 1);
       gl.uniform2f(this.pickupLocs.u_workOrigin, 0, 0);
       gl.uniform2f(this.pickupLocs.u_workSize, WORK_SIZE, WORK_SIZE);
-      gl.uniform4f(this.pickupLocs.u_uvClamp, 0, 0, 1, 1);
+      gl.uniform4f(this.pickupLocs.u_uvClamp, minUv, minUv, maxUv, maxUv);
       gl.uniform3f(this.pickupLocs.u_tubeColor, 0.8, 0.25, 0.12);
       gl.uniform3f(this.pickupLocs.u_prevTubeColor, 0.8, 0.25, 0.12);
+      gl.uniform2f(this.pickupLocs.u_to, 2.0, 2.0);
+      gl.uniform1f(this.pickupLocs.u_radius, 10.0);
       gl.uniform1f(this.pickupLocs.u_safeDist, 1.0);
       gl.uniform1f(this.pickupLocs.u_prevDistTotal, 0.0);
+      gl.uniform1f(this.pickupLocs.u_pickupRatio, 0.55);
+      gl.uniform1f(this.pickupLocs.u_viscosity, 0.70);
+      gl.uniform1f(this.pickupLocs.u_pressure, 0.85);
       gl.uniform1f(this.pickupLocs.u_pressureCrush, 0.5);
       gl.uniform1f(this.pickupLocs.u_impasto, 0.75);
+      gl.uniform1f(this.pickupLocs.u_depleteStep, 0.01);
+      gl.uniform1i(this.pickupLocs.u_depleteEnabled, 1);
+      gl.uniform1f(this.pickupLocs.u_stepJitter, 0.5);
       gl.uniform3f(this.pickupLocs.u_canvasBg, 1.0, 1.0, 1.0);
       gl.uniform1i(this.pickupLocs.u_hasBelow, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -2776,19 +2836,55 @@ export class GpuOilSolver {
       gl.activeTexture(gl.TEXTURE5);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
       gl.uniform1i(this.depositLocs.u_surfaceMap, 5);
+      gl.uniform1i(this.depositLocs.u_hasSurface, 0);
+      gl.uniform1f(this.depositLocs.u_surfaceInvScale, 1.0 / 320.0);
+      gl.uniform1f(this.depositLocs.u_surfaceBiomeMix, 0.88);
+      gl.uniform1f(this.depositLocs.u_surfaceAllowRotate, 1.0);
+      gl.uniform1f(this.depositLocs.u_surfaceScaleSpread, 1.0);
       gl.uniform1f(this.depositLocs.u_surfacePatchMix, 0.0);
       gl.uniform1f(this.depositLocs.u_surfaceSeed, 1337.0);
       gl.uniform1f(this.depositLocs.u_surfaceDebrisOffMask, 0.0);
+      gl.uniform1f(this.depositLocs.u_surfSlip, 0.5);
+      gl.uniform1f(this.depositLocs.u_surfResist, 0.0);
+      gl.uniform1f(this.depositLocs.u_surfChannel, 0.0);
+      gl.uniform1f(this.depositLocs.u_surfRelief, 0.0);
       gl.activeTexture(gl.TEXTURE6);
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
       gl.uniform1i(this.depositLocs.u_selMask, 6);
+      gl.uniform2f(this.depositLocs.u_simOrigin, 0, 0);
+      gl.uniform2f(this.depositLocs.u_texel, texel, texel);
+      gl.uniform4f(this.depositLocs.u_uvClamp, minUv, minUv, maxUv, maxUv);
+      gl.uniform2f(this.depositLocs.u_from, 1.0, 1.0);
+      gl.uniform2f(this.depositLocs.u_to, 2.0, 2.0);
+      gl.uniform2f(this.depositLocs.u_dir, 1.0, 0.0);
+      gl.uniform2f(this.depositLocs.u_prevDir, 1.0, 0.0);
       gl.uniform1f(this.depositLocs.u_safeDist, 1.0);
+      gl.uniform1f(this.depositLocs.u_prevDistTotal, 0.0);
       gl.uniform1f(this.depositLocs.u_radius, 10.0);
       gl.uniform1f(this.depositLocs.u_coarseReachR, 12.0);
+      gl.uniform1f(this.depositLocs.u_rotCos, 1.0);
+      gl.uniform1f(this.depositLocs.u_rotSin, 0.0);
+      gl.uniform1i(this.depositLocs.u_mode, 0);
       gl.uniform1i(this.depositLocs.u_nSteps, 1);
       gl.uniform1i(this.depositLocs.u_clumpCount, 1);
       gl.uniform1f(this.depositLocs.u_clumpSizeScale, 1.0);
+      gl.uniform1f(this.depositLocs.u_impasto, 0.75);
+      gl.uniform1f(this.depositLocs.u_viscosity, 0.70);
+      gl.uniform1f(this.depositLocs.u_pickupRatio, 0.55);
+      gl.uniform1f(this.depositLocs.u_pressure, 0.85);
+      gl.uniform1f(this.depositLocs.u_pressureCrush, 0.65);
+      gl.uniform1f(this.depositLocs.u_furrowDepth, 0.42);
+      gl.uniform1f(this.depositLocs.u_hairContrast, 0.48);
+      gl.uniform1f(this.depositLocs.u_strokeOpacity, 1.0);
+      gl.uniform1f(this.depositLocs.u_paintSupply, 1.0);
+      gl.uniform1f(this.depositLocs.u_tipHardness, 0.75);
+      gl.uniform1f(this.depositLocs.u_surfToothWeight, 0.72);
       gl.uniform1f(this.depositLocs.u_heightShield, 0.65);
+      gl.uniform1i(this.depositLocs.u_stackHeight, 1);
+      gl.uniform1i(this.depositLocs.u_alphaLock, 0);
+      gl.uniform1i(this.depositLocs.u_physicalMix, 1);
+      gl.uniform1i(this.depositLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.depositLocs.u_selMaskRect, 0, 0, 1, 1);
       gl.uniform3f(this.depositLocs.u_canvasBg, 1.0, 1.0, 1.0);
       gl.uniform1i(this.depositLocs.u_hasBelow, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -2807,16 +2903,32 @@ export class GpuOilSolver {
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
       gl.uniform1i(this.lightLocs.u_surfaceMap, 2);
+      gl.uniform1i(this.lightLocs.u_hasSurface, 0);
+      gl.uniform2f(this.lightLocs.u_simOrigin, 0, 0);
+      gl.uniform1f(this.lightLocs.u_surfaceInvScale, 1.0 / 320.0);
+      gl.uniform1f(this.lightLocs.u_surfaceBiomeMix, 0.88);
+      gl.uniform1f(this.lightLocs.u_surfaceAllowRotate, 1.0);
+      gl.uniform1f(this.lightLocs.u_surfaceScaleSpread, 1.0);
       gl.uniform1f(this.lightLocs.u_surfacePatchMix, 0.0);
       gl.uniform1f(this.lightLocs.u_surfaceSeed, 1337.0);
       gl.uniform1f(this.lightLocs.u_surfaceDebrisOffMask, 0.0);
+      gl.uniform1f(this.lightLocs.u_surfRelief, 0.0);
+      gl.uniform1f(this.lightLocs.u_heightShield, 0.65);
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
       gl.uniform1i(this.lightLocs.u_selMask, 3);
       gl.activeTexture(gl.TEXTURE4);
       gl.bindTexture(gl.TEXTURE_2D, this.workOrigLit.tex);
       gl.uniform1i(this.lightLocs.u_origLit, 4);
+      gl.uniform2f(this.lightLocs.u_texel, texel, texel);
+      gl.uniform4f(this.lightLocs.u_uvClamp, minUv, minUv, maxUv, maxUv);
       gl.uniform1i(this.lightLocs.u_doShade, 1);
+      gl.uniform1f(this.lightLocs.u_bumpScale, 0.4);
+      gl.uniform1f(this.lightLocs.u_diffIntensity, 0.85);
+      gl.uniform1f(this.lightLocs.u_rimMax, 24.0);
+      gl.uniform1f(this.lightLocs.u_specScale, 0.85);
+      gl.uniform1i(this.lightLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.lightLocs.u_selMaskRect, 0, 0, 1, 1);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (stepIdx === 4) {
       gl.enable(gl.SCISSOR_TEST);
@@ -2829,6 +2941,7 @@ export class GpuOilSolver {
       gl.uniform1i(this.unpremultLocs.u_tex, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (stepIdx === 5 && this.progSpongePickup) {
+      this._uploadPrewarmSpongeZones(gl);
       gl.disable(gl.SCISSOR_TEST);
       gl.viewport(0, 0, SPONGE_ZONES, 2);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.resB.fbo);
@@ -2850,11 +2963,16 @@ export class GpuOilSolver {
       gl.uniform1i(this.spongePickupLocs.u_selMask, 4);
       gl.uniform1i(this.spongePickupLocs.u_clumpCount, SPONGE_ZONES);
       gl.uniform1i(this.spongePickupLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.spongePickupLocs.u_selMaskRect, 0, 0, 1, 1);
       gl.uniform1i(this.spongePickupLocs.u_physicalMix, 1);
       gl.uniform1i(this.spongePickupLocs.u_stackHeight, 1);
       gl.uniform2f(this.spongePickupLocs.u_workOrigin, 0, 0);
       gl.uniform2f(this.spongePickupLocs.u_workSize, WORK_SIZE, WORK_SIZE);
-      gl.uniform4f(this.spongePickupLocs.u_uvClamp, 0, 0, 1, 1);
+      gl.uniform4f(this.spongePickupLocs.u_uvClamp, minUv, minUv, maxUv, maxUv);
+      gl.uniform1f(this.spongePickupLocs.u_pickupRatio, 0.75);
+      gl.uniform1f(this.spongePickupLocs.u_viscosity, 0.65);
+      gl.uniform1f(this.spongePickupLocs.u_pressure, 0.85);
+      gl.uniform1f(this.spongePickupLocs.u_pressureCrush, 0.60);
       gl.uniform1f(this.spongePickupLocs.u_radius, 12.0);
       gl.uniform1f(this.spongePickupLocs.u_safeDist, 1.0);
       gl.uniform1f(this.spongePickupLocs.u_prevDistTotal, 0.0);
@@ -2885,20 +3003,74 @@ export class GpuOilSolver {
       gl.activeTexture(gl.TEXTURE5);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
       gl.uniform1i(this.spongeDepositLocs.u_surfaceMap, 5);
+      gl.uniform1i(this.spongeDepositLocs.u_hasSurface, 0);
+      gl.uniform1f(this.spongeDepositLocs.u_surfaceInvScale, 1.0 / 320.0);
+      gl.uniform1f(this.spongeDepositLocs.u_surfaceBiomeMix, 0.88);
+      gl.uniform1f(this.spongeDepositLocs.u_surfaceAllowRotate, 1.0);
+      gl.uniform1f(this.spongeDepositLocs.u_surfaceScaleSpread, 1.0);
       gl.uniform1f(this.spongeDepositLocs.u_surfacePatchMix, 0.0);
       gl.uniform1f(this.spongeDepositLocs.u_surfaceSeed, 1337.0);
       gl.uniform1f(this.spongeDepositLocs.u_surfaceDebrisOffMask, 0.0);
+      gl.uniform1f(this.spongeDepositLocs.u_surfSlip, 0.5);
+      gl.uniform1f(this.spongeDepositLocs.u_surfResist, 0.0);
+      gl.uniform1f(this.spongeDepositLocs.u_surfChannel, 0.0);
+      gl.uniform1f(this.spongeDepositLocs.u_surfRelief, 0.0);
       gl.activeTexture(gl.TEXTURE6);
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
       gl.uniform1i(this.spongeDepositLocs.u_selMask, 6);
+      gl.uniform2f(this.spongeDepositLocs.u_simOrigin, 0, 0);
+      gl.uniform2f(this.spongeDepositLocs.u_texel, texel, texel);
+      gl.uniform4f(this.spongeDepositLocs.u_uvClamp, minUv, minUv, maxUv, maxUv);
+      gl.uniform2f(this.spongeDepositLocs.u_from, 1.0, 1.0);
+      gl.uniform2f(this.spongeDepositLocs.u_to, 2.0, 2.0);
+      gl.uniform2f(this.spongeDepositLocs.u_dir, 1.0, 0.0);
+      gl.uniform2f(this.spongeDepositLocs.u_prevDir, 1.0, 0.0);
       gl.uniform1f(this.spongeDepositLocs.u_safeDist, 1.0);
+      gl.uniform1f(this.spongeDepositLocs.u_prevDistTotal, 0.0);
       gl.uniform1f(this.spongeDepositLocs.u_radius, 12.0);
       gl.uniform1f(this.spongeDepositLocs.u_coarseReachR, 14.0);
+      gl.uniform1f(this.spongeDepositLocs.u_rotCos, 1.0);
+      gl.uniform1f(this.spongeDepositLocs.u_rotSin, 0.0);
       gl.uniform1i(this.spongeDepositLocs.u_nSteps, 1);
       gl.uniform1i(this.spongeDepositLocs.u_clumpCount, SPONGE_ZONES);
       gl.uniform1f(this.spongeDepositLocs.u_poreDensity, 24.0);
       gl.uniform1f(this.spongeDepositLocs.u_wallBalance, 1.0);
+      gl.uniform1f(this.spongeDepositLocs.u_impasto, 0.25);
+      gl.uniform1f(this.spongeDepositLocs.u_viscosity, 0.65);
+      gl.uniform1f(this.spongeDepositLocs.u_pickupRatio, 0.75);
+      gl.uniform1f(this.spongeDepositLocs.u_pressure, 0.85);
+      gl.uniform1f(this.spongeDepositLocs.u_pressureCrush, 0.60);
+      gl.uniform1f(this.spongeDepositLocs.u_poreDepth, 0.55);
+      gl.uniform1f(this.spongeDepositLocs.u_poreContrast, 0.55);
+      gl.uniform1f(this.spongeDepositLocs.u_strokeOpacity, 1.0);
+      gl.uniform1f(this.spongeDepositLocs.u_paintSupply, 1.0);
+      gl.uniform1f(this.spongeDepositLocs.u_surfToothWeight, 0.72);
       gl.uniform1f(this.spongeDepositLocs.u_heightShield, 0.65);
+      gl.uniform1i(this.spongeDepositLocs.u_stackHeight, 1);
+      gl.uniform1i(this.spongeDepositLocs.u_alphaLock, 0);
+      gl.uniform1i(this.spongeDepositLocs.u_physicalMix, 1);
+      gl.uniform1i(this.spongeDepositLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.spongeDepositLocs.u_selMaskRect, 0, 0, 1, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else if (stepIdx === 7 && this.progPackState) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, 0, 4, 4);
+      gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.packScratch.fbo);
+      gl.useProgram(this.progPackState);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.workStateB.tex);
+      gl.uniform1i(this.packLocs.u_state, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else if (stepIdx === 8 && this.progUnpackState) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, 0, 4, 4);
+      gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.workStateB.fbo);
+      gl.useProgram(this.progUnpackState);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.unpackUploadTex);
+      gl.uniform1i(this.unpackLocs.u_packed, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
   }
@@ -2911,10 +3083,14 @@ export class GpuOilSolver {
     if (this._pipelinesWarmed) return;
 
     this._runPrewarmClear(gl);
-    const pipeSteps = (this.progSpongePickup && this.progSpongeDeposit) ? 7 : 5;
+    let pipeSteps = 5;
+    if (this.progSpongePickup && this.progSpongeDeposit) {
+      pipeSteps = (this.progPackState && this.progUnpackState) ? 9 : 7;
+    }
     for (let s = 0; s < pipeSteps; s++) {
       this._runPrewarmStep(gl, s);
     }
+    this.hasReservoir = false;
     this._restoreDefaultGlState();
     this._pipelinesWarmed = true;
   }
@@ -2931,7 +3107,10 @@ export class GpuOilSolver {
     this._runPrewarmClear(gl);
     this._restoreDefaultGlState();
 
-    const pipeSteps = (this.progSpongePickup && this.progSpongeDeposit) ? 7 : 5;
+    let pipeSteps = 5;
+    if (this.progSpongePickup && this.progSpongeDeposit) {
+      pipeSteps = (this.progPackState && this.progUnpackState) ? 9 : 7;
+    }
     for (let s = 0; s < pipeSteps; s++) {
       await yieldBrowserSlice(yieldMs, preferRaf);
       if (!this.ready || gl.isContextLost() || opts.shouldAbort?.()) return false;
@@ -2939,6 +3118,7 @@ export class GpuOilSolver {
       this._restoreDefaultGlState();
       opts.onPipelineProgress?.(s + 1, pipeSteps);
     }
+    this.hasReservoir = false;
     this._pipelinesWarmed = true;
     return true;
   }

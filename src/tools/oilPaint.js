@@ -581,6 +581,7 @@ const _knifeState = {
 // Live Bristle Tuft, Spatula Profile & Porous Sponge Preview Canvas
 // ---------------------------------------------------------------------------
 export function renderOilBristlePreview(engine, syncGpu = false, forceSync = false) {
+  if (engine?.currentProjectId === '__prewarm__' || engine?.app?._isPrewarming) return;
   const canvas = document.getElementById('oil-bristle-preview');
   const badge = document.getElementById('oil-load-state');
   const mode = oilSettings.mode || 'fluid';
@@ -950,7 +951,7 @@ function getModeInt(modeStr) {
 export function startOilPaintStroke(engine, worldPos) {
   cancelOilPaintStroke(engine);
 
-  if (engine.app && typeof engine.app.getCurrentTipSettings === 'function') {
+  if (engine.currentProjectId !== '__prewarm__' && engine.app && typeof engine.app.getCurrentTipSettings === 'function') {
     const ts = engine.app.getCurrentTipSettings();
     if (ts) syncOilSettingsFromTip(ts);
   }
