@@ -1117,7 +1117,7 @@ export class TimelapseRecorder {
 
     try {
       const firstImg = await loadFrameImage(this.frames[0]);
-      const { width: outW, height: outH } = computeTargetDimensions(firstImg.width, firstImg.height, 300);
+      const { width: outW, height: outH } = computeTargetDimensions(firstImg.width, firstImg.height, 450);
 
       exportCanvas = document.createElement('canvas');
       exportCanvas.width = outW;
@@ -1131,16 +1131,62 @@ export class TimelapseRecorder {
       const schedule = buildGifSchedule(this.frames.length, this.playbackFps || 12, 10, 30);
       const encoder = new GifEncoder(outW, outH, { loopCount: 0 });
 
-      for (let i = 0; i < schedule.length; i++) {
-        const { srcIndex, delayMs } = schedule[i];
-        const img = (i === 0 && srcIndex === 0) ? firstImg : await loadFrameImage(this.frames[srcIndex]);
-
+      const drawFrameRgba = async (srcIndex, preloadedImg = null) => {
+        const img = preloadedImg || await loadFrameImage(this.frames[srcIndex]);
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, outW, outH);
         ctx.drawImage(img, 0, 0, outW, outH);
+        return ctx.getImageData(0, 0, outW, outH).data;
+      };
 
-        const imageData = ctx.getImageData(0, 0, outW, outH);
-        encoder.addFrame(imageData.data, delayMs);
+      // Pass 1: Pre-analyze colors across up to 36 keyframes to build a single jitter-free 255-color Global Palette
+      const maxPaletteSamples = 36;
+      const sampleSlotIndices = [];
+      if (schedule.length <= maxPaletteSamples) {
+        for (let i = 0; i < schedule.length; i++) sampleSlotIndices.push(i);
+      } else {
+        for (let s = 0; s < maxPaletteSamples; s++) {
+          sampleSlotIndices.push(Math.round((s / (maxPaletteSamples - 1)) * (schedule.length - 1)));
+        }
+      }
+
+      const cachedRgbaBySrc = schedule.length <= maxPaletteSamples ? new Map() : null;
+      let prevSampleRgba = null;
+      for (let s = 0; s < sampleSlotIndices.length; s++) {
+        const slotIdx = sampleSlotIndices[s];
+        const { srcIndex } = schedule[slotIdx];
+        let rgba = cachedRgbaBySrc ? cachedRgbaBySrc.get(srcIndex) : null;
+        if (!rgba) {
+          const rawRgba = await drawFrameRgba(srcIndex, srcIndex === 0 ? firstImg : null);
+          rgba = new Uint8ClampedArray(rawRgba);
+          if (cachedRgbaBySrc) cachedRgbaBySrc.set(srcIndex, rgba);
+        }
+        encoder.collectPaletteSample(rgba, {
+          baseWeight: 1,
+          prevSampleRgba,
+          isFinal: s === sampleSlotIndices.length - 1
+        });
+        prevSampleRgba = rgba;
+
+        if (btn) {
+          const pct = Math.round(((s + 1) / sampleSlotIndices.length) * 100);
+          btn.innerHTML = `🎞️ ANALYZING COLORS (${pct}%)`;
+        }
+        if ((s & 3) === 3) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+      prevSampleRgba = null;
+      encoder.finalizeGlobalPalette();
+
+      // Pass 2: Encode frames against the locked Global Color Table
+      for (let i = 0; i < schedule.length; i++) {
+        const { srcIndex, delayMs } = schedule[i];
+        let rgba = cachedRgbaBySrc ? cachedRgbaBySrc.get(srcIndex) : null;
+        if (!rgba) {
+          rgba = await drawFrameRgba(srcIndex, (i === 0 && srcIndex === 0) ? firstImg : null);
+        }
+        encoder.addFrame(rgba, delayMs);
 
         if (btn) {
           const percent = Math.round(((i + 1) / schedule.length) * 100);
@@ -1152,6 +1198,7 @@ export class TimelapseRecorder {
           await new Promise(resolve => setTimeout(resolve, 0));
         }
       }
+      if (cachedRgbaBySrc) cachedRgbaBySrc.clear();
 
       const gifBlob = encoder.finish();
       const url = URL.createObjectURL(gifBlob);
@@ -1575,7 +1622,7 @@ export class TimelapseRecorder {
     const delFr = document.getElementById('btn-rec-del-frame');
     if (delFr) delFr.onclick = () => this.deleteCurrentFrame();
 
-    // Export showcase GIF (10 FPS, 300px max side, capped at 30s)
+    // Export showcase GIF (10 FPS, 450px max side, capped at 30s)
     const exportGifBtn = document.getElementById('btn-rec-export-gif');
     if (exportGifBtn) exportGifBtn.onclick = () => this.exportGif();
 
