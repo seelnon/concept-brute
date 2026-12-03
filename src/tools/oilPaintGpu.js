@@ -254,15 +254,17 @@ void main() {
   vec4 prev = texelFetch(u_reservoirPrev, ivec2(idx, 0), 0);
   vec3 resCol = prev.rgb;
   float resVol = clamp(prev.a, 0.0, 1.0);
-  if (u_mode == 1 && resVol <= 0.004) {
-    resCol = vec3(0.0);
-    resVol = 0.0;
-  }
   vec4 prevZState = texelFetch(u_reservoirPrev, ivec2(idx, 1), 0);
   float resZ = max(0.0, prevZState.r);
   float resWet = clamp(prevZState.g, 0.0, 1.0);
   float resContam = clamp(prevZState.b, 0.0, 1.0);
-  float resAlpha = (u_mode == 1) ? ((resVol > 0.004) ? clamp(prevZState.b, 0.0, 1.0) : 0.0) : 1.0;
+  float resAlpha = (u_mode == 1) ? clamp(prevZState.b, 0.0, 1.0) : 1.0;
+  if (u_mode == 1 && (resVol <= 0.005 || resAlpha <= 0.002)) {
+    resCol = vec3(0.0);
+    resVol = 0.0;
+    resZ = 0.0;
+    resAlpha = 0.0;
+  }
 
   if (u_mode == 0 && resVol > 0.004) {
     if (resContam < 0.02) {
@@ -344,12 +346,12 @@ void main() {
         float flatScrape = (!isMyWake && !isDepositedTrail && (u_stackHeight == 0 || (effH <= 0.002 && localMaxZ <= 0.05 && digFrac >= 0.72)))
           ? (0.28 * smoothstep(0.70, 1.0, digFrac))
           : 0.0;
-        if (p.a > 0.015) {
+        if (p.a > 0.025) {
           pickA += p.a;
           float excess = hasHeightExcess ? (effH - knifeZ) : flatScrape;
           if (excess > 0.002) {
             vec3 straight = clamp(p.rgb / p.a, 0.0, 1.0);
-            float alphaTrust = smoothstep(0.012, 0.06, p.a);
+            float alphaTrust = smoothstep(0.022, 0.075, p.a);
             float w = p.a * alphaTrust * (0.45 + 0.55 * clamp(st.g + 0.35, 0.0, 1.0));
             if (u_physicalMix == 1) {
               pickAccum += rgbToRyb01(straight) * w;
@@ -362,7 +364,7 @@ void main() {
             pickRawAlpha += p.a * aW;
             pickAlphaW += aW;
             pickH += effH * p.a;
-            pickExcessH += excess * smoothstep(0.015, 0.08, p.a);
+            pickExcessH += excess * smoothstep(0.022, 0.085, p.a);
             pickWet += 1.0;
           } else {
             pickDeficitH += max(0.25, knifeZ - effH);
@@ -433,6 +435,12 @@ void main() {
     float nbrColLuma = 0.0;
     float nbrAlphaAccum = 0.0;
     float nbrColW = 0.0;
+
+    vec3 wideColAccum = vec3(0.0);
+    float wideColLuma = 0.0;
+    float wideAlphaAccum = 0.0;
+    float wideColW = 0.0;
+
     float nbrVolSum = 0.0;
     float nbrExSum = 0.0;
     float nbrWSum = 0.0;
@@ -446,9 +454,12 @@ void main() {
       vec4 rp = texelFetch(u_reservoirPrev, ivec2(j, 0), 0);
       vec4 rz = texelFetch(u_reservoirPrev, ivec2(j, 1), 0);
       float slotVol = clamp(rp.a, 0.0, 1.0);
-      prevSumVol += slotVol;
-      prevSumZ += max(0.0, rz.r);
-      prevSumEx += max(0.0, rz.g);
+      float slotAlpha = clamp(rz.b, 0.0, 1.0);
+      bool slotValid = (slotVol > 0.005 && slotAlpha > 0.002);
+      float effSlotVol = slotValid ? slotVol : 0.0;
+      prevSumVol += effSlotVol;
+      prevSumZ += slotValid ? max(0.0, rz.r) : 0.0;
+      prevSumEx += slotValid ? max(0.0, rz.g) : 0.0;
       prevCnt += 1.0;
 
       vec2 dVec = sampleCenter - spJ;
@@ -456,56 +467,73 @@ void main() {
       float cw = exp(-d2 / colKernSq);
       float vw = exp(-d2 / volKernSq);
 
-      nbrVolSum += slotVol * vw;
-      nbrExSum += max(0.0, rz.g) * vw;
+      nbrVolSum += effSlotVol * vw;
+      nbrExSum += (slotValid ? max(0.0, rz.g) : 0.0) * vw;
       nbrWSum += vw;
-      if (slotVol > 0.004) {
-        eqVolSum += slotVol * vw;
+      if (slotValid) {
+        eqVolSum += effSlotVol * vw;
         eqZSum += max(0.0, rz.r) * vw;
         eqWSum += vw;
-        float ncw = cw * slotVol;
+        float ncw = cw * effSlotVol;
+        float wcw = vw * effSlotVol;
         if (u_physicalMix == 1) {
-          nbrColAccum += rgbToRyb01(rp.rgb) * ncw;
-          nbrColLuma += rgbLuma(rp.rgb) * ncw;
+          vec3 rybCol = rgbToRyb01(rp.rgb);
+          float colLum = rgbLuma(rp.rgb);
+          nbrColAccum += rybCol * ncw;
+          nbrColLuma += colLum * ncw;
+          wideColAccum += rybCol * wcw;
+          wideColLuma += colLum * wcw;
         } else {
           nbrColAccum += rp.rgb * ncw;
+          wideColAccum += rp.rgb * wcw;
         }
-        nbrAlphaAccum += clamp(rz.b, 0.0, 1.0) * ncw;
+        nbrAlphaAccum += slotAlpha * ncw;
         nbrColW += ncw;
+        wideAlphaAccum += slotAlpha * wcw;
+        wideColW += wcw;
       }
     }
     float nbrMeanVol = nbrWSum > 0.002 ? (nbrVolSum / nbrWSum) : resVol;
     float eqMeanVol = eqWSum > 0.002 ? (eqVolSum / eqWSum) : resVol;
     float eqMeanZ = eqWSum > 0.002 ? (eqZSum / eqWSum) : resZ;
     float prevMeanEx = nbrWSum > 0.002 ? (nbrExSum / nbrWSum) : clamp(prevZState.g, 0.0, 1.0);
+    bool hasNbrCol = (nbrColW > 0.00001);
+    bool hasWideCol = (wideColW > 0.00001);
     vec3 nbrMeanCol = resCol;
     float nbrMeanAlpha = resAlpha;
-    if (nbrColW > 0.002) {
+    if (hasNbrCol) {
       nbrMeanCol = clamp(nbrColAccum / nbrColW, 0.0, 1.0);
       if (u_physicalMix == 1) nbrMeanCol = rybToRgb01Match(nbrMeanCol, nbrColLuma / nbrColW);
       nbrMeanAlpha = clamp(nbrAlphaAccum / nbrColW, 0.0, 1.0);
+    } else if (hasWideCol) {
+      nbrMeanCol = clamp(wideColAccum / wideColW, 0.0, 1.0);
+      if (u_physicalMix == 1) nbrMeanCol = rybToRgb01Match(nbrMeanCol, wideColLuma / wideColW);
+      nbrMeanAlpha = clamp(wideAlphaAccum / wideColW, 0.0, 1.0);
     }
 
-    // Track whether this slot genuinely holds valid non-black pigment BEFORE neighbor volume bleed!
+    // Track whether this slot genuinely holds valid pigment BEFORE neighbor volume bleed!
     float prevSelfVol = resVol;
-    bool hasSelfCol = (prevSelfVol > 0.005);
+    bool hasSelfCol = (prevSelfVol > 0.005 && resAlpha > 0.002);
 
-    // Equalize volume locally across loaded steel regions while strictly preserving spatial blade colors!
-    float volEq = clamp(0.32 + 0.28 * moveGate, 0.32, 0.60);
-    float targetVolRef = (eqWSum > 0.002 && resVol > 0.008) ? eqMeanVol : mix(resVol, nbrMeanVol, 0.55);
-    resVol = mix(resVol, targetVolRef, volEq);
-    resZ = mix(resZ, eqMeanZ, volEq);
-    if (nbrColW > 0.002) {
+    // Equalize volume locally across loaded steel regions ONLY when backed by real neighbor/self pigment!
+    if (hasSelfCol || hasNbrCol || hasWideCol) {
+      float volEq = clamp(0.32 + 0.28 * moveGate, 0.32, 0.60);
+      float targetVolRef = (eqWSum > 0.002 && resVol > 0.008) ? eqMeanVol : mix(resVol, nbrMeanVol, 0.55);
+      resVol = mix(resVol, targetVolRef, volEq);
+      resZ = mix(resZ, eqMeanZ, volEq);
       if (!hasSelfCol) {
         resCol = nbrMeanCol;
         resAlpha = nbrMeanAlpha;
-        hasSelfCol = true;
-      } else {
+        hasSelfCol = (resAlpha > 0.002);
+      } else if (hasNbrCol) {
         // Gentle local seam soften only between immediate neighbor zones — never averages whole blade!
         float nbrBlend = clamp(0.04 + 0.07 * moveGate, 0.04, 0.11);
         resCol = mixPaintCol(resCol, nbrMeanCol, nbrBlend, u_physicalMix);
         resAlpha = mix(resAlpha, nbrMeanAlpha, nbrBlend);
       }
+    } else {
+      resVol = 0.0;
+      resZ = 0.0;
     }
 
     // Reservoir target & pickup proportional to actual uncut Z-height sliced under the blade
@@ -565,7 +593,7 @@ void main() {
     float floorDrain = (resVol > 0.0 && pickWet < 0.5) ? (0.014 * depositTravel * viscHold) : 0.0;
     float depleted = min(resVol, resVol * releaseRate + floorDrain);
     resVol = clamp(resVol + lifted - depleted, 0.0, 1.0);
-    if (resVol <= 0.004) {
+    if (resVol <= 0.005 || !hasSelfCol || resAlpha <= 0.002) {
       resVol = 0.0;
       resCol = vec3(0.0);
       resZ = 0.0;
@@ -1506,27 +1534,29 @@ void main() {
     vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
     float slotVol = clamp(slotRes.a, 0.0, 1.0);
     float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
-    globalVolSum += slotVol;
-    globalZSum += max(0.0, slotZ.r);
-    globalExSum += clamp(slotZ.g, 0.0, 1.0);
+    bool slotValid = (slotVol > 0.005 && slotAlpha > 0.002);
+    float effSlotVol = slotValid ? slotVol : 0.0;
+    globalVolSum += effSlotVol;
+    globalZSum += slotValid ? max(0.0, slotZ.r) : 0.0;
+    globalExSum += slotValid ? clamp(slotZ.g, 0.0, 1.0) : 0.0;
     globalCnt += 1.0;
 
-    if (slotVol > 0.0045) {
+    if (slotValid) {
       if (u_physicalMix == 1) {
-        globalRgbAccum += rgbToRyb01(slotRes.rgb) * slotVol;
-        globalLumaAccum += rgbLuma(slotRes.rgb) * slotVol;
+        globalRgbAccum += rgbToRyb01(slotRes.rgb) * effSlotVol;
+        globalLumaAccum += rgbLuma(slotRes.rgb) * effSlotVol;
       } else {
-        globalRgbAccum += slotRes.rgb * slotVol;
+        globalRgbAccum += slotRes.rgb * effSlotVol;
       }
-      globalAlphaAccum += slotAlpha * slotVol;
-      globalColW += slotVol;
+      globalAlphaAccum += slotAlpha * effSlotVol;
+      globalColW += effSlotVol;
     }
 
     float dBlade = length(wp - sp);
     float bw = exp(-(dBlade * dBlade) / localKernSq);
     if (bw > 0.005) {
-      if (slotVol > 0.0045) {
-        float cw = bw * slotVol;
+      if (slotValid) {
+        float cw = bw * effSlotVol;
         if (u_physicalMix == 1) {
           localRgbAccum += rgbToRyb01(slotRes.rgb) * cw;
           localLumaAccum += rgbLuma(slotRes.rgb) * cw;
@@ -1536,7 +1566,7 @@ void main() {
         localAlphaAccum += slotAlpha * cw;
         localColW += cw;
       }
-      localVolAccum += slotVol * bw;
+      localVolAccum += effSlotVol * bw;
       localWAccum += bw;
     }
   }
@@ -1824,7 +1854,7 @@ void main() {
 
   // Spread carried paint across canvas peaks matching film-thickness break-up & carried translucency
   float knifeDry = 1.0 - smoothstep(0.04, 0.28, bladeMass);
-  float depActive = (bladeMass > 0.004) ? (smoothstep(0.004, 0.008, bladeMass) * bladeMove * engageW) : 0.0;
+  float depActive = (bladeMass > 0.005 && bladeAlpha > 0.002) ? (smoothstep(0.005, 0.009, bladeMass) * bladeMove * engageW) : 0.0;
   float depAlpha = 0.0;
   if (depActive > 0.002 && contactMask > 0.002 && bladeCov > 0.002 && bladeAlpha > 0.002) {
     float targetCoatA = clamp(
@@ -1848,7 +1878,7 @@ void main() {
           : clamp(settleRate * mix(0.32, 0.85, alphaRatio), 0.22, 0.85);
         float blendT = clamp(alphaRatio * stepColorRate, 0.0, 0.96);
         vec3 rawSCol = clamp(smeared.rgb / smeared.a, 0.0, 1.0);
-        vec3 sCol = mix(bladeCol, rawSCol, smoothstep(0.008, 0.04, smeared.a));
+        vec3 sCol = mix(bladeCol, rawSCol, smoothstep(0.016, 0.055, smeared.a));
         vec3 outC = mixPaintCol(sCol, bladeCol, blendT, u_physicalMix);
         smeared = vec4(outC * outA, outA);
       }
