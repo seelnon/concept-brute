@@ -639,8 +639,8 @@
                   <button id="btn-rec-export-video" class="brutal-btn full-width" style="height: 26px; font-size: 10px; font-weight: 900; background: #ddf; color: #000;" title="Export frames sequence as a high-quality MP4 or WebM video file">
                     🎬 EXPORT MP4/WEBM VIDEO
                   </button>
-                  <button id="btn-rec-export-json" class="brutal-btn full-width" style="height: 24px; font-size: 9px; font-weight: 900; background: #dfd; border-style: dotted;" title="Export frames sequence as JSON payload">
-                    💾 DOWNLOAD JSON SEQUENCE BACKUP
+                  <button id="btn-rec-export-gif" class="brutal-btn full-width" style="height: 24px; font-size: 9px; font-weight: 900; background: #dfd; border-style: dotted;" title="Export showcase GIF (10 FPS, 300px max side, up to 30s)">
+                    🎞️ DOWNLOAD GIF
                   </button>
                 </div>
 
@@ -748,15 +748,9 @@
                                     <div id="surface-group-menu-other" class="surface-group-menu hidden"></div>
                                  </div>
 
-                                 <div class="surface-picker-divider"></div>
+                                 <div id="surface-picker-custom-divider" class="surface-picker-divider hidden"></div>
                                  <button type="button" id="btn-surface-menu-custom-active" class="surface-picker-item hidden" data-surface-action="preset" data-surface-id="custom">
                                     <span>CUSTOM UPLOADED IMAGE</span>
-                                 </button>
-                                 <button type="button" id="btn-surface-menu-upload" class="surface-picker-item surface-picker-action">
-                                    <span>UPLOAD IMAGE...</span>
-                                 </button>
-                                 <button type="button" id="btn-surface-menu-create" class="surface-picker-item surface-picker-create">
-                                    <span>+ CREATE CANVAS / SURFACE...</span>
                                  </button>
                               </div>
                            </div>
@@ -1967,10 +1961,10 @@
         </div>
     </div>
 
-    <!-- PROCEDURAL CANVAS / SURFACE CREATOR MODAL -->
+    <!-- PROCEDURAL CANVAS & PAPER CREATOR MODAL -->
     <div id="modal-surface-creator" class="ui-panel hidden" style="width: 90vw; max-width: 980px; height: 88vh; max-height: 700px; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 10006; box-shadow: 12px 12px 0 0 #000; overflow: hidden; display: flex; flex-direction: column;">
         <div id="handle-surface-creator" class="panel-handle" style="display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: black; color: white;">
-            <span class="panel-title" style="font-weight: 950; letter-spacing: 1px; font-size: 11px;">CANVAS / SURFACE CREATOR</span>
+            <span id="sc-modal-title" class="panel-title" style="font-weight: 950; letter-spacing: 1px; font-size: 11px;">SURFACE CREATOR</span>
             <button id="btn-close-surface-creator" class="mini-btn" style="background: white; border: 1px solid black; font-weight: 950; font-size: 10px; padding: 2px 6px; cursor: pointer;">X</button>
         </div>
         <div class="panel-content" style="display: flex; flex: 1; height: calc(100% - 28px); min-height: 0; box-sizing: border-box; overflow: hidden; background: #e5e5e5; padding: 0;">
@@ -1998,47 +1992,38 @@
                 </div>
             </div>
 
-            <!-- Right half: Procedural 4-Layer Controls -->
+            <!-- Right half: Procedural Controls (Canvas Loom, Paper Mill, or Panel & Stone) -->
             <div class="sc-controls-col">
                 <div class="sc-header-meta">
+                    <div class="sc-family-switch">
+                        <button type="button" id="sc-btn-family-canvas" class="sc-family-btn is-active" data-sc-family="canvas">CANVAS LOOM</button>
+                        <button type="button" id="sc-btn-family-paper" class="sc-family-btn" data-sc-family="paper">PAPER MILL</button>
+                        <button type="button" id="sc-btn-family-other" class="sc-family-btn" data-sc-family="other">PANEL &amp; STONE</button>
+                    </div>
                     <div class="settings-group" style="margin-bottom: 6px;">
                         <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">START FROM TEMPLATE</label>
-                        <select id="sc-template-select" class="full-width sc-select">
-                            <option value="cotton_duck">COTTON DUCK 8OZ (PLAIN)</option>
-                            <option value="primed_gesso">HEAVY GESSO 14OZ</option>
-                            <option value="slub_linen">SLUBBED BELGIAN LINEN</option>
-                            <option value="basket_panama">PANAMA BASKET 2X2</option>
-                            <option value="burlap">COARSE BURLAP / JUTE</option>
-                            <option value="weathered_canvas">DISTRESSED GESSO</option>
-                            <option value="twill_custom">HEAVY TWILL 2/2</option>
-                            <option value="felt_paper_custom">PRESSED FELT PAPER</option>
-                        </select>
+                        <select id="sc-template-select" class="full-width sc-select"></select>
                     </div>
-                    <div style="display: flex; gap: 6px; margin-bottom: 8px;">
+                    <div style="display: flex; gap: 6px; margin-bottom: 8px; align-items: flex-end;">
                         <div style="flex: 1; min-width: 0;">
                             <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">SURFACE NAME</label>
                             <input type="text" id="sc-name-input" maxlength="32" value="CUSTOM CANVAS" class="sc-text-input">
                         </div>
-                        <div style="width: 102px;">
-                            <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">CATEGORY</label>
-                            <select id="sc-category-select" class="full-width sc-select">
-                                <option value="canvas">CANVAS</option>
-                                <option value="paper">PAPER</option>
-                                <option value="other">OTHER</option>
-                            </select>
+                        <div style="width: 96px; flex-shrink: 0;">
+                            <button type="button" id="sc-btn-random" class="sc-random-btn" title="Randomize sliders &amp; seed in active mode">RANDOM</button>
                         </div>
                     </div>
                 </div>
 
                 <!-- Brutalist Tabs -->
                 <div class="ref-editor-tabs" style="display: flex; border: 2px solid black; margin-bottom: 10px; background: black; gap: 1px; flex-shrink: 0;">
-                    <button type="button" id="sc-btn-tab-weave" class="brutal-btn sc-tab-btn is-active" data-sc-tab="weave">WEAVE</button>
-                    <button type="button" id="sc-btn-tab-flaws" class="brutal-btn sc-tab-btn" data-sc-tab="flaws">FLAWS &amp; FIBERS</button>
+                    <button type="button" id="sc-btn-tab-primary" class="brutal-btn sc-tab-btn is-active" data-sc-tab="primary">WEAVE</button>
+                    <button type="button" id="sc-btn-tab-secondary" class="brutal-btn sc-tab-btn" data-sc-tab="secondary">FLAWS &amp; FIBERS</button>
                     <button type="button" id="sc-btn-tab-gesso" class="brutal-btn sc-tab-btn" data-sc-tab="gesso">GESSO &amp; PHYSICS</button>
                 </div>
 
                 <div class="sc-tabs-scroll">
-                    <!-- TAB 1: WEAVE ARCHITECTURE -->
+                    <!-- CANVAS TAB 1: WEAVE ARCHITECTURE -->
                     <div id="sc-tab-weave" class="sc-tab-pane">
                         <div class="settings-group" style="margin-bottom: 8px;">
                             <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">WEAVE PATTERN</label>
@@ -2093,7 +2078,7 @@
                         </div>
                     </div>
 
-                    <!-- TAB 2: ORGANIC VARIATION, LOOM MISTAKES & FIBERS -->
+                    <!-- CANVAS TAB 2: ORGANIC VARIATION, LOOM MISTAKES & FIBERS -->
                     <div id="sc-tab-flaws" class="sc-tab-pane hidden">
                         <div class="sc-section-title">ORGANIC IRREGULARITY &amp; SLUBS</div>
                         <div class="sc-slider-row">
@@ -2142,31 +2127,185 @@
                         </div>
                     </div>
 
-                    <!-- TAB 3: GESSO, SHADING & BRUSH PHYSICS -->
-                    <div id="sc-tab-gesso" class="sc-tab-pane hidden">
-                        <div class="sc-section-title">GESSO PRIMER &amp; RELIEF</div>
+                    <!-- PAPER TAB 1: RAW PULP & FIBER BLEND -->
+                    <div id="sc-tab-pulp" class="sc-tab-pane hidden">
+                        <div class="settings-group" style="margin-bottom: 8px;">
+                            <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">PAPER PROCESS / MOLD METHOD</label>
+                            <select id="sc-paper-process" class="full-width sc-select">
+                                <option value="laid_su">LAID BAMBOO SCREEN (WASHI / XUAN / SUGETA)</option>
+                                <option value="cold_press">COLD-PRESSED MOLD (COTTON RAG / TOOTH)</option>
+                                <option value="hot_press">HOT-PRESSED CALENDERED (SMOOTH / GAMPI)</option>
+                                <option value="felt_blanket">FELT-COUCHED BLANKET (WOOL NAP / MAT)</option>
+                                <option value="deckle_handmade">HANDMADE VAT-DIP (LOKTA / HEMP / DECKLE)</option>
+                            </select>
+                        </div>
+
+                        <div class="sc-section-title">RAW PULP &amp; BAST FIBERS</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>LONG BAST FIBERS (KOZO / HEMP / LOKTA)</label><span id="sc-val-longBastFiber">64%</span></div>
+                            <input type="range" id="sc-longBastFiber" min="0" max="100" value="64" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>FINE PULP CLOUDS (COTTON / GAMPI)</label><span id="sc-val-finePulpCloud">44%</span></div>
+                            <input type="range" id="sc-finePulpCloud" min="0" max="100" value="44" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>FIBER GAUGE (SILKY ↔ COARSE)</label><span id="sc-val-fiberCoarseness">36%</span></div>
+                            <input type="range" id="sc-fiberCoarseness" min="0" max="100" value="36" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>FIBER SWIRL (VAT FLOW ↔ TANGLED)</label><span id="sc-val-fiberCurl">42%</span></div>
+                            <input type="range" id="sc-fiberCurl" min="0" max="100" value="42" class="minimal-range">
+                        </div>
+
+                        <div class="sc-section-title">RAW INCLUSIONS (STRAW / WOOD / CARDBOARD)</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>STRAW / WOOD CHIPS / CARDBOARD</label><span id="sc-val-strawChips">14%</span></div>
+                            <input type="range" id="sc-strawChips" min="0" max="100" value="14" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>BOTANICAL &amp; RECYCLED RAG FLECKS</label><span id="sc-val-fleckSpecks">22%</span></div>
+                            <input type="range" id="sc-fleckSpecks" min="0" max="100" value="22" class="minimal-range">
+                        </div>
+                    </div>
+
+                    <!-- PAPER TAB 2: MOLD, SCREEN & PRESSING -->
+                    <div id="sc-tab-press" class="sc-tab-pane hidden">
+                        <div class="sc-section-title">HYDRAULIC PRESS &amp; CALENDER</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>PRESS PRESSURE (FLUFFY ↔ HOT PRESS)</label><span id="sc-val-pressPressure">34%</span></div>
+                            <input type="range" id="sc-pressPressure" min="0" max="100" value="34" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>MOLD / FELT DIMPLE TOOTH</label><span id="sc-val-toothDepth">48%</span></div>
+                            <input type="range" id="sc-toothDepth" min="0" max="100" value="48" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>DIMPLE / GRAIN FREQUENCY</label><span id="sc-val-toothScale">32</span></div>
+                            <input type="range" id="sc-toothScale" min="12" max="68" step="2" value="32" class="minimal-range">
+                        </div>
+
+                        <div class="sc-section-title">LAID SCREEN, DRYING &amp; POROSITY</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>LAID BAMBOO SCREEN RIBS (SUGETA)</label><span id="sc-val-laidRibs">56%</span></div>
+                            <input type="range" id="sc-laidRibs" min="0" max="100" value="56" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>SCREEN RIB COUNT / TILE</label><span id="sc-val-laidFreq">38</span></div>
+                            <input type="range" id="sc-laidFreq" min="12" max="72" step="2" value="38" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>DRYING CREASES / SHRINK FOLDS</label><span id="sc-val-creaseWrinkles">12%</span></div>
+                            <input type="range" id="sc-creaseWrinkles" min="0" max="100" value="12" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>SHEET POROSITY (OPEN PINHOLES)</label><span id="sc-val-pinholePores">42%</span></div>
+                            <input type="range" id="sc-pinholePores" min="0" max="100" value="42" class="minimal-range">
+                        </div>
+                    </div>
+
+                    <!-- PANEL & STONE TAB 1: CORE SLAB ARCHITECTURE -->
+                    <div id="sc-tab-other-core" class="sc-tab-pane hidden">
+                        <div class="settings-group" style="margin-bottom: 8px;">
+                            <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">SLAB CORE SUBSTRATE</label>
+                            <select id="sc-other-core" class="full-width sc-select">
+                                <option value="wood_grain">TIMBER PANEL (OAK / WALNUT / BAMBOO)</option>
+                                <option value="stone_slab">MINERAL SLAB (SLATE / TRAVERTINE / CHALK)</option>
+                                <option value="cast_glass">CAST GLAZE / GLASS PLATE (SMOOTH / FROSTED)</option>
+                            </select>
+                        </div>
+
+                        <div class="sc-section-title">GRAIN, RINGS &amp; MINERAL STRUCTURE</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>GROWTH RINGS / STRATA FREQUENCY</label><span id="sc-val-woodRingFreq">11</span></div>
+                            <input type="range" id="sc-woodRingFreq" min="4" max="36" step="1" value="11" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>CATHEDRAL SWIRL / VEIN DISTORTION</label><span id="sc-val-grainWarp">44%</span></div>
+                            <input type="range" id="sc-grainWarp" min="0" max="100" value="44" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>DIRECTIONAL FIBERS / STREAKS</label><span id="sc-val-woodFibers">72%</span></div>
+                            <input type="range" id="sc-woodFibers" min="0" max="100" value="72" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>VESSEL PORES / TRAVERTINE PITS</label><span id="sc-val-vesselPores">56%</span></div>
+                            <input type="range" id="sc-vesselPores" min="0" max="100" value="56" class="minimal-range">
+                        </div>
+
+                        <div class="sc-section-title">KNOTS &amp; ROCK CLEAVAGE MORPH</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>WOOD KNOTS / BURL EYES</label><span id="sc-val-knotCount">1</span></div>
+                            <input type="range" id="sc-knotCount" min="0" max="6" step="1" value="1" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>ROCK FRACTURE / STONE CLEAVAGE</label><span id="sc-val-stoneFracture">8%</span></div>
+                            <input type="range" id="sc-stoneFracture" min="0" max="100" value="8" class="minimal-range">
+                        </div>
+                    </div>
+
+                    <!-- PANEL & STONE TAB 2: TROWEL GESSO, GRIT, GLAZE & CRAZING -->
+                    <div id="sc-tab-other-coat" class="sc-tab-pane hidden">
+                        <div class="sc-section-title">TROWEL GESSO &amp; MINERAL COATING</div>
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px;">
-                            <label class="settings-label" style="font-size: 8px; margin: 0;">FABRIC / GESSO COLOR</label>
+                            <label class="settings-label" style="font-size: 8px; margin: 0;">COATING / GESSO / GLAZE TINT</label>
+                            <input type="color" id="sc-coatColor" value="#f1ede4" style="width: 48px; height: 22px; border: 2px solid #000; padding: 0; background: #fff; cursor: pointer;">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>COATING COVER (RAW ↔ FULL GESSO)</label><span id="sc-val-coatThickness">0%</span></div>
+                            <input type="range" id="sc-coatThickness" min="0" max="100" value="0" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>TROWEL / PALETTE KNIFE ARCS</label><span id="sc-val-trowelStrokes">24%</span></div>
+                            <input type="range" id="sc-trowelStrokes" min="0" max="100" value="24" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>QUARTZITE SAND / CHALK GRIT</label><span id="sc-val-quartzGrit">14%</span></div>
+                            <input type="range" id="sc-quartzGrit" min="0" max="100" value="14" class="minimal-range">
+                        </div>
+
+                        <div class="sc-section-title">GLAZE LEVELING &amp; CRAZING CRACKS</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>GLAZE POLISH (MATTE ↔ GLASS)</label><span id="sc-val-glazePolish">18%</span></div>
+                            <input type="range" id="sc-glazePolish" min="0" max="100" value="18" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>CRAZING / DRYING CRACK WEB</label><span id="sc-val-crackleWeb">8%</span></div>
+                            <input type="range" id="sc-crackleWeb" min="0" max="100" value="8" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>CRACK CELL DENSITY</label><span id="sc-val-crackleScale">12</span></div>
+                            <input type="range" id="sc-crackleScale" min="6" max="34" step="1" value="12" class="minimal-range">
+                        </div>
+                    </div>
+
+                    <!-- SHARED TAB 3: FINISH, RELIEF & BRUSH PHYSICS -->
+                    <div id="sc-tab-gesso" class="sc-tab-pane hidden">
+                        <div id="sc-sec-surface-finish" class="sc-section-title">GESSO PRIMER &amp; RELIEF</div>
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px;">
+                            <label id="sc-lbl-baseColor" class="settings-label" style="font-size: 8px; margin: 0;">FABRIC / GESSO COLOR</label>
                             <input type="color" id="sc-baseColor" value="#efe9dc" style="width: 48px; height: 22px; border: 2px solid #000; padding: 0; background: #fff; cursor: pointer;">
                         </div>
-                        <div class="sc-slider-row">
-                            <div class="sc-slider-head"><label>GESSO VALLEY FILL</label><span id="sc-val-gessoFill">24%</span></div>
-                            <input type="range" id="sc-gessoFill" min="0" max="100" value="24" class="minimal-range">
+                        <div id="sc-gesso-only-rows">
+                            <div class="sc-slider-row">
+                                <div class="sc-slider-head"><label>GESSO VALLEY FILL</label><span id="sc-val-gessoFill">24%</span></div>
+                                <input type="range" id="sc-gessoFill" min="0" max="100" value="24" class="minimal-range">
+                            </div>
+                            <div class="sc-slider-row">
+                                <div class="sc-slider-head"><label>DISTRESSED / UNEVEN WEAR</label><span id="sc-val-gessoUneven">8%</span></div>
+                                <input type="range" id="sc-gessoUneven" min="0" max="100" value="8" class="minimal-range">
+                            </div>
+                            <div class="sc-slider-row">
+                                <div class="sc-slider-head"><label>PRIMER TOOTH / STIPPLE</label><span id="sc-val-toothGrain">28%</span></div>
+                                <input type="range" id="sc-toothGrain" min="0" max="100" value="28" class="minimal-range">
+                            </div>
                         </div>
                         <div class="sc-slider-row">
-                            <div class="sc-slider-head"><label>DISTRESSED / UNEVEN WEAR</label><span id="sc-val-gessoUneven">8%</span></div>
-                            <input type="range" id="sc-gessoUneven" min="0" max="100" value="8" class="minimal-range">
-                        </div>
-                        <div class="sc-slider-row">
-                            <div class="sc-slider-head"><label>VALLEY CAVITY CONTRAST</label><span id="sc-val-valleyDepth">52%</span></div>
+                            <div class="sc-slider-head"><label id="sc-lbl-valleyDepth">VALLEY CAVITY CONTRAST</label><span id="sc-val-valleyDepth">52%</span></div>
                             <input type="range" id="sc-valleyDepth" min="10" max="100" value="52" class="minimal-range">
                         </div>
                         <div class="sc-slider-row">
-                            <div class="sc-slider-head"><label>PRIMER TOOTH / STIPPLE</label><span id="sc-val-toothGrain">28%</span></div>
-                            <input type="range" id="sc-toothGrain" min="0" max="100" value="28" class="minimal-range">
-                        </div>
-                        <div class="sc-slider-row">
-                            <div class="sc-slider-head"><label>YARN TONE VARIATION</label><span id="sc-val-colorVar">28%</span></div>
+                            <div class="sc-slider-head"><label id="sc-lbl-colorVar">YARN TONE VARIATION</label><span id="sc-val-colorVar">28%</span></div>
                             <input type="range" id="sc-colorVar" min="0" max="100" value="28" class="minimal-range">
                         </div>
                         <div class="sc-slider-row">
@@ -2203,7 +2342,7 @@
                             <input type="range" id="sc-absorb" min="0" max="100" value="52" class="minimal-range">
                         </div>
                         <div class="sc-slider-row">
-                            <div class="sc-slider-head"><label>ALUM / GESSO SIZING</label><span id="sc-val-sizing">58%</span></div>
+                            <div class="sc-slider-head"><label id="sc-lbl-sizing">ALUM / GESSO SIZING</label><span id="sc-val-sizing">58%</span></div>
                             <input type="range" id="sc-sizing" min="0" max="100" value="58" class="minimal-range">
                         </div>
                         <div class="sc-slider-row">

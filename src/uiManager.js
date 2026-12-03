@@ -613,8 +613,7 @@ export function setupUI(app) {
     const surfaceGroupButtons = Array.from(document.querySelectorAll('[data-surface-group-btn]'));
     const surfaceFlatBtn = surfacePickerMenuEl ? surfacePickerMenuEl.querySelector('[data-surface-id="none"]') : null;
     const surfaceCustomActiveBtn = document.getElementById('btn-surface-menu-custom-active');
-    const surfaceMenuUploadBtn = document.getElementById('btn-surface-menu-upload');
-    const surfaceMenuCreateBtn = document.getElementById('btn-surface-menu-create');
+    const surfaceCustomDividerEl = document.getElementById('surface-picker-custom-divider');
     const surfaceCreateTopBtn = document.getElementById('btn-surface-create-top');
     const surfaceEditCreatorBtn = document.getElementById('btn-surface-edit-creator');
     const surfaceBoxEl = document.getElementById('surface-controls-box');
@@ -721,8 +720,10 @@ export function setupUI(app) {
         }
         if (surfaceCustomActiveBtn) {
             const hasUploaded = Boolean(mgr?._customImage || mgr?.customDataUrl);
-            surfaceCustomActiveBtn.classList.toggle('hidden', !hasUploaded && activeType !== 'custom');
+            const showCustom = hasUploaded || activeType === 'custom';
+            surfaceCustomActiveBtn.classList.toggle('hidden', !showCustom);
             surfaceCustomActiveBtn.classList.toggle('is-active', activeType === 'custom');
+            if (surfaceCustomDividerEl) surfaceCustomDividerEl.classList.toggle('hidden', !showCustom);
         }
 
         const categories = ['paper', 'canvas', 'other'];
@@ -901,19 +902,11 @@ export function setupUI(app) {
         };
     }
 
-    if (surfaceMenuUploadBtn) {
-        surfaceMenuUploadBtn.onclick = () => {
-            closeSurfacePicker();
-            if (surfaceFileInput) {
-                surfaceFileInput.value = '';
-                surfaceFileInput.click();
-            }
-        };
-    }
-
     const openNewCreator = () => {
         closeSurfacePicker();
-        app.surfaceCreator?.open({ forceNew: true });
+        const mgr = app.engine?.surfaceManager;
+        const preferredCategory = getPresetCategory(mgr?.type, mgr?.customSurfaceCategory);
+        app.surfaceCreator?.open({ forceNew: true, preferredCategory });
     };
 
     const editCurrentInCreator = () => {
@@ -929,7 +922,6 @@ export function setupUI(app) {
         app.surfaceCreator?.open();
     };
 
-    if (surfaceMenuCreateBtn) surfaceMenuCreateBtn.onclick = openNewCreator;
     if (surfaceCreateTopBtn) surfaceCreateTopBtn.onclick = openNewCreator;
     if (surfaceEditCreatorBtn) surfaceEditCreatorBtn.onclick = editCurrentInCreator;
 

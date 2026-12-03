@@ -2,6 +2,7 @@ import {
   CREATOR_TEMPLATES,
   DEFAULT_CREATOR_RECIPE,
   normalizeCreatorRecipe,
+  randomizeCreatorRecipe,
   synthesizeCreatorSurface,
   clampByte
 } from './surfaceCreator.js';
@@ -17,11 +18,15 @@ const BUILTIN_TO_TEMPLATE_MAP = {
   weathered_canvas: 'weathered_canvas',
   canvas: 'slub_linen',
   cloth: 'twill_custom',
-  paper: 'felt_paper_custom',
-  raw_xuan: 'felt_paper_custom',
-  half_xuan: 'felt_paper_custom',
-  sized_xuan: 'felt_paper_custom',
-  hemp: 'felt_paper_custom'
+  paper: 'cold_press_rag',
+  raw_xuan: 'xuan_sheng',
+  half_xuan: 'washi_kozo',
+  sized_xuan: 'gampi_silk',
+  hemp: 'handmade_lokta',
+  wood: 'wood_oak',
+  stone: 'slate_stone',
+  ceramic: 'glazed_ceramic',
+  glass: 'studio_glass'
 };
 
 export class SurfaceCreatorController {
@@ -37,10 +42,12 @@ export class SurfaceCreatorController {
     this.isOpen = false;
     this.viewMode = 'albedo'; // 'albedo' | 'height' | 'normal' | 'pores'
     this.tile2x2 = false;
-    this.activeTab = 'weave';
+    this.activeTab = 'primary';
     this.editingId = null;
+    this.activeTemplateId = 'slub_linen';
     this.category = 'canvas';
     this.name = 'CUSTOM CANVAS';
+    this._nameDirty = false;
     this.recipe = { ...DEFAULT_CREATOR_RECIPE };
     this._previewTimer = null;
     this._lastPack = null;
@@ -53,6 +60,11 @@ export class SurfaceCreatorController {
     return document.getElementById(id);
   }
 
+  _getSurfaceFamily() {
+    const fam = this.recipe?.surfaceFamily;
+    return (fam === 'paper' || fam === 'other') ? fam : 'canvas';
+  }
+
   _bindEvents() {
     if (!this.modal) return;
 
@@ -61,11 +73,21 @@ export class SurfaceCreatorController {
     if (closeBtn) closeBtn.onclick = () => this.close();
     if (cancelBtn) cancelBtn.onclick = () => this.close();
 
+    // Family mode toggle (CANVAS LOOM vs PAPER MILL vs PANEL & STONE)
+    const familyBtns = Array.from(this.modal.querySelectorAll('[data-sc-family]'));
+    for (let i = 0; i < familyBtns.length; i++) {
+      familyBtns[i].onclick = () => {
+        const rawFam = familyBtns[i].dataset.scFamily;
+        const fam = (rawFam === 'paper' || rawFam === 'other') ? rawFam : 'canvas';
+        this._switchSurfaceFamily(fam, { fromUser: true });
+      };
+    }
+
     // Tabs
     const tabBtns = Array.from(this.modal.querySelectorAll('[data-sc-tab]'));
     for (let i = 0; i < tabBtns.length; i++) {
       tabBtns[i].onclick = () => {
-        this._setActiveTab(tabBtns[i].dataset.scTab || 'weave');
+        this._setActiveTab(tabBtns[i].dataset.scTab || 'primary');
       };
     }
 
@@ -99,17 +121,25 @@ export class SurfaceCreatorController {
       };
     }
 
-    // Template select
+    const randomBtn = this._el('sc-btn-random');
+    if (randomBtn) {
+      randomBtn.onclick = () => {
+        this._randomizeActiveFamily();
+      };
+    }
+
+    // Template select (strictly filtered by active mode)
     const tplEl = this._el('sc-template-select');
     if (tplEl) {
       tplEl.onchange = () => {
         const tpl = CREATOR_TEMPLATES[tplEl.value];
         if (!tpl) return;
+        this.activeTemplateId = tplEl.value;
         this.recipe = normalizeCreatorRecipe(tpl.recipe);
-        if (!this.editingId) {
-          this.category = tpl.category || 'canvas';
-          const catEl = this._el('sc-category-select');
-          if (catEl) catEl.value = this.category;
+        this.category = tpl.category || this._getSurfaceFamily();
+        if (!this.editingId && !this._nameDirty) {
+          const existingCount = Array.isArray(this.app?.customSurfaces) ? this.app.customSurfaces.length : 0;
+          this.name = `CUSTOM ${tpl.label.split(' ')[0]} ${existingCount + 1}`;
         }
         this._syncInputsFromState();
         this._schedulePreview(true);
@@ -119,14 +149,8 @@ export class SurfaceCreatorController {
     const nameEl = this._el('sc-name-input');
     if (nameEl) {
       nameEl.oninput = () => {
+        this._nameDirty = true;
         this.name = (nameEl.value || '').toUpperCase();
-      };
-    }
-
-    const catEl = this._el('sc-category-select');
-    if (catEl) {
-      catEl.onchange = () => {
-        this.category = catEl.value || 'canvas';
       };
     }
 
@@ -134,6 +158,61 @@ export class SurfaceCreatorController {
     if (weaveEl) {
       weaveEl.onchange = () => {
         this.recipe.weaveType = weaveEl.value || 'plain';
+        this.activeTemplateId = '__custom__';
+        this._schedulePreview(true);
+      };
+    }
+
+    const processEl = this._el('sc-paper-process');
+    if (processEl) {
+      processEl.onchange = () => {
+        const nextProc = processEl.value || 'laid_su';
+        this.recipe.paperProcess = nextProc;
+        this.activeTemplateId = '__custom__';
+        if (nextProc === 'laid_su') {
+          this.recipe.laidRibs = Math.max(this.recipe.laidRibs || 0, 0.52);
+          this.recipe.pressPressure = Math.min(this.recipe.pressPressure || 0.3, 0.42);
+        } else if (nextProc === 'hot_press') {
+          this.recipe.pressPressure = Math.max(this.recipe.pressPressure || 0.5, 0.80);
+          this.recipe.toothDepth = Math.min(this.recipe.toothDepth || 0.3, 0.28);
+        } else if (nextProc === 'cold_press') {
+          this.recipe.toothDepth = Math.max(this.recipe.toothDepth || 0.4, 0.62);
+          this.recipe.pressPressure = Math.min(this.recipe.pressPressure || 0.4, 0.46);
+        } else if (nextProc === 'felt_blanket') {
+          this.recipe.pressPressure = Math.min(this.recipe.pressPressure || 0.25, 0.26);
+          this.recipe.toothDepth = Math.max(this.recipe.toothDepth || 0.5, 0.60);
+          this.recipe.fiberCurl = Math.max(this.recipe.fiberCurl || 0.5, 0.78);
+        } else if (nextProc === 'deckle_handmade') {
+          this.recipe.pressPressure = Math.min(this.recipe.pressPressure || 0.3, 0.30);
+          this.recipe.finePulpCloud = Math.max(this.recipe.finePulpCloud || 0.4, 0.62);
+          this.recipe.creaseWrinkles = Math.max(this.recipe.creaseWrinkles || 0.2, 0.36);
+        }
+        this._syncInputsFromState();
+        this._schedulePreview(true);
+      };
+    }
+
+    const coreEl = this._el('sc-other-core');
+    if (coreEl) {
+      coreEl.onchange = () => {
+        const nextCore = coreEl.value || 'wood_grain';
+        this.recipe.panelCore = nextCore;
+        this.activeTemplateId = '__custom__';
+        if (nextCore === 'wood_grain') {
+          this.recipe.woodFibers = Math.max(this.recipe.woodFibers || 0, 0.62);
+          this.recipe.glazePolish = Math.min(this.recipe.glazePolish || 0.2, 0.45);
+          this.recipe.stoneFracture = Math.min(this.recipe.stoneFracture || 0.1, 0.25);
+        } else if (nextCore === 'stone_slab') {
+          this.recipe.stoneFracture = Math.max(this.recipe.stoneFracture || 0, 0.52);
+          this.recipe.quartzGrit = Math.max(this.recipe.quartzGrit || 0, 0.42);
+        } else if (nextCore === 'cast_glass') {
+          this.recipe.glazePolish = Math.max(this.recipe.glazePolish || 0.5, 0.86);
+          this.recipe.coatThickness = Math.max(this.recipe.coatThickness || 0.5, 0.72);
+          this.recipe.quartzGrit = Math.min(this.recipe.quartzGrit || 0.1, 0.12);
+          this.recipe.slip = Math.max(this.recipe.slip || 0.5, 0.88);
+          this.recipe.absorb = Math.min(this.recipe.absorb || 0.1, 0.12);
+        }
+        this._syncInputsFromState();
         this._schedulePreview(true);
       };
     }
@@ -170,8 +249,21 @@ export class SurfaceCreatorController {
       };
     }
 
-    // Bind all range sliders cleanly
+    const coatColorEl = this._el('sc-coatColor');
+    if (coatColorEl) {
+      coatColorEl.oninput = () => {
+        this.recipe.coatColor = coatColorEl.value || '#f1ede4';
+        this._schedulePreview(false);
+      };
+      coatColorEl.onchange = () => {
+        this.recipe.coatColor = coatColorEl.value || '#f1ede4';
+        this._schedulePreview(true);
+      };
+    }
+
+    // Bind Canvas, Paper & Panel/Stone range sliders cleanly
     const rangeSpecs = [
+      // Canvas weave
       { id: 'sc-warpFreq', key: 'warpFreq', scale: 1, fmt: (v) => `${Math.round(v)}` },
       { id: 'sc-weftFreq', key: 'weftFreq', scale: 1, fmt: (v) => `${Math.round(v)}` },
       { id: 'sc-threadWidth', key: 'threadWidth', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
@@ -191,8 +283,39 @@ export class SurfaceCreatorController {
       { id: 'sc-chaffFlecks', key: 'chaffFlecks', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
       { id: 'sc-gessoFill', key: 'gessoFill', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
       { id: 'sc-gessoUneven', key: 'gessoUneven', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
-      { id: 'sc-valleyDepth', key: 'valleyDepth', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
       { id: 'sc-toothGrain', key: 'toothGrain', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+
+      // Paper Pulp & Mold/Press
+      { id: 'sc-longBastFiber', key: 'longBastFiber', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-finePulpCloud', key: 'finePulpCloud', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-fiberCoarseness', key: 'fiberCoarseness', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-fiberCurl', key: 'fiberCurl', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-strawChips', key: 'strawChips', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-fleckSpecks', key: 'fleckSpecks', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-pressPressure', key: 'pressPressure', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-toothDepth', key: 'toothDepth', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-toothScale', key: 'toothScale', scale: 1, fmt: (v) => `${Math.round(v)}` },
+      { id: 'sc-laidRibs', key: 'laidRibs', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-laidFreq', key: 'laidFreq', scale: 1, fmt: (v) => `${Math.round(v)}` },
+      { id: 'sc-creaseWrinkles', key: 'creaseWrinkles', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-pinholePores', key: 'pinholePores', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+
+      // Panel / Wood / Stone / Glaze
+      { id: 'sc-woodRingFreq', key: 'woodRingFreq', scale: 1, fmt: (v) => `${Math.round(v)}` },
+      { id: 'sc-grainWarp', key: 'grainWarp', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-woodFibers', key: 'woodFibers', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-vesselPores', key: 'vesselPores', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-knotCount', key: 'knotCount', scale: 1, fmt: (v) => `${Math.round(v)}` },
+      { id: 'sc-stoneFracture', key: 'stoneFracture', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-coatThickness', key: 'coatThickness', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-trowelStrokes', key: 'trowelStrokes', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-quartzGrit', key: 'quartzGrit', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-glazePolish', key: 'glazePolish', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-crackleWeb', key: 'crackleWeb', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
+      { id: 'sc-crackleScale', key: 'crackleScale', scale: 1, fmt: (v) => `${Math.round(v)}` },
+
+      // Shared finish & brush physics
+      { id: 'sc-valleyDepth', key: 'valleyDepth', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
       { id: 'sc-colorVar', key: 'colorVar', scale: 0.01, fmt: (v) => `${Math.round(v * 100)}%` },
       { id: 'sc-reliefGain', key: 'reliefGain', scale: 0.01, fmt: (v) => v.toFixed(2) },
       { id: 'sc-scale', key: 'scale', scale: 1, fmt: (v) => `${Math.round(v)}px` },
@@ -240,15 +363,172 @@ export class SurfaceCreatorController {
     }
   }
 
+  _randomizeActiveFamily() {
+    const fam = this._getSurfaceFamily();
+    const { recipe, tag } = randomizeCreatorRecipe(fam, this.recipe?.seed || Date.now());
+    this.recipe = recipe;
+    this.category = fam;
+    this.activeTemplateId = '__custom__';
+    if (!this.editingId && !this._nameDirty) {
+      this.name = `RANDOM ${tag} #${recipe.seed % 100}`.slice(0, 32);
+    }
+    this._syncInputsFromState();
+    this._schedulePreview(true);
+  }
+
+  _switchSurfaceFamily(family, opts = {}) {
+    const fam = (family === 'paper' || family === 'other') ? family : 'canvas';
+    const currentFam = this._getSurfaceFamily();
+    if (opts.fromUser && currentFam !== fam) {
+      const tplKey = fam === 'paper' ? 'washi_kozo' : (fam === 'other' ? 'wood_oak' : 'slub_linen');
+      const tpl = CREATOR_TEMPLATES[tplKey];
+      if (tpl) {
+        this.activeTemplateId = tplKey;
+        this.recipe = normalizeCreatorRecipe(tpl.recipe);
+        this.category = fam;
+        if (!this.editingId) {
+          this._nameDirty = false;
+          const existingCount = Array.isArray(this.app?.customSurfaces) ? this.app.customSurfaces.length : 0;
+          this.name = `CUSTOM ${tpl.label.split(' ')[0]} ${existingCount + 1}`;
+        }
+      }
+    }
+    this.recipe.surfaceFamily = fam;
+    this.category = fam;
+    this._syncInputsFromState();
+    if (opts.fromUser) {
+      this._schedulePreview(true);
+    }
+  }
+
+  _syncTemplateOptions(fam) {
+    const tplEl = this._el('sc-template-select');
+    if (!tplEl) return;
+
+    const matchingKeys = [];
+    for (const key in CREATOR_TEMPLATES) {
+      const tpl = CREATOR_TEMPLATES[key];
+      if (!tpl || tpl.hiddenFromMenu) continue;
+      if (tpl.category === fam) matchingKeys.push(key);
+    }
+
+    const rebuildKey = `${fam}:${matchingKeys.join(',')}`;
+    if (tplEl.dataset.familyKey !== rebuildKey) {
+      tplEl.innerHTML = '';
+
+      const customOpt = document.createElement('option');
+      customOpt.value = '__custom__';
+      customOpt.innerText = 'CUSTOM / RANDOMIZED MIX';
+      customOpt.hidden = true;
+      tplEl.appendChild(customOpt);
+
+      for (let i = 0; i < matchingKeys.length; i++) {
+        const key = matchingKeys[i];
+        const tpl = CREATOR_TEMPLATES[key];
+        const opt = document.createElement('option');
+        opt.value = key;
+        opt.innerText = tpl.label;
+        tplEl.appendChild(opt);
+      }
+      tplEl.dataset.familyKey = rebuildKey;
+    }
+
+    if (this.activeTemplateId && matchingKeys.includes(this.activeTemplateId)) {
+      tplEl.value = this.activeTemplateId;
+    } else {
+      tplEl.value = '__custom__';
+    }
+  }
+
+  _syncFamilyChrome() {
+    const fam = this._getSurfaceFamily();
+    const isCanvas = fam === 'canvas';
+    const isPaper = fam === 'paper';
+    const isOther = fam === 'other';
+
+    const btnCanvas = this._el('sc-btn-family-canvas');
+    const btnPaper = this._el('sc-btn-family-paper');
+    const btnOther = this._el('sc-btn-family-other');
+    if (btnCanvas) btnCanvas.classList.toggle('is-active', isCanvas);
+    if (btnPaper) btnPaper.classList.toggle('is-active', isPaper);
+    if (btnOther) btnOther.classList.toggle('is-active', isOther);
+
+    const btnPrimary = this._el('sc-btn-tab-primary');
+    const btnSecondary = this._el('sc-btn-tab-secondary');
+    const btnThird = this._el('sc-btn-tab-gesso');
+    if (btnPrimary) {
+      btnPrimary.innerText = isPaper ? '1. PULP BLEND' : (isOther ? '1. CORE SLAB' : '1. WEAVE');
+    }
+    if (btnSecondary) {
+      btnSecondary.innerText = isPaper ? '2. MOLD & PRESS' : (isOther ? '2. COAT & CRACK' : '2. FLAWS & FIBERS');
+    }
+    if (btnThird) {
+      btnThird.innerText = isPaper ? '3. EXTRACT & PHYSICS' : (isOther ? '3. FINISH & PHYSICS' : '3. GESSO & PHYSICS');
+    }
+
+    const gessoRows = this._el('sc-gesso-only-rows');
+    if (gessoRows) gessoRows.classList.toggle('hidden', !isCanvas);
+
+    const secFinish = this._el('sc-sec-surface-finish');
+    if (secFinish) {
+      secFinish.innerText = isPaper
+        ? 'SHEET FINISH & EXTRACTION'
+        : (isOther ? 'SLAB FINISH & RELIEF' : 'GESSO PRIMER & RELIEF');
+    }
+    const lblColor = this._el('sc-lbl-baseColor');
+    if (lblColor) {
+      lblColor.innerText = isPaper
+        ? 'PAPER PULP TINT'
+        : (isOther ? 'CORE MATERIAL COLOR' : 'FABRIC / GESSO COLOR');
+    }
+    const lblVar = this._el('sc-lbl-colorVar');
+    if (lblVar) {
+      lblVar.innerText = isPaper
+        ? 'UNBLEACHED FIBER MOTTLING'
+        : (isOther ? 'GRAIN / MINERAL VARIATION' : 'YARN TONE VARIATION');
+    }
+    const lblValley = this._el('sc-lbl-valleyDepth');
+    if (lblValley) {
+      lblValley.innerText = isOther ? 'PORE & CRACK AO DEPTH' : 'VALLEY CAVITY CONTRAST';
+    }
+    const lblSizing = this._el('sc-lbl-sizing');
+    if (lblSizing) {
+      lblSizing.innerText = isPaper
+        ? 'ALUM / STARCH SIZING'
+        : (isOther ? 'VARNISH / SEALER / GLAZE' : 'ALUM / GESSO SIZING');
+    }
+
+    this._syncTemplateOptions(fam);
+    this._setActiveTab(this.activeTab);
+  }
+
   _setActiveTab(tab) {
-    this.activeTab = tab;
-    const tabs = ['weave', 'flaws', 'gesso'];
-    for (let i = 0; i < tabs.length; i++) {
-      const k = tabs[i];
-      const pane = this._el(`sc-tab-${k}`);
-      const btn = this._el(`sc-btn-tab-${k}`);
-      if (pane) pane.classList.toggle('hidden', k !== tab);
-      if (btn) btn.classList.toggle('is-active', k === tab);
+    const validTab = (tab === 'secondary' || tab === 'gesso') ? tab : 'primary';
+    this.activeTab = validTab;
+    const fam = this._getSurfaceFamily();
+
+    const paneMap = {
+      'sc-tab-weave': fam === 'canvas' && validTab === 'primary',
+      'sc-tab-flaws': fam === 'canvas' && validTab === 'secondary',
+      'sc-tab-pulp': fam === 'paper' && validTab === 'primary',
+      'sc-tab-press': fam === 'paper' && validTab === 'secondary',
+      'sc-tab-other-core': fam === 'other' && validTab === 'primary',
+      'sc-tab-other-coat': fam === 'other' && validTab === 'secondary',
+      'sc-tab-gesso': validTab === 'gesso'
+    };
+    for (const id in paneMap) {
+      const pane = this._el(id);
+      if (pane) pane.classList.toggle('hidden', !paneMap[id]);
+    }
+
+    const btnMap = {
+      'sc-btn-tab-primary': validTab === 'primary',
+      'sc-btn-tab-secondary': validTab === 'secondary',
+      'sc-btn-tab-gesso': validTab === 'gesso'
+    };
+    for (const id in btnMap) {
+      const btn = this._el(id);
+      if (btn) btn.classList.toggle('is-active', btnMap[id]);
     }
   }
 
@@ -256,18 +536,24 @@ export class SurfaceCreatorController {
     const r = normalizeCreatorRecipe(this.recipe);
     this.recipe = r;
 
+    this._syncFamilyChrome();
+
     const nameEl = this._el('sc-name-input');
     if (nameEl) nameEl.value = this.name;
-    const catEl = this._el('sc-category-select');
-    if (catEl) catEl.value = this.category || 'canvas';
     const weaveEl = this._el('sc-weave-type');
     if (weaveEl) weaveEl.value = r.weaveType;
+    const processEl = this._el('sc-paper-process');
+    if (processEl) processEl.value = r.paperProcess || 'laid_su';
+    const coreEl = this._el('sc-other-core');
+    if (coreEl) coreEl.value = r.panelCore || 'wood_grain';
     const lockEl = this._el('sc-lock-freq');
     if (lockEl) lockEl.checked = !!r.lockFreq;
     const invertEl = this._el('sc-invertHeight');
     if (invertEl) invertEl.checked = !!r.invertHeight;
     const colorEl = this._el('sc-baseColor');
     if (colorEl) colorEl.value = r.baseColor;
+    const coatColorEl = this._el('sc-coatColor');
+    if (coatColorEl) coatColorEl.value = r.coatColor || '#f1ede4';
 
     const weftInput = this._el('sc-weftFreq');
     if (weftInput) {
@@ -313,7 +599,15 @@ export class SurfaceCreatorController {
 
     const metaEl = this._el('sc-stage-meta');
     if (metaEl) {
-      metaEl.innerText = `${res}X${res} · ${normalized.weaveType.replace(/_/g, ' ').toUpperCase()} · SEED #${normalized.seed}`;
+      let modeTag;
+      if (normalized.surfaceFamily === 'paper') {
+        modeTag = `PAPER · ${normalized.paperProcess.replace(/_/g, ' ').toUpperCase()}`;
+      } else if (normalized.surfaceFamily === 'other') {
+        modeTag = `PANEL · ${normalized.panelCore.replace(/_/g, ' ').toUpperCase()}`;
+      } else {
+        modeTag = normalized.weaveType.replace(/_/g, ' ').toUpperCase();
+      }
+      metaEl.innerText = `${res}X${res} · ${modeTag} · SEED #${normalized.seed}`;
     }
     const timeEl = this._el('sc-stage-timing');
     if (timeEl) {
@@ -386,35 +680,45 @@ export class SurfaceCreatorController {
   open(options = {}) {
     if (!this.modal) return;
     const mgr = this.app?.engine?.surfaceManager;
+    this._nameDirty = false;
 
     if (options.entry) {
       this.editingId = options.entry.id || null;
-      this.name = (options.entry.name || 'CUSTOM CANVAS').toUpperCase();
-      this.category = options.entry.category || 'canvas';
-      this.recipe = normalizeCreatorRecipe(options.entry.recipe);
+      const inferredFam = options.entry.recipe?.surfaceFamily || options.entry.category || 'canvas';
+      this.category = (inferredFam === 'paper' || inferredFam === 'other') ? inferredFam : 'canvas';
+      const fallback = this.category === 'paper' ? 'CUSTOM PAPER' : (this.category === 'other' ? 'CUSTOM PANEL' : 'CUSTOM CANVAS');
+      this.name = (options.entry.name || fallback).toUpperCase();
+      this.recipe = normalizeCreatorRecipe({ ...options.entry.recipe, surfaceFamily: this.category });
+      this.activeTemplateId = '__custom__';
     } else if (!options.forceNew && mgr && mgr.type === 'created' && mgr.customRecipe && !options.templateId) {
       this.editingId = mgr.customSurfaceId || null;
-      this.name = (mgr.customSurfaceName || 'CUSTOM CANVAS').toUpperCase();
-      this.category = mgr.customSurfaceCategory || 'canvas';
-      this.recipe = normalizeCreatorRecipe(mgr.customRecipe);
+      const inferredFam = mgr.customRecipe?.surfaceFamily || mgr.customSurfaceCategory || 'canvas';
+      this.category = (inferredFam === 'paper' || inferredFam === 'other') ? inferredFam : 'canvas';
+      const fallback = this.category === 'paper' ? 'CUSTOM PAPER' : (this.category === 'other' ? 'CUSTOM PANEL' : 'CUSTOM CANVAS');
+      this.name = (mgr.customSurfaceName || fallback).toUpperCase();
+      this.recipe = normalizeCreatorRecipe({ ...mgr.customRecipe, surfaceFamily: this.category });
+      this.activeTemplateId = '__custom__';
     } else {
-      const tplKey = options.templateId || (!options.forceNew && BUILTIN_TO_TEMPLATE_MAP[mgr?.type]) || 'slub_linen';
+      const mappedBuiltin = BUILTIN_TO_TEMPLATE_MAP[mgr?.type];
+      const mappedCat = mappedBuiltin && CREATOR_TEMPLATES[mappedBuiltin]?.category;
+      const pref = options.preferredCategory || mappedCat || 'canvas';
+      const fallbackTpl = pref === 'paper' ? 'washi_kozo' : (pref === 'other' ? 'wood_oak' : 'slub_linen');
+      const tplKey = options.templateId || (!options.forceNew && mappedBuiltin) || fallbackTpl;
       const tpl = CREATOR_TEMPLATES[tplKey] || CREATOR_TEMPLATES.slub_linen;
       this.editingId = null;
+      this.activeTemplateId = tpl.id || tplKey;
       const existingCount = Array.isArray(this.app?.customSurfaces) ? this.app.customSurfaces.length : 0;
       this.name = `CUSTOM ${tpl.label.split(' ')[0]} ${existingCount + 1}`;
       this.category = tpl.category || 'canvas';
       this.recipe = normalizeCreatorRecipe(tpl.recipe);
-      if (mgr && mgr.type && BUILTIN_TO_TEMPLATE_MAP[mgr.type] && !options.templateId) {
+      if (mgr && mgr.type && mappedBuiltin && !options.templateId) {
         this.recipe.seed = mgr.seed || this.recipe.seed;
       }
-      const tplEl = this._el('sc-template-select');
-      if (tplEl && CREATOR_TEMPLATES[tplKey]) tplEl.value = tplKey;
     }
 
     this.isOpen = true;
     this.modal.classList.remove('hidden');
-    this._setActiveTab('weave');
+    this._setActiveTab('primary');
     this._syncInputsFromState();
     this._renderPreview(512);
   }
@@ -433,9 +737,11 @@ export class SurfaceCreatorController {
     const mgr = this.app?.engine?.surfaceManager;
     if (!mgr) return;
 
-    const cleanName = ((this._el('sc-name-input')?.value || this.name || 'CUSTOM CANVAS').trim() || 'CUSTOM CANVAS').toUpperCase();
-    const cleanCat = this._el('sc-category-select')?.value || this.category || 'canvas';
-    const normalizedRecipe = normalizeCreatorRecipe(this.recipe);
+    const fam = this._getSurfaceFamily();
+    const fallbackName = fam === 'paper' ? 'CUSTOM PAPER' : (fam === 'other' ? 'CUSTOM PANEL' : 'CUSTOM CANVAS');
+    const cleanName = ((this._el('sc-name-input')?.value || this.name || fallbackName).trim() || fallbackName).toUpperCase();
+    const cleanCat = fam;
+    const normalizedRecipe = normalizeCreatorRecipe({ ...this.recipe, surfaceFamily: fam });
 
     let entryId = this.editingId;
     if (saveToLibrary) {

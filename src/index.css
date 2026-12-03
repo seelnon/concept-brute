@@ -3241,8 +3241,8 @@ textarea::-moz-selection,
 }
 
 .surface-group-toggle.has-active {
-    background: #1a1a1a;
-    color: #fff;
+    background: #e2e2e2;
+    color: #000;
 }
 
 .surface-group-arrow {
@@ -3307,24 +3307,7 @@ textarea::-moz-selection,
     color: #fff;
 }
 
-.surface-picker-action {
-    font-weight: 900;
-    background: #f5f5f5;
-    border-bottom: 1px solid #ddd;
-}
-
-.surface-picker-create {
-    font-weight: 950;
-    background: #000;
-    color: #fff;
-    padding: 6px 7px;
-}
-
-.surface-picker-create:hover {
-    background: #2b2b2b;
-}
-
-/* CANVAS / SURFACE CREATOR MODAL */
+/* CANVAS / PAPER CREATOR MODAL */
 .sc-workspace-col {
     flex: 1;
     display: flex;
@@ -3418,6 +3401,65 @@ textarea::-moz-selection,
 
 .sc-header-meta {
     flex-shrink: 0;
+}
+
+.sc-family-switch {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    border: 2px solid #000;
+    background: #000;
+    gap: 1px;
+    margin-bottom: 8px;
+}
+
+.sc-family-btn {
+    border: none;
+    background: #f0f0f0;
+    color: #000;
+    font-family: inherit;
+    font-size: 8.5px;
+    font-weight: 950;
+    padding: 6px 3px;
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.sc-family-btn:hover {
+    background: #e0e0e0;
+}
+
+.sc-family-btn.is-active {
+    background: #000;
+    color: #fff;
+}
+
+.sc-random-btn {
+    width: 100%;
+    box-sizing: border-box;
+    border: 2px solid #000;
+    background: #fff;
+    color: #000;
+    font-family: inherit;
+    font-size: 9.5px;
+    font-weight: 950;
+    letter-spacing: 0.4px;
+    padding: 4px 6px;
+    text-transform: uppercase;
+    cursor: pointer;
+    box-shadow: 2px 2px 0 #000;
+}
+
+.sc-random-btn:hover {
+    background: #efefef;
+}
+
+.sc-random-btn:active {
+    background: #000;
+    color: #fff;
+    box-shadow: none;
+    transform: translate(1px, 1px);
 }
 
 .sc-select,

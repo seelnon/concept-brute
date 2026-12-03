@@ -1,4 +1,5 @@
 import { TOOLS, LAYERS_COUNT } from './constants.js';
+import { GifEncoder, computeTargetDimensions, buildGifSchedule } from './gifEncoder.js';
 
 const TIMELAPSE_PAGE_SIZE = 20;
 
@@ -1074,7 +1075,7 @@ export class TimelapseRecorder {
     }
   }
 
-  async downloadSequence() {
+  async exportGif() {
     if (this.frames.length === 0) {
       this.app?._status?.('NO TIMELAPSE FRAMES CAPTURED YET');
       return;
@@ -1082,27 +1083,95 @@ export class TimelapseRecorder {
 
     await this.flushBufferedFrames();
 
-    try {
-      const dataUrlFrames = await Promise.all(this.frames.map(f => blobToDataURLAsync(f)));
-      const payload = {
-        sessionId: this.sessionId,
-        fps: this.playbackFps,
-        mode: this.engine.isStatic ? 'Static' : 'Infinite',
-        quality: this.qualityScale,
-        totalFrames: dataUrlFrames.length,
-        frames: dataUrlFrames // array of base64 jpg streams
-      };
+    if (this.isPlaying) {
+      await this.togglePlayback();
+    }
 
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
+    const btn = document.getElementById('btn-rec-export-gif');
+    const orgText = btn ? btn.innerHTML : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '🎞️ PREPARING GIF...';
+    }
+
+    const loadFrameImage = (frame) => new Promise((resolve, reject) => {
+      const img = new Image();
+      let tempUrl = null;
+      const cleanup = () => {
+        if (tempUrl) {
+          URL.revokeObjectURL(tempUrl);
+          tempUrl = null;
+        }
+      };
+      img.onload = () => { cleanup(); resolve(img); };
+      img.onerror = (err) => { cleanup(); reject(err); };
+      if (frame instanceof Blob) {
+        tempUrl = URL.createObjectURL(frame);
+        img.src = tempUrl;
+      } else {
+        img.src = typeof frame === 'string' ? frame : '';
+      }
+    });
+
+    let exportCanvas = null;
+
+    try {
+      const firstImg = await loadFrameImage(this.frames[0]);
+      const { width: outW, height: outH } = computeTargetDimensions(firstImg.width, firstImg.height, 300);
+
+      exportCanvas = document.createElement('canvas');
+      exportCanvas.width = outW;
+      exportCanvas.height = outH;
+      const ctx = exportCanvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Could not get Canvas 2D context');
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+
+      const schedule = buildGifSchedule(this.frames.length, this.playbackFps || 12, 10, 30);
+      const encoder = new GifEncoder(outW, outH, { loopCount: 0 });
+
+      for (let i = 0; i < schedule.length; i++) {
+        const { srcIndex, delayMs } = schedule[i];
+        const img = (i === 0 && srcIndex === 0) ? firstImg : await loadFrameImage(this.frames[srcIndex]);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.drawImage(img, 0, 0, outW, outH);
+
+        const imageData = ctx.getImageData(0, 0, outW, outH);
+        encoder.addFrame(imageData.data, delayMs);
+
+        if (btn) {
+          const percent = Math.round(((i + 1) / schedule.length) * 100);
+          btn.innerHTML = `🎞️ ENCODING GIF (${percent}%)`;
+        }
+
+        // Yield periodically so the UI stays responsive on long timelapses
+        if ((i & 3) === 3) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+
+      const gifBlob = encoder.finish();
+      const url = URL.createObjectURL(gifBlob);
       const link = document.createElement('a');
-      link.download = `${this.sessionId}_TIMELAPSE.json`;
+      link.download = `${this.sessionId}_SHOWCASE.gif`;
       link.href = url;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (e) {
-      console.error('Failed to export timelapse sequence payload:', e);
-      this.app?._status?.('TIMELAPSE JSON EXPORT ERROR');
+    } catch (err) {
+      console.error('[TIMELAPSE GIF ENCODE ERROR]:', err);
+      this.app?._status?.('GIF EXPORT FAILED');
+    } finally {
+      if (exportCanvas) {
+        exportCanvas.width = 1;
+        exportCanvas.height = 1;
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = orgText;
+      }
     }
   }
 
@@ -1506,9 +1575,9 @@ export class TimelapseRecorder {
     const delFr = document.getElementById('btn-rec-del-frame');
     if (delFr) delFr.onclick = () => this.deleteCurrentFrame();
 
-    // Export downloadable JSON mapping base64 frames
-    const exportBtn = document.getElementById('btn-rec-export-json');
-    if (exportBtn) exportBtn.onclick = () => this.downloadSequence();
+    // Export showcase GIF (10 FPS, 300px max side, capped at 30s)
+    const exportGifBtn = document.getElementById('btn-rec-export-gif');
+    if (exportGifBtn) exportGifBtn.onclick = () => this.exportGif();
 
     // Export playable MP4/WebM video matching custom frame timing
     const exportVideoBtn = document.getElementById('btn-rec-export-video');
