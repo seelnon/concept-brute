@@ -88,6 +88,8 @@ class App {
     this._dirtyTools = new Set();
     this._perfPrewarmTools = true;
     this._perfLoadingScreen = true;
+    this._perfFlushOnSave = true;
+    this._perfFlushOnToolChange = false;
     try {
       if (localStorage.getItem('perf_loading_screen_hint') === 'false') {
         this._perfLoadingScreen = false;
@@ -370,7 +372,7 @@ class App {
         oilHairContrast: valid === 'blender' ? 55 : 48,
         oilTipHardness: valid === 'blender' ? 55 : 75,
         oilTipAngle: 0,
-        oilFollowStroke: valid !== 'blender',
+        oilFollowStroke: false,
         oilStackHeight: true
     };
   }
@@ -1749,8 +1751,21 @@ class App {
             'global_autosaveEnabled',
             'global_saveMode',
             'perf_prewarm_tools',
-            'perf_loading_screen'
+            'perf_loading_screen',
+            'perf_flush_on_save',
+            'perf_flush_on_tool_change'
         ]);
+
+        const rawFlushOnSave = uiStateBatch['perf_flush_on_save'];
+        this._perfFlushOnSave = (rawFlushOnSave === null || rawFlushOnSave === undefined)
+            ? true
+            : (rawFlushOnSave !== false && rawFlushOnSave !== 'false');
+        const rawFlushOnToolChange = uiStateBatch['perf_flush_on_tool_change'];
+        this._perfFlushOnToolChange = (rawFlushOnToolChange === true || rawFlushOnToolChange === 'true');
+        this.perfMonitor?.syncFlushPrefs?.({
+            flushOnSave: this._perfFlushOnSave,
+            flushOnToolChange: this._perfFlushOnToolChange
+        });
 
         let loadingScreenPref = uiStateBatch['perf_loading_screen'];
         if (loadingScreenPref === null || loadingScreenPref === undefined) {
@@ -1782,17 +1797,32 @@ class App {
             : (prewarmPref !== false && prewarmPref !== 'false');
         this._syncPerfPrewarmLockUI();
 
-        let perToolMap = null;
+        let perToolMap = await this.storage.loadAllGlobalToolSettings();
+        let migratedFromProjectTools = false;
         if (!options.isNewProject) {
-            const [batchRes, toolRes, _palRes] = await Promise.all([
+            const [batchRes, _palRes] = await Promise.all([
                 this.storage.loadSettingsBatch(keys, pid),
-                this.storage.loadAllToolSettings(pid),
                 this.palette.hydrateFromStorage(pid)
             ]);
             settings = batchRes || {};
-            perToolMap = toolRes || {};
         } else {
             await this.palette.hydrateFromStorage(pid);
+        }
+        if (!perToolMap || Object.keys(perToolMap).length === 0) {
+            if (!options.isNewProject) {
+                const projTools = await this.storage.loadAllToolSettings(pid);
+                if (projTools && Object.keys(projTools).length > 0) {
+                    perToolMap = projTools;
+                    migratedFromProjectTools = true;
+                }
+            }
+            if ((!perToolMap || Object.keys(perToolMap).length === 0) && pid !== 'default') {
+                const defTools = await this.storage.loadAllToolSettings('default');
+                if (defTools && Object.keys(defTools).length > 0) {
+                    perToolMap = defTools;
+                    migratedFromProjectTools = true;
+                }
+            }
         }
 
         // Load autosave settings (UI state compartment -> per-project legacy fallback -> one-time localStorage migration)
@@ -1972,12 +2002,12 @@ class App {
         // Refresh grid textures & application styles based on settings loaded
         this.engine.setupBoard();
 
-        // PER-TOOL BRUSH SETTINGS (Always reset to clean defaults so zero leakage occurs across projects)
+        // PER-TOOL BRUSH SETTINGS (Persisted globally per-tool across all projects)
         this.brushSettings = this._createDefaultBrushSettings();
 
         let savedBrushes = (perToolMap && Object.keys(perToolMap).length > 0) ? perToolMap : null;
         let migratedFromLegacyMonolith = false;
-        if (!savedBrushes && !options.isNewProject) {
+        if (!savedBrushes) {
             savedBrushes = settings['brushSettings'] || null;
             if (!savedBrushes) {
                 try {
@@ -1986,6 +2016,12 @@ class App {
                 } catch (_) {}
             }
             if (savedBrushes) migratedFromLegacyMonolith = true;
+        }
+        if (settings && settings['brushSettings'] !== undefined) {
+            this.storage.deleteSetting('brushSettings', pid).catch(() => {});
+        }
+        if (settings && settings['brushSpacing'] !== undefined) {
+            this.storage.deleteSetting('brushSpacing', pid).catch(() => {});
         }
 
         let migratedDryFromSumi = false;
@@ -2040,12 +2076,12 @@ class App {
                     });
                 }
                 this._dirtyTools.add(TOOLS.DRY);
-                this.storage.saveToolSetting(TOOLS.DRY, this._serializeToolForStorage(dryCfg), pid, false).catch(() => {});
+                this.storage.saveGlobalToolSetting(TOOLS.DRY, this._serializeToolForStorage(dryCfg), false).catch(() => {});
             }
             Object.keys(savedBrushes).forEach(tool => {
                 if (this.brushSettings[tool]) {
                     const migrated = { ...savedBrushes[tool] };
-                    let changed = migratedFromLegacyMonolith;
+                    let changed = migratedFromLegacyMonolith || migratedFromProjectTools;
                     if (migrated.speedSize !== undefined && migrated.speedSize !== 0 && Math.abs(migrated.speedSize) <= 12) {
                         migrated.speedSize = Math.round(migrated.speedSize * 5);
                         changed = true;
@@ -2230,6 +2266,28 @@ class App {
                     const mergedTool = { ...this.brushSettings[tool], ...migrated };
                     if (tool === TOOLS.FLUID) {
                         this._migrateFluidSubtools(mergedTool, false);
+                        if (!mergedTool._followStrokeDefaultOffV1) {
+                            const resetFollowOff = (obj) => {
+                                if (!obj || typeof obj !== 'object') return;
+                                obj.oilFollowStroke = false;
+                                obj.fluidFollowStroke = false;
+                                if (obj.tips && typeof obj.tips === 'object') {
+                                    Object.keys(obj.tips).forEach((tid) => {
+                                        const tp = obj.tips[tid];
+                                        if (tp && typeof tp === 'object') {
+                                            tp.oilFollowStroke = false;
+                                            tp.fluidFollowStroke = false;
+                                        }
+                                    });
+                                }
+                            };
+                            resetFollowOff(mergedTool);
+                            if (mergedTool.fluidSubtools && typeof mergedTool.fluidSubtools === 'object') {
+                                Object.keys(mergedTool.fluidSubtools).forEach((m) => resetFollowOff(mergedTool.fluidSubtools[m]));
+                            }
+                            mergedTool._followStrokeDefaultOffV1 = true;
+                            changed = true;
+                        }
                     } else if (mergedTool.tips && typeof mergedTool.tips === 'object') {
                         const baseDef = this.brushSettings[tool];
                         Object.keys(mergedTool.tips).forEach((tid) => {
@@ -2247,7 +2305,7 @@ class App {
                     }
                     this.brushSettings[tool] = mergedTool;
                     if (changed) {
-                        this.storage.saveToolSetting(tool, this._serializeToolForStorage(this.brushSettings[tool]), pid, false).catch(() => {});
+                        this.storage.saveGlobalToolSetting(tool, this._serializeToolForStorage(this.brushSettings[tool]), false).catch(() => {});
                     }
                 }
             });
@@ -2286,21 +2344,6 @@ class App {
 
         if (migratedFromLegacyMonolith) {
             try { localStorage.removeItem('brushSettings'); } catch (_) {}
-        }
-
-        const spacing = settings['brushSpacing'];
-        if (spacing) {
-            const parsedSpacing = parseFloat(spacing);
-            this.engine.brush.spacing = parsedSpacing;
-            const spEl = this._el('settings-brush-spacing');
-            if (spEl) spEl.value = spacing;
-            const spValEl = this._el('brush-spacing-val');
-            if (spValEl && Number.isFinite(parsedSpacing)) spValEl.innerText = `${(parsedSpacing * 100).toFixed(1)}%`;
-        } else {
-            const spEl = this._el('settings-brush-spacing');
-            if (spEl) spEl.value = '0.05';
-            const spValEl = this._el('brush-spacing-val');
-            if (spValEl) spValEl.innerText = '5.0%';
         }
 
     } catch (e) {
@@ -2381,7 +2424,7 @@ class App {
           'panel-air': [184, 340],
           'panel-sumi': [196, 390],
           'panel-selection': [212, 300],
-          'panel-perf-monitor': [320, 440]
+          'panel-perf-monitor': [320, 468]
       };
       const fallback = defaults[id] || [220, 240];
       const w = (el && el.offsetWidth > 0) ? el.offsetWidth : (parseInt(el?.style?.width, 10) || fallback[0]);
@@ -3512,7 +3555,7 @@ class App {
         const chkOilStack = el('chk-oil-stack');
         if (chkOilStack) chkOilStack.checked = getVal('oilStackHeight', true);
         const chkOilFollow = el('chk-oil-follow-stroke');
-        if (chkOilFollow) chkOilFollow.checked = getVal('oilFollowStroke', !isBlenderMode);
+        if (chkOilFollow) chkOilFollow.checked = !!getVal('oilFollowStroke', false);
         const chkOilShading = el('chk-oil-shading');
         if (chkOilShading) chkOilShading.checked = getVal('fluidShading', true);
         const chkOilPhys = el('chk-oil-physical-mix');
@@ -3752,7 +3795,7 @@ class App {
             oilHairContrast: settings.oilHairContrast ?? (activeFluidMode === 'blender' ? 55 : 48),
             oilTipHardness: settings.oilTipHardness ?? (activeFluidMode === 'blender' ? 55 : 75),
             oilTipAngle: settings.oilTipAngle ?? 0,
-            oilFollowStroke: settings.oilFollowStroke ?? (activeFluidMode !== 'blender'),
+            oilFollowStroke: settings.oilFollowStroke ?? false,
             oilStackHeight: settings.oilStackHeight ?? true,
             sumiMode: settings.sumiMode ?? 'draw',
             sumiInk: settings.sumiInk ?? 78,
@@ -4019,6 +4062,20 @@ class App {
         deactivateSelectionPanel(this);
     }
 
+    if (
+        this._perfFlushOnToolChange === true &&
+        !force &&
+        prevTool &&
+        prevTool !== tool &&
+        this.engine &&
+        !this.engine._isLoadingProject &&
+        !this._isSwitchingProject &&
+        !this._isPrewarming &&
+        !this.engine.isDrawing
+    ) {
+        this.flushRuntimeResources({ reason: 'tool_change', compactRedo: false });
+    }
+
     this.prevTool = prevTool;
     this.activeTool = tool;
     if (tool === TOOLS.SUMI || tool === TOOLS.DRY) {
@@ -4267,6 +4324,11 @@ class App {
     await loadProject(this, targetProjectId);
   }
 
+  flushRuntimeResources(options = {}) {
+    if (!this.engine || this.engine.isDrawing) return false;
+    return !!this.engine.flushRuntimeResources?.(options);
+  }
+
   async save(force = false, targetProjectId = null) {
     await saveProject(this, force, targetProjectId);
   }
@@ -4346,13 +4408,12 @@ class App {
             : (this.activeTool ? [this.activeTool] : []);
         this._dirtyTools?.clear();
 
-        const pid = this.currentProjectId;
         for (let i = 0; i < dirtyList.length; i++) {
             const toolId = dirtyList[i];
             const raw = this.brushSettings[toolId];
             if (!raw) continue;
             const clean = this._serializeToolForStorage(raw);
-            this.storage.saveToolSetting(toolId, clean, pid, immediate).catch(() => {});
+            this.storage.saveGlobalToolSetting(toolId, clean, immediate).catch(() => {});
         }
     };
     const scheduleIdleFlush = () => {
@@ -4609,6 +4670,7 @@ class App {
       this.engine.isExportMode = true;
       this.engine.container.classList.add('export-mode');
       this.setTool(null);
+      this.engine.refresh();
       this._status('DRAG TO SELECT EXPORT AREA (ESC TO CANCEL)');
   }
 

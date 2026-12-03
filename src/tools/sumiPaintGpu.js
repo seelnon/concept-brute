@@ -10347,6 +10347,32 @@ export class GpuSumiSolver {
     this._largeBackupReadBuf = null;
   }
 
+  trimPooledResources({ aggressive = true } = {}) {
+    if (this.active || this.hasPendingSyncs?.() || (this._inFlightChunkBackups && this._inFlightChunkBackups.length > 0)) {
+      return;
+    }
+    const keep = aggressive ? 0 : 2;
+    while (this.tilePool.length > keep) {
+      this._destroyTileGpu(this.tilePool.pop());
+    }
+    if (aggressive) {
+      const gl = this.gl;
+      if (gl && !gl.isContextLost() && Array.isArray(this._largeBackupPboRing)) {
+        const hasBusy = this._largeBackupPboRing.some((slot) => slot && slot.inUse);
+        if (!hasBusy) {
+          for (let i = 0; i < this._largeBackupPboRing.length; i++) {
+            if (this._largeBackupPboRing[i]?.pbo) gl.deleteBuffer(this._largeBackupPboRing[i].pbo);
+          }
+          this._delTexFBO(this._largeBackupUnpremultFbo);
+          this._largeBackupPboRing = [];
+          this._largeBackupPboBytes = 0;
+          this._largeBackupUnpremultFbo = null;
+          this._largeBackupReadBuf = null;
+        }
+      }
+    }
+  }
+
   onContextLost() {
     this._discardPendingAsync();
     this.activeTiles.clear();

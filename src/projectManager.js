@@ -866,6 +866,9 @@ export async function switchProject(app, id, options = {}) {
         if (app.tipManager?.flushPendingSave) {
             app.tipManager.flushPendingSave();
         }
+        if (app._brushSettingsDirty || (app._dirtyTools && app._dirtyTools.size > 0)) {
+            app._saveBrushSettings?.(true);
+        }
         if (app.storage?.flushPendingWrites) {
             await app.storage.flushPendingWrites().catch(() => {});
         }
@@ -1606,6 +1609,9 @@ export async function saveProject(app, force = false, targetProjectId = null) {
                 app._triggerAutoSave();
                 return;
             }
+            if (!engine.isDrawing && app._perfFlushOnSave !== false) {
+                app.flushRuntimeResources?.({ reason: 'save', compactRedo: !!force });
+            }
             app._status('SAVED');
             app._showSaved();
             return;
@@ -1772,7 +1778,9 @@ export async function saveProject(app, force = false, targetProjectId = null) {
             return;
         }
 
-        if (force && engine && engine.clearAllOffscreenCanvases && !engine.isDrawing) {
+        if (!engine.isDrawing && app._perfFlushOnSave !== false) {
+            app.flushRuntimeResources?.({ reason: 'save', compactRedo: !!force });
+        } else if (force && engine && engine.clearAllOffscreenCanvases && !engine.isDrawing) {
             engine.clearAllOffscreenCanvases();
         }
 

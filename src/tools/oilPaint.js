@@ -37,7 +37,7 @@ export const oilSettings = {
   hairContrast: 48,     // Sub-clump striation / cell pore contrast (0..100%)
   tipHardness: 75,      // Tip silhouette edge hardness (0..100%)
   tipAngle: 0,          // Tip rotation offset in degrees (-180..180)
-  followStroke: true,   // Align brush/blade orientation to stroke direction
+  followStroke: false,  // Align brush/blade orientation to stroke direction
   stackHeight: true,    // Stack cumulative 2.5D impasto height across strokes
   shading: true,        // Real-time 3D Sobel impasto lighting
   heightShield: 65      // Thick impasto shields paper texture (0..100%)
@@ -65,7 +65,7 @@ export function syncOilSettingsFromTip(tipSettings) {
   oilSettings.hairContrast = tipSettings.oilHairContrast ?? (isSponge ? 55 : 48);
   oilSettings.tipHardness = tipSettings.oilTipHardness ?? (isSponge ? 55 : 75);
   oilSettings.tipAngle = tipSettings.oilTipAngle ?? 0;
-  oilSettings.followStroke = tipSettings.oilFollowStroke !== undefined ? !!tipSettings.oilFollowStroke : !isSponge;
+  oilSettings.followStroke = !!tipSettings.oilFollowStroke;
   oilSettings.stackHeight = tipSettings.oilStackHeight !== undefined ? !!tipSettings.oilStackHeight : true;
   oilSettings.shading = tipSettings.fluidShading !== undefined ? !!tipSettings.fluidShading : true;
   oilSettings.heightShield = tipSettings.fluidHeightShield ?? 65;
@@ -500,9 +500,8 @@ class OilBristleModel {
     const flowScale = Math.max(0.0, Math.min(1.5, flowDepleteScale));
     const depleteStep = depleteEnabled ? Math.min(0.22, Math.max(minScrubDeplete, dist / effSpan)) * flowScale : 0.0;
     if (depleteEnabled && flowScale > 0.0) {
-      const dryT = Math.max(0.0, Math.min(1.0, (this.avgLoad - 0.005) / 0.455));
-      const uiDryCling = 0.14 + 0.86 * dryT * dryT * (3.0 - 2.0 * dryT);
-      this.avgLoad = Math.max(0.0, this.avgLoad - depleteStep * (0.42 + 0.68 * pressure) * uiDryCling);
+      this.avgLoad = Math.max(0.0, this.avgLoad - depleteStep * (0.42 + 0.68 * pressure));
+      if (this.avgLoad <= 0.008) this.avgLoad = 0.0;
     }
 
     const cosA = Math.cos(rotAngle);
@@ -875,7 +874,7 @@ export function updateOilSubtoolUI(mode, engine = null) {
   const chkStack = document.getElementById('chk-oil-stack');
   if (chkStack) chkStack.checked = oilSettings.stackHeight !== false;
   const chkFollow = document.getElementById('chk-oil-follow-stroke');
-  if (chkFollow) chkFollow.checked = oilSettings.followStroke !== false;
+  if (chkFollow) chkFollow.checked = !!oilSettings.followStroke;
   const chkShading = document.getElementById('chk-oil-shading');
   if (chkShading) chkShading.checked = oilSettings.shading !== false;
 

@@ -1069,6 +1069,36 @@ export class GPURenderer {
     }
   }
 
+  flushTransientResources({ aggressive = true } = {}) {
+    if (!this.gl || this._contextLost || this.gl.isContextLost()) return;
+    const gl = this.gl;
+    this.clearSelectionMaskCache();
+    if (!this.engine?.floatingSelection && this.selectionGpu) {
+      this.selectionGpu.dispose();
+    }
+    if (!this.engine?.activeSelectionPath && this.selectionTexture) {
+      gl.deleteTexture(this.selectionTexture);
+      this.selectionTexture = null;
+    }
+    if (aggressive && !this.engine?.activeSelectionPath && this._workSelMask) {
+      if (this._workSelMask.fbo) gl.deleteFramebuffer(this._workSelMask.fbo);
+      if (this._workSelMask.tex) gl.deleteTexture(this._workSelMask.tex);
+      this._workSelMask = null;
+      this._workSelMaskSize = 0;
+    }
+    const opts = { aggressive };
+    this.airSolver?.trimPooledResources?.(opts);
+    this.fluidSolver?.trimPooledResources?.(opts);
+    this.oilSolver?.trimPooledResources?.(opts);
+    this.smudgeSolver?.trimPooledResources?.(opts);
+    this.liquifySolver?.trimPooledResources?.(opts);
+    this.sumiSolver?.trimPooledResources?.(opts);
+    this.eraserSolver?.trimPooledResources?.(opts);
+    this.mainBrushSolver?.trimPooledResources?.(opts);
+    this.wireframeSolver?.trimPooledResources?.(opts);
+    this.dryBrushSolver?.trimPooledResources?.(opts);
+  }
+
   disposeAllTextures() {
     if (!this.gl) return;
     this.engine.chunks.forEach(chunk => this.disposeChunkTextures(chunk));

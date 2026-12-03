@@ -2428,6 +2428,14 @@ export class GpuDryBrushSolver {
     }
   }
 
+  trimPooledResources({ aggressive = true } = {}) {
+    if (this.active) return;
+    const keep = aggressive ? 0 : 2;
+    while (this.tilePool.length > keep) {
+      this._destroyTileGpu(this.tilePool.pop());
+    }
+  }
+
   dispose() {
     const gl = this.gl;
     if (!gl) return;

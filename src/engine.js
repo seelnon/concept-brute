@@ -278,15 +278,28 @@ export class Engine {
         this._resizeObserver.observe(this.container);
     }
     this.offscreenDirty = new Set();
-    this._startAnimationLoop();
+    this._selectionLoopId = null;
+    this._ensureSelectionLoop();
   }
 
-  _startAnimationLoop() {
+  _hasActiveSelectionVisuals() {
+      if (this.isExportMode) return true;
+      if (this.lassoPath && this.lassoPath.length > 0) return true;
+      if (this.activeSelectionPath) return true;
+      if (this.floatingSelection && this.floatingSelection.sourcePath) return true;
+      return false;
+  }
+
+  _ensureSelectionLoop() {
+      if (this._selectionLoopId || !this._hasActiveSelectionVisuals()) return;
       const loop = () => {
+          this._selectionLoopId = null;
           this._drawSelectionViz();
-          requestAnimationFrame(loop);
+          if (this._hasActiveSelectionVisuals()) {
+              this._selectionLoopId = requestAnimationFrame(loop);
+          }
       };
-      requestAnimationFrame(loop);
+      this._selectionLoopId = requestAnimationFrame(loop);
   }
 
   hasPendingGpuCommits() {
@@ -387,6 +400,106 @@ export class Engine {
       this._updateCursor();
   }
 
+  _releaseCachedCanvases() {
+      const clearCanvasRef = (c) => {
+          if (c && typeof c.width === 'number') {
+              c.width = 0;
+              c.height = 0;
+          }
+      };
+      if (this._tipColorCache) {
+          clearCanvasRef(this._tipColorCache.canvas || this._tipColorCache);
+          this._tipColorCache = null;
+          this._tipColorCtx = null;
+      }
+      if (this._reliefCache) {
+          clearCanvasRef(this._reliefCache.shadow);
+          clearCanvasRef(this._reliefCache.highlight);
+          clearCanvasRef(this._reliefCache);
+          this._reliefCache = null;
+          this._reliefCtx = null;
+      }
+      if (this._masterReliefCache) {
+          clearCanvasRef(this._masterReliefCache.shadow);
+          clearCanvasRef(this._masterReliefCache.highlight);
+          clearCanvasRef(this._masterReliefCache);
+          this._masterReliefCache = null;
+          this._masterReliefCtx = null;
+      }
+      if (this.scratchCanvas) { clearCanvasRef(this.scratchCanvas); this.scratchCanvas = null; this.scratchCtx = null; }
+      if (this._stampScratchCanvas) { clearCanvasRef(this._stampScratchCanvas); this._stampScratchCanvas = null; this._stampScratchCtx = null; }
+      if (this._stripePatternCanvas) { clearCanvasRef(this._stripePatternCanvas); this._stripePatternCanvas = null; this._stripePattern = null; }
+      if (!this.activeSelectionPath && !(this.floatingSelection && this.floatingSelection.sourcePath)) {
+          if (this._tempMaskCanvas) { clearCanvasRef(this._tempMaskCanvas); this._tempMaskCanvas = null; }
+          if (this._tempOutlineCanvas) { clearCanvasRef(this._tempOutlineCanvas); this._tempOutlineCanvas = null; }
+          this._outlineCacheKey = null;
+          this._outlineBBox = null;
+      }
+  }
+
+  flushRuntimeResources(options = {}) {
+      if (this.isDrawing) return false;
+      const reason = options.reason || 'manual';
+      const aggressive = options.aggressive !== undefined ? !!options.aggressive : (reason !== 'tool_change');
+      const compactRedo = !!options.compactRedo;
+
+      this.flushPendingGpuCommits({ keepSumiSession: true });
+
+      const liq = this.gpuRenderer?.liquifySolver;
+      if (!liq || !liq.active) {
+          this.invalidateLiquifySession();
+          if (this.liquifyStroke) {
+              if (this.liquifyStroke.lazyRafId) cancelAnimationFrame(this.liquifyStroke.lazyRafId);
+              this.liquifyStroke = null;
+          }
+          if (wasmCore && wasmCore.ready && typeof wasmCore.liquifyEndAllSessions === 'function') {
+              try { wasmCore.liquifyEndAllSessions(); } catch (_) {}
+          }
+      }
+
+      try { flushAirCaches(this, this.currentProjectId, { keepWetCache: true }); } catch (_) {}
+      try { flushFluidCaches(this); } catch (_) {}
+      if (!this.activeOilBrush) {
+          try { flushOilCaches(this); } catch (_) {}
+      }
+      try { flushSmudgeCaches(this); } catch (_) {}
+      const sumi = this.gpuRenderer?.sumiSolver;
+      if (!sumi || !sumi.active) {
+          try { flushSumiCaches(this); } catch (_) {}
+      }
+      try { flushEraserCaches(this); } catch (_) {}
+      try { flushMainBrushCaches(this); } catch (_) {}
+
+      if (this.clearAllOffscreenCanvases) {
+          this.clearAllOffscreenCanvases();
+      }
+      try { clearBackupPool(this); } catch (_) {}
+
+      this.chunks.forEach(chunk => {
+          if (chunk.strokeCanvas && !chunk.gpuStrokeActive) {
+              chunk.strokeCanvas.width = 0;
+              chunk.strokeCanvas.height = 0;
+              chunk.strokeCanvas = null;
+              chunk.strokeCtx = null;
+          }
+          if (chunk.gpuStrokeTexture && !chunk.gpuStrokeActive && this.gpuRenderer?.gl) {
+              try { this.gpuRenderer.gl.deleteTexture(chunk.gpuStrokeTexture); } catch (_) {}
+              chunk.gpuStrokeTexture = null;
+          }
+      });
+
+      this._releaseCachedCanvases();
+
+      if (this.gpuRenderer && typeof this.gpuRenderer.flushTransientResources === 'function') {
+          this.gpuRenderer.flushTransientResources({ aggressive });
+      }
+
+      if (compactRedo && typeof this.compact === 'function') {
+          try { this.compact(); } catch (_) {}
+      }
+      return true;
+  }
+
   resetEngineState(prevProjId = null) {
       this.flushPendingGpuCommits();
       this.invalidateLiquifySession();
@@ -413,10 +526,11 @@ export class Engine {
       if (this.clearAllOffscreenCanvases) {
           this.clearAllOffscreenCanvases();
       }
-      if (this._tipColorCache) { this._tipColorCache.width = 0; this._tipColorCache.height = 0; this._tipColorCache = null; this._tipColorCtx = null; }
-      if (this._reliefCache) { this._reliefCache.width = 0; this._reliefCache.height = 0; this._reliefCache = null; this._reliefCtx = null; }
-      if (this._masterReliefCache) { this._masterReliefCache.width = 0; this._masterReliefCache.height = 0; this._masterReliefCache = null; this._masterReliefCtx = null; }
-      if (this.scratchCanvas) { this.scratchCanvas.width = 0; this.scratchCanvas.height = 0; this.scratchCanvas = null; this.scratchCtx = null; }
+      this._releaseCachedCanvases();
+      if (this._tempMaskCanvas) { this._tempMaskCanvas.width = 0; this._tempMaskCanvas.height = 0; this._tempMaskCanvas = null; }
+      if (this._tempOutlineCanvas) { this._tempOutlineCanvas.width = 0; this._tempOutlineCanvas.height = 0; this._tempOutlineCanvas = null; }
+      this._outlineCacheKey = null;
+      this._outlineBBox = null;
 
       // Clear chunks from DOM and reset
       this.chunks.forEach(chunk => {
@@ -1983,6 +2097,7 @@ export class Engine {
           return;
       }
       this._selectionVizCleared = false;
+      this._ensureSelectionLoop();
       
       const ctx = this.selectionViz.getContext('2d');
       const rect = this.getContainerRect();

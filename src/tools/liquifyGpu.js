@@ -2089,6 +2089,34 @@ export class GpuLiquifySolver {
     }
   }
 
+  trimPooledResources({ aggressive = true } = {}) {
+    if (this.active || this._sessionActive || (this._pendingCommits && this._pendingCommits.length > 0)) return;
+    if (aggressive && this._edgeImgDataMap) {
+      this._edgeImgDataMap.clear();
+    }
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return;
+    const keepDisp = aggressive ? 0 : 2;
+    for (const res of [128, 256]) {
+      const pool = this.dispPools?.[res];
+      if (pool) {
+        while (pool.length > keepDisp) this._delTexFbo(pool.pop());
+      }
+    }
+    const keepOrig = aggressive ? 0 : 1;
+    if (this.activeOrigs && this.activeOrigs.size === 0 && Array.isArray(this.origPool)) {
+      while (this.origPool.length > keepOrig) {
+        this._delTexFbo(this.origPool.pop());
+      }
+    }
+    if (aggressive && this._commitCanvas) {
+      this._commitCanvas.width = 0;
+      this._commitCanvas.height = 0;
+      this._commitCanvas = null;
+      this._commitCtx = null;
+    }
+  }
+
   dispose() {
     this._discardPendingCommits();
     const gl = this.gl;

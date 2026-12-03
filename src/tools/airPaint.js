@@ -3008,12 +3008,14 @@ export function clearAirParticles(engine = null) {
   }
 }
 
-export function flushAirCaches(engine = null, prevProjId = null) {
+export function flushAirCaches(engine = null, prevProjId = null, options = {}) {
   clearAirParticles(engine);
-  if (prevProjId) {
-    clearAirWetCacheForProject(engine, prevProjId);
-  } else {
-    _paperWetTiles.clear();
+  if (!options.keepWetCache) {
+    if (prevProjId) {
+      clearAirWetCacheForProject(engine, prevProjId);
+    } else {
+      _paperWetTiles.clear();
+    }
   }
   if (_tileReadCanvas) { _tileReadCanvas.width = 0; _tileReadCanvas.height = 0; _tileReadCanvas = null; _tileReadCtx = null; }
   if (_outCanvas) { _outCanvas.width = 0; _outCanvas.height = 0; _outCanvas = null; _outCtx = null; _outImageData = null; }

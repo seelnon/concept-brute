@@ -3461,6 +3461,25 @@ export class GpuWatercolorSolver {
     this._brushColorCache = null;
   }
 
+  trimPooledResources({ aggressive = true } = {}) {
+    if (this.active) return;
+    const keepTiles = aggressive ? 0 : 2;
+    while (this.tilePool.length > keepTiles) {
+      this._destroyTileGpu(this.tilePool.pop());
+    }
+    const keepWet = aggressive ? 0 : 2;
+    while (this.wetPool.length > keepWet) {
+      const o = this.wetPool.pop();
+      if (o && this.gl && !this.gl.isContextLost()) {
+        if (o.fbo) this.gl.deleteFramebuffer(o.fbo);
+        if (o.tex) this.gl.deleteTexture(o.tex);
+      }
+    }
+    if (aggressive) {
+      this._brushColorCache = null;
+    }
+  }
+
   dispose() {
     const gl = this.gl;
     if (!gl) return;

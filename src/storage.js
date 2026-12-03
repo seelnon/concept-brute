@@ -398,6 +398,22 @@ export class SketchStorage {
     return map;
   }
 
+  async saveGlobalToolSetting(toolId, value, immediate = false) {
+    if (!toolId) return;
+    const key = `global:${toolId}`;
+    return this._putCompartment('toolSettings', key, { id: key, pid: 'global', toolId, value }, immediate);
+  }
+
+  async loadAllGlobalToolSettings() {
+    const rows = await this._getAllCompartment('toolSettings', 'global:');
+    const map = {};
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r && r.toolId) map[r.toolId] = r.value;
+    }
+    return map;
+  }
+
   // ==================== COMPARTMENT: PER-SLOT BRUSH TIPS ====================
 
   async saveTipSlot(slotId, payload, immediate = false) {

@@ -118,7 +118,9 @@ export class PerfMonitor {
         this._resumeTimer = null;
         if (!document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
           this.resetTiming();
-          this.start();
+          if (this.enabled || this.isWindowOpen) {
+            this.start();
+          }
         }
       }, 160);
     };
@@ -142,7 +144,9 @@ export class PerfMonitor {
     document.addEventListener('visibilitychange', this._onVisibilityChange);
 
     this._initUI();
-    this.start();
+    if (this.enabled || this.isWindowOpen) {
+      this.start();
+    }
   }
 
   _resetStrokeInitStats() {
@@ -317,10 +321,18 @@ export class PerfMonitor {
 
   start() {
     if (this.rafId) cancelAnimationFrame(this.rafId);
+    if (!this.enabled && !this.isWindowOpen) {
+      this.rafId = null;
+      return;
+    }
     this.lastFrameTime = performance.now();
-    
+
     const loop = (time) => {
-      if (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) {
+      if (
+        (!this.enabled && !this.isWindowOpen) ||
+        document.hidden ||
+        (typeof document.hasFocus === 'function' && !document.hasFocus())
+      ) {
         this.rafId = null;
         return;
       }
@@ -840,11 +852,28 @@ export class PerfMonitor {
     });
   }
 
+  syncFlushPrefs({ flushOnSave, flushOnToolChange } = {}) {
+    const cbSave = document.getElementById('perf-flush-on-save-checkbox');
+    if (cbSave && flushOnSave !== undefined) {
+      cbSave.checked = !!flushOnSave;
+    }
+    const cbTool = document.getElementById('perf-flush-on-tool-change-checkbox');
+    if (cbTool && flushOnToolChange !== undefined) {
+      cbTool.checked = !!flushOnToolChange;
+    }
+  }
+
   show() {
     const el = document.getElementById('panel-perf-monitor');
     if (el) {
       el.classList.remove('hidden');
       this.isWindowOpen = true;
+      this.syncFlushPrefs({
+        flushOnSave: this.app?._perfFlushOnSave !== false,
+        flushOnToolChange: this.app?._perfFlushOnToolChange === true
+      });
+      this.resetTiming();
+      if (!this.rafId) this.start();
       this._updateUIStats();
       this._renderAllRecords();
     }
@@ -855,6 +884,7 @@ export class PerfMonitor {
     if (el) {
       el.classList.add('hidden');
       this.isWindowOpen = false;
+      if (!this.enabled) this.stop();
     }
   }
 
@@ -997,7 +1027,7 @@ export class PerfMonitor {
       panel.className = 'ui-panel hidden';
       panel.style.cssText = `
         width: 320px;
-        height: 440px;
+        height: 468px;
         left: 280px;
         top: 80px;
         z-index: 10006;
@@ -1062,6 +1092,18 @@ export class PerfMonitor {
             <button id="btn-perf-clear" class="brutal-btn" style="font-size: 8px; padding: 3px 6px; font-weight: 900;">CLEAR</button>
             <button id="btn-perf-copy" class="brutal-btn" style="font-size: 8px; padding: 3px 6px; font-weight: 900;">REPORT</button>
           </div>
+
+          <div style="display: flex; gap: 6px; align-items: center; justify-content: space-between; border-top: 1px solid #d4d4d4; padding-top: 4px;">
+            <button id="btn-perf-flush-now" class="brutal-btn" style="font-size: 8px; padding: 3px 7px; font-weight: 900; background: #111; color: #fff; white-space: nowrap;">FLUSH NOW</button>
+            <label style="display: flex; align-items: center; gap: 3px; font-size: 7.5px; font-weight: 900; cursor: pointer; user-select: none; white-space: nowrap;">
+              <input type="checkbox" id="perf-flush-on-save-checkbox" checked style="margin: 0; accent-color: #000;">
+              FLUSH ON SAVE
+            </label>
+            <label style="display: flex; align-items: center; gap: 3px; font-size: 7.5px; font-weight: 900; cursor: pointer; user-select: none; white-space: nowrap;">
+              <input type="checkbox" id="perf-flush-on-tool-change-checkbox" style="margin: 0; accent-color: #000;">
+              FLUSH ON TOOL CHANGE
+            </label>
+          </div>
         </div>
 
         <!-- Log List -->
@@ -1105,6 +1147,8 @@ export class PerfMonitor {
         if (this.enabled) {
           this.resetTiming();
           if (!this.rafId) this.start();
+        } else if (!this.isWindowOpen) {
+          this.stop();
         }
         btnToggle.innerText = this.enabled ? '● ACTIVE' : '⏸ PAUSED';
         btnToggle.style.background = this.enabled ? '#000' : '#888';
@@ -1118,6 +1162,41 @@ export class PerfMonitor {
 
       // Wire export report
       panel.querySelector('#btn-perf-copy').onclick = () => this.exportReport();
+
+      // Wire runtime flush controls
+      const btnFlushNow = panel.querySelector('#btn-perf-flush-now');
+      if (btnFlushNow) {
+        btnFlushNow.onclick = () => {
+          const ok = this.app?.flushRuntimeResources?.({ reason: 'manual', compactRedo: false });
+          if (this.app && typeof this.app._status === 'function') {
+            this.app._status(ok ? 'MEMORY FLUSHED' : 'FLUSH SKIPPED (DRAWING)');
+          }
+        };
+      }
+
+      const cbFlushOnSave = panel.querySelector('#perf-flush-on-save-checkbox');
+      if (cbFlushOnSave) {
+        cbFlushOnSave.checked = this.app?._perfFlushOnSave !== false;
+        cbFlushOnSave.onchange = (e) => {
+          const val = !!e.target.checked;
+          if (this.app) {
+            this.app._perfFlushOnSave = val;
+            this.app.storage?.saveUiState?.('perf_flush_on_save', val).catch(() => {});
+          }
+        };
+      }
+
+      const cbFlushOnTool = panel.querySelector('#perf-flush-on-tool-change-checkbox');
+      if (cbFlushOnTool) {
+        cbFlushOnTool.checked = this.app?._perfFlushOnToolChange === true;
+        cbFlushOnTool.onchange = (e) => {
+          const val = !!e.target.checked;
+          if (this.app) {
+            this.app._perfFlushOnToolChange = val;
+            this.app.storage?.saveUiState?.('perf_flush_on_tool_change', val).catch(() => {});
+          }
+        };
+      }
     }
   }
 }

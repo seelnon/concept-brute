@@ -1676,6 +1676,23 @@ export class GpuMainBrushSolver {
     }
   }
 
+  trimPooledResources({ aggressive = true } = {}) {
+    if (this.active) return;
+    const keep = aggressive ? 0 : 2;
+    while (this.tilePool.length > keep) {
+      this._destroyTileGpu(this.tilePool.pop());
+    }
+    if (aggressive) {
+      if (this._commitCanvas) {
+        this._commitCanvas.width = 0;
+        this._commitCanvas.height = 0;
+        this._commitCanvas = null;
+        this._commitCtx = null;
+      }
+      this._readBuf = null;
+    }
+  }
+
   dispose() {
     const gl = this.gl;
     if (!gl) return;

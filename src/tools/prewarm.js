@@ -1101,7 +1101,7 @@ export async function runPhantomToolsPrewarm(app, {
         scratchChunk.isEmpty[1] = false;
       },
       (seg, idx) => {
-        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+        if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
         updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: seg.to.size }, toolTag: 'BRUSH' });
         const strokeT = (idx + 1) / Math.max(1, brushSegments.length);
         progress(1, TOTAL_STEPS, 'BRUSH', 'WARMING BRUSH & SPEED HUE/VALUE DYNAMICS...', 0.55 + strokeT * 0.45);
@@ -1165,7 +1165,7 @@ export async function runPhantomToolsPrewarm(app, {
         paintWireframeMove(scratchEngine, wp);
       },
       (pt, idx) => {
-        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+        if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: pt.size }, toolTag: 'WIREFRAME' });
         const strokeT = (idx + 1) / Math.max(1, wireTail.length);
         progress(2, TOTAL_STEPS, 'WIREFRAME', 'WARMING WIREFRAME ENCLOSING GEOMETRY...', 1.55 + strokeT * 0.45);
@@ -1234,11 +1234,15 @@ export async function runPhantomToolsPrewarm(app, {
         makeStepCompileOpts(3, 'FLUID PAINT', 'COMPILING FLUID IMPASTO & SOBEL SHADERS...', 2.0, 2.35)
       );
       if (isAborted()) return false;
+      await nextAnimationFrame();
+      if (isAborted()) return false;
       progress(3, TOTAL_STEPS, 'FLUID PAINT', 'COMPILING OIL IMPASTO & BLENDING SHADERS...', 2.35);
       await warmOilSolverAsync(
         realEngine,
         makeStepCompileOpts(3, 'FLUID PAINT', 'COMPILING OIL IMPASTO & BLENDING SHADERS...', 2.35, 2.70)
       );
+      if (isAborted()) return false;
+      await nextAnimationFrame();
       if (isAborted()) return false;
       progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING FLUID IMPASTO STROKE...', 2.70);
       const flStart = { x: snakeFluid[0].x, y: snakeFluid[0].y, size: 38, opacity: 1.0, color: '#ea580c', pressure: 0.95 };
@@ -1256,7 +1260,7 @@ export async function runPhantomToolsPrewarm(app, {
           paintFluidOnChunks(scratchEngine, seg.from, seg.to, seg.to.size, 1.0, col, 0.95, performance.now(), seg.to.vFactor);
         },
         (seg, idx) => {
-          presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+          if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
           updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: seg.to.size }, toolTag: 'FLUID' });
           const strokeT = (idx + 1) / Math.max(1, flSegments.length);
           progress(3, TOTAL_STEPS, 'FLUID PAINT', 'WARMING FLUID IMPASTO STROKE...', 2.70 + strokeT * 0.30);
@@ -1332,7 +1336,7 @@ export async function runPhantomToolsPrewarm(app, {
       },
       (j, idx) => {
         const pt = scratchEngine.strokePoints[j];
-        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+        if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: pt.size }, toolTag: 'WATER' });
         const strokeT = (idx + 1) / Math.max(1, airIndices.length);
         progress(4, TOTAL_STEPS, 'WATERCOLOR', 'WARMING WATERCOLOR ADVECTION STROKE...', 3.65 + strokeT * 0.35);
@@ -1412,7 +1416,7 @@ export async function runPhantomToolsPrewarm(app, {
         paintSumiMove(scratchEngine, pt, pt.size, 1.0, '#111111', pt.pressure, null, pt.vFactor);
       },
       (pt, idx) => {
-        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+        if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: pt.size }, toolTag: 'SUMI-E' });
         const strokeT = (idx + 1) / Math.max(1, sumiTail.length);
         progress(5, TOTAL_STEPS, 'SUMI-E INK', 'WARMING SUMI-E INK & CAPILLARY BLEED...', 4.70 + strokeT * 0.25);
@@ -1428,7 +1432,6 @@ export async function runPhantomToolsPrewarm(app, {
         await nextAnimationFrame();
         if (isAborted()) return false;
         sumiSolver.stepSimulation(scratchEngine, 0.018, false);
-        presenter?.present('gpu');
         updateOverlay({ cursor: null, toolTag: 'SUMI-E' });
         progress(5, TOTAL_STEPS, 'SUMI-E INK', 'SETTLING SUMI-E CAPILLARY BLEED...', 4.95 + ((f + 1) / 6) * 0.05);
       }
@@ -1476,7 +1479,7 @@ export async function runPhantomToolsPrewarm(app, {
       },
       (pair, idx) => {
         const pt = pair[1];
-        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+        if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
         updateOverlay({ cursor: { x: pt.x, y: pt.y, size: 36 }, toolTag: 'SMUDGE' });
         const strokeT = (idx + 1) / Math.max(1, smudgePairs.length);
         progress(6, TOTAL_STEPS, 'SMUDGE', 'WARMING SMUDGE PICKUP STROKE...', 5.65 + strokeT * 0.35);
@@ -1526,7 +1529,7 @@ export async function runPhantomToolsPrewarm(app, {
         _paintOnChunks.call(scratchEngine, seg.from, seg.to, 20, 1.0, scratchEngine.brush.color);
       },
       (seg, idx) => {
-        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+        if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
         updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: 20 }, toolTag: 'ERASER' });
         const strokeT = (idx + 1) / Math.max(1, erSegs.length);
         progress(7, TOTAL_STEPS, 'ERASER', 'WARMING GPU ERASER STROKE...', 6.65 + strokeT * 0.35);
@@ -1579,7 +1582,7 @@ export async function runPhantomToolsPrewarm(app, {
         paintLiquifyStroke(scratchEngine, seg.from, seg.to, 92, 0.9);
       },
       (seg, idx) => {
-        presenter?.present(scratchChunk.gpuTextures?.[1] ? 'gpu' : 'auto');
+        if (!scratchChunk.gpuTextures?.[1]) presenter?.present('auto');
         updateOverlay({ cursor: { x: seg.to.x, y: seg.to.y, size: 92 }, toolTag: 'LIQUIFY' });
         const strokeT = (idx + 1) / Math.max(1, lqSegs.length);
         progress(8, TOTAL_STEPS, 'LIQUIFY', 'WARMING LIQUIFY DISPLACEMENT FIELD & WASM...', 7.65 + strokeT * 0.35);

@@ -69,6 +69,76 @@ void main() {
 }
 `;
 
+const SEED_PAINT_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_origLit;
+uniform vec2 u_texel;
+out vec4 outPaint;
+void main() {
+  vec4 p = texture(u_origLit, v_uv);
+  if (p.a <= 0.002) {
+    outPaint = vec4(0.0);
+    return;
+  }
+  vec3 c = clamp(p.rgb / p.a, 0.0, 1.0);
+  float cLuma = dot(c, vec3(0.299, 0.587, 0.114));
+  float cMax = max(c.r, max(c.g, c.b));
+  float cMin = min(c.r, min(c.g, c.b));
+  float cChroma = cMax - cMin;
+
+  // Dampen isolated baked white Blinn-Phong specular highlights when seeding from Canvas2D
+  if (cLuma > 0.42) {
+    vec2 r1 = u_texel * 3.0;
+    vec2 r2 = u_texel * 6.0;
+    vec3 refSum = vec3(0.0);
+    float refW = 0.0;
+    float minNbrLuma = cLuma;
+    float maxNbrChroma = cChroma;
+    vec2 offs[8];
+    offs[0] = vec2(r1.x, 0.0);
+    offs[1] = vec2(-r1.x, 0.0);
+    offs[2] = vec2(0.0, r1.y);
+    offs[3] = vec2(0.0, -r1.y);
+    offs[4] = vec2(r2.x * 0.707, r2.y * 0.707);
+    offs[5] = vec2(-r2.x * 0.707, r2.y * 0.707);
+    offs[6] = vec2(r2.x * 0.707, -r2.y * 0.707);
+    offs[7] = vec2(-r2.x * 0.707, -r2.y * 0.707);
+    for (int i = 0; i < 8; i++) {
+      vec4 np = texture(u_origLit, clamp(v_uv + offs[i], vec2(0.001), vec2(0.999)));
+      if (np.a > 0.18) {
+        vec3 nc = clamp(np.rgb / np.a, 0.0, 1.0);
+        float nl = dot(nc, vec3(0.299, 0.587, 0.114));
+        float nch = max(nc.r, max(nc.g, nc.b)) - min(nc.r, min(nc.g, nc.b));
+        minNbrLuma = min(minNbrLuma, nl);
+        maxNbrChroma = max(maxNbrChroma, nch);
+        // Weight toward non-specular darker/more saturated neighbors in the stroke
+        float w = np.a * (1.0 + nch * 2.5) * (1.0 - smoothstep(0.75, 0.98, nl) * 0.65);
+        refSum += nc * w;
+        refW += w;
+      }
+    }
+    if (refW > 0.1) {
+      vec3 refCol = clamp(refSum / refW, 0.0, 1.0);
+      float refLuma = dot(refCol, vec3(0.299, 0.587, 0.114));
+      float lumaExcess = cLuma - refLuma;
+      float dropFromNbr = max(0.0, cLuma - minNbrLuma);
+      // True white brushstrokes have high neighborhood luma too; specular ridges show sharp local spikes
+      float specSpike = smoothstep(0.10, 0.28, lumaExcess) * smoothstep(0.14, 0.34, dropFromNbr);
+      float chromaGap = max(0.0, maxNbrChroma - cChroma);
+      float specGate = specSpike * clamp(0.45 + chromaGap * 1.4, 0.0, 1.0);
+      if (specGate > 0.005) {
+        float lift = max(0.0, lumaExcess) * 0.90 * specGate;
+        vec3 deSpec = max(vec3(0.0), c - vec3(lift));
+        float chRatio = clamp((cChroma < maxNbrChroma * 0.75) ? (1.0 - cChroma / max(0.08, maxNbrChroma)) : 0.0, 0.0, 1.0);
+        c = mix(deSpec, refCol, clamp(specGate * (0.35 + 0.55 * chRatio), 0.0, 0.85));
+      }
+    }
+  }
+  outPaint = vec4(clamp(c * p.a, 0.0, p.a), p.a);
+}
+`;
+
 const SEED_HEIGHT_FS = `#version 300 es
 precision highp float;
 in vec2 v_uv;
@@ -300,9 +370,7 @@ void main() {
         }
       } else if (p.a > 0.025) {
         vec3 straight = clamp(p.rgb / p.a, 0.0, 1.0);
-        vec3 sampleCol = (u_hasBelow == 0 && p.a < 0.99)
-          ? clamp(p.rgb + u_canvasBg * (1.0 - p.a), 0.0, 1.0)
-          : straight;
+        vec3 sampleCol = straight;
         float w = p.a * (0.45 + 0.55 * clamp(st.g + 0.35, 0.0, 1.0));
 
         bool isOldStroke = (st.b < -50000.0);
@@ -1264,16 +1332,7 @@ void main() {
         }
         vec3 safeSrcCol = srcP.a > 0.006 ? clamp(srcP.rgb / srcP.a, 0.0, 1.0) : dragCol;
         vec3 effSrcCol = safeSrcCol;
-        if (u_hasBelow == 0 && srcP.a > 0.006 && srcP.a < 0.99 && outBaseA > srcP.a) {
-          vec3 visSrcCol = clamp(srcP.rgb + u_canvasBg * (1.0 - srcP.a), 0.0, 1.0);
-          effSrcCol = mix(visSrcCol, safeSrcCol, clamp(srcP.a / max(outBaseA, 0.001), 0.0, 1.0));
-        }
         vec3 effDragCol = dragCol;
-        if (u_hasBelow == 0 && smudgeEffP.a > 0.006 && smudgeEffP.a < 0.99 && outBaseA > smudgeEffP.a) {
-          vec3 visDragCol = clamp(smudgeEffP.rgb + u_canvasBg * (1.0 - smudgeEffP.a), 0.0, 1.0);
-          vec3 mixedVisDrag = mix(visDragCol, safeDragCol, clamp(smudgeEffP.a / max(outBaseA, 0.001), 0.0, 1.0));
-          effDragCol = mix(brushCol, mixedVisDrag, dragColTrust);
-        }
         vec3 curCol = mix(effDragCol, effSrcCol, srcColTrust);
         float cMix = srcP.a > 0.006
           ? (smudgeMoveW * clamp(smudgeEffP.a / max(srcP.a * 1.15 + smudgeEffP.a, 0.001), 0.08, 0.80))
@@ -1297,14 +1356,6 @@ void main() {
       float stirShield = smoothstep(0.25, 0.92, basePremul.a);
       float depositMix = clamp((freshAlpha / max(0.001, outA)) * mix(1.0, mix(1.0, 0.58, u_pickupRatio * 0.55), stirShield), 0.0, 1.0);
       vec3 rawBaseCol = clamp(basePremul.rgb / basePremul.a, 0.0, 1.0);
-      if (u_hasBelow == 0 && basePremul.a < 0.99) {
-        float remainBaseA = outA * (1.0 - depositMix);
-        float maxAllowedBase = basePremul.a * (1.0 - freshAlpha * 0.35);
-        if (remainBaseA > maxAllowedBase) {
-          vec3 visBase = clamp(basePremul.rgb + u_canvasBg * (1.0 - basePremul.a), 0.0, 1.0);
-          rawBaseCol = mix(visBase, rawBaseCol, clamp(maxAllowedBase / max(0.001, remainBaseA), 0.0, 1.0));
-        }
-      }
       vec3 baseCol = mix(brushCol, rawBaseCol, smoothstep(0.008, 0.04, basePremul.a));
       vec3 mixedCol = mixPaintCol(baseCol, brushCol, depositMix, u_physicalMix);
       finalP = vec4(clamp(mixedCol * outA, 0.0, outA), outA);
@@ -2084,6 +2135,15 @@ export class GpuOilSolver {
         uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex']
       },
       {
+        prop: 'progSeedPaint',
+        locsProp: 'seedPaintLocs',
+        vs: QUAD_UNIT_VS,
+        fs: SEED_PAINT_FS,
+        label: 'Oil:seedPaint',
+        tier: 'core',
+        uniforms: ['u_origLit', 'u_texel']
+      },
+      {
         prop: 'progSeedHeight',
         locsProp: 'seedLocs',
         vs: QUAD_UNIT_VS,
@@ -2158,7 +2218,7 @@ export class GpuOilSolver {
         vs: QUAD_UNIT_VS,
         fs: SPONGE_PICKUP_FS,
         label: 'Sponge:pickup',
-        tier: 'core',
+        tier: 'secondary',
         uniforms: [
           'u_reservoirPrev', 'u_clumpTex', 'u_paint', 'u_state', 'u_selMask',
           'u_workOrigin', 'u_workSize', 'u_uvClamp', 'u_clumpCount',
@@ -2173,7 +2233,7 @@ export class GpuOilSolver {
         vs: QUAD_UNIT_VS,
         fs: SPONGE_DEPOSIT_FS,
         label: 'Sponge:deposit',
-        tier: 'core',
+        tier: 'secondary',
         uniforms: [
           'u_paint', 'u_state', 'u_tip', 'u_clumpTex', 'u_reservoir', 'u_surfaceMap', 'u_selMask',
           'u_simOrigin', 'u_texel', 'u_uvClamp', 'u_from', 'u_to', 'u_dir', 'u_prevDir',
@@ -2851,7 +2911,8 @@ export class GpuOilSolver {
     if (this._pipelinesWarmed) return;
 
     this._runPrewarmClear(gl);
-    for (let s = 0; s < 7; s++) {
+    const pipeSteps = (this.progSpongePickup && this.progSpongeDeposit) ? 7 : 5;
+    for (let s = 0; s < pipeSteps; s++) {
       this._runPrewarmStep(gl, s);
     }
     this._restoreDefaultGlState();
@@ -2870,12 +2931,13 @@ export class GpuOilSolver {
     this._runPrewarmClear(gl);
     this._restoreDefaultGlState();
 
-    for (let s = 0; s < 7; s++) {
+    const pipeSteps = (this.progSpongePickup && this.progSpongeDeposit) ? 7 : 5;
+    for (let s = 0; s < pipeSteps; s++) {
       await yieldBrowserSlice(yieldMs, preferRaf);
       if (!this.ready || gl.isContextLost() || opts.shouldAbort?.()) return false;
       this._runPrewarmStep(gl, s);
       this._restoreDefaultGlState();
-      opts.onPipelineProgress?.(s + 1, 7);
+      opts.onPipelineProgress?.(s + 1, pipeSteps);
     }
     this._pipelinesWarmed = true;
     return true;
@@ -3096,15 +3158,23 @@ export class GpuOilSolver {
 
       seedEntry.lastUsed = ++this._passiveTick;
     } else {
-      // Seed pigment from pre-stroke canvas snapshot & infer baseline thickness from alpha
+      // Seed pigment from pre-stroke canvas snapshot (stripping baked specular glints) & infer baseline thickness from alpha
       gl.bindFramebuffer(gl.FRAMEBUFFER, tile.paint.fbo);
-      gl.useProgram(this.progRectMap);
-      gl.uniform4f(this.rectLocs.u_srcRect, tile.wx, tile.wy, TILE_SIZE, TILE_SIZE);
-      gl.uniform4f(this.rectLocs.u_dstRect, tile.wx, tile.wy, TILE_SIZE, TILE_SIZE);
-      gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
-      gl.uniform1i(this.rectLocs.u_tex, 0);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, tile.origLit.tex);
+      if (this.progSeedPaint) {
+        gl.useProgram(this.progSeedPaint);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tile.origLit.tex);
+        gl.uniform1i(this.seedPaintLocs.u_origLit, 0);
+        gl.uniform2f(this.seedPaintLocs.u_texel, 1 / TILE_SIZE, 1 / TILE_SIZE);
+      } else {
+        gl.useProgram(this.progRectMap);
+        gl.uniform4f(this.rectLocs.u_srcRect, tile.wx, tile.wy, TILE_SIZE, TILE_SIZE);
+        gl.uniform4f(this.rectLocs.u_dstRect, tile.wx, tile.wy, TILE_SIZE, TILE_SIZE);
+        gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
+        gl.uniform1i(this.rectLocs.u_tex, 0);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tile.origLit.tex);
+      }
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, tile.state.fbo);
@@ -3416,6 +3486,7 @@ export class GpuOilSolver {
     const nSteps = Math.max(1, Math.min(30, Math.ceil(params.safeDist / 0.55)));
 
     if (isSponge) {
+      if (!this._ensureAux('progSpongePickup') || !this._ensureAux('progSpongeDeposit')) return false;
       // 2S. Spatial 6x6 Sponge Belly Absorption & Internal Wicking Pass
       gl.disable(gl.SCISSOR_TEST);
       gl.viewport(0, 0, clumpCount, 2);
@@ -4194,6 +4265,23 @@ export class GpuOilSolver {
     }
   }
 
+  trimPooledResources({ aggressive = true } = {}) {
+    if (this.active) return;
+    const keep = aggressive ? 0 : 2;
+    while (this.tilePool.length > keep) {
+      this._destroyTileGpu(this.tilePool.pop());
+    }
+    if (aggressive) {
+      if (this._commitCanvas) {
+        this._commitCanvas.width = 0;
+        this._commitCanvas.height = 0;
+        this._commitCanvas = null;
+        this._commitCtx = null;
+      }
+      this._readBuf = null;
+    }
+  }
+
   dispose() {
     const gl = this.gl;
     if (!gl) return;
@@ -4222,7 +4310,7 @@ export class GpuOilSolver {
     if (this.clumpTex) gl.deleteTexture(this.clumpTex);
     if (this.unpackUploadTex) gl.deleteTexture(this.unpackUploadTex);
     [
-      this.progRectMap, this.progSeedHeight, this.progPackState, this.progUnpackState,
+      this.progRectMap, this.progSeedPaint, this.progSeedHeight, this.progPackState, this.progUnpackState,
       this.progPickup, this.progDeposit, this.progSpongePickup, this.progSpongeDeposit,
       this.progLight, this.progUnpremult
     ].forEach(p => { if (p) gl.deleteProgram(p); });

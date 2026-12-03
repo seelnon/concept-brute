@@ -1419,6 +1419,7 @@ export function drawLasso(engine, from, to) {
         clientY: to.y + engine.container.getBoundingClientRect().top
     });
     engine.lassoPath.push({ x: m.wx, y: m.wy });
+    engine._ensureSelectionLoop?.();
     engine._status('LASSOING...');
 }
 
