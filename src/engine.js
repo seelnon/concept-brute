@@ -22,13 +22,13 @@ import {
 } from './tools/selection.js';
 import { paintSmudgeOnChunks, flushSmudgeCaches } from './tools/smudge.js';
 import { airSettings, flushAirCaches } from './tools/airPaint.js';
-import { flushFluidCaches } from './tools/fluidPaint.js';
-import { endOilPaintStroke, cancelOilPaintStroke, flushOilCaches, clearOilPassiveArchive } from './tools/oilPaint.js';
+import { flushFluidCaches, fluidSettings } from './tools/fluidPaint.js';
+import { endOilPaintStroke, cancelOilPaintStroke, flushOilCaches, clearOilPassiveArchive, oilSettings } from './tools/oilPaint.js';
 import { sumiSettings, flushSumiToChunks, cancelSumiStroke, flushSumiCaches, clearSumiPassiveArchive } from './tools/sumiPaint.js';
 import { drySettings } from './tools/dryBrush.js';
 import { endEraserStroke, cancelEraserStroke, flushEraserCaches, beginEraserBatch, flushEraserBatch } from './tools/eraser.js';
 import { endMainBrushStroke, cancelMainBrushStroke, flushMainBrushCaches, beginMainBrushBatch, flushMainBrushBatch } from './tools/mainBrushGpu.js';
-import { isMobileDevice } from './colorUtils.js';
+import { isMobileDevice, hexToRgb } from './colorUtils.js';
 import {
   backupChunkLayer,
   captureLayerSnapshot,
@@ -304,7 +304,12 @@ export class Engine {
 
   hasPendingGpuCommits() {
       const sumi = this.gpuRenderer?.sumiSolver;
-      return !!(liquify.hasPendingLiquifyCommits(this) || (sumi && sumi.hasPendingSyncs && sumi.hasPendingSyncs()));
+      const oil = this.gpuRenderer?.oilSolver;
+      return !!(
+          liquify.hasPendingLiquifyCommits(this) ||
+          (sumi && sumi.hasPendingSyncs && sumi.hasPendingSyncs()) ||
+          (oil && oil.hasPendingCommits && oil.hasPendingCommits())
+      );
   }
 
   flushPendingGpuCommits(options = {}) {
@@ -349,10 +354,26 @@ export class Engine {
       if (this.activeOilBrush) {
           endOilPaintStroke(this);
       }
+      const oil = this.gpuRenderer?.oilSolver;
+      if (oil && oil.flushPendingCommits) {
+          oil.flushPendingCommits(this);
+      }
   }
 
   whenGpuCommitsDone(cb) {
-      liquify.whenLiquifyCommitsDone(this, cb);
+      if (typeof cb !== 'function') return;
+      const oil = this.gpuRenderer?.oilSolver;
+      let pending = 2;
+      const done = () => {
+          pending--;
+          if (pending === 0) cb();
+      };
+      liquify.whenLiquifyCommitsDone(this, done);
+      if (oil && oil.whenCommitsDone) {
+          oil.whenCommitsDone(done);
+      } else {
+          done();
+      }
   }
 
   invalidateLiquifySession() {
@@ -379,6 +400,8 @@ export class Engine {
           cancelMainBrushStroke(this);
           cancelWireframeStroke(this);
       }
+      this._cancelPendingHoverUpdate();
+      this._hideGpuBrushCursor();
       if (this.activePointers) this.activePointers.clear();
       if (this._pointerTimes) this._pointerTimes.clear();
       this._activeStrokePointerId = null;
@@ -428,6 +451,20 @@ export class Engine {
       }
       if (this.scratchCanvas) { clearCanvasRef(this.scratchCanvas); this.scratchCanvas = null; this.scratchCtx = null; }
       if (this._stampScratchCanvas) { clearCanvasRef(this._stampScratchCanvas); this._stampScratchCanvas = null; this._stampScratchCtx = null; }
+      if (this._gpuDashCacheCanvas) {
+          const clearedDashCanvas = this._gpuDashCacheCanvas;
+          clearCanvasRef(clearedDashCanvas);
+          this._gpuDashCacheCanvas = null;
+          this._gpuDashCacheCtx = null;
+          this._gpuDashCacheKey = '';
+          if (this._gpuBrushCursor && (
+              this._gpuBrushCursor.tipCanvas === clearedDashCanvas ||
+              (this._gpuBrushCursor.mode === 0 && this._gpuBrushCursor.precolored)
+          )) {
+              this._gpuBrushCursor.tipCanvas = null;
+              this._gpuBrushCursor.tipKey = '';
+          }
+      }
       if (this._stripePatternCanvas) { clearCanvasRef(this._stripePatternCanvas); this._stripePatternCanvas = null; this._stripePattern = null; }
       if (!this.activeSelectionPath && !(this.floatingSelection && this.floatingSelection.sourcePath)) {
           if (this._tempMaskCanvas) { clearCanvasRef(this._tempMaskCanvas); this._tempMaskCanvas = null; }
@@ -662,7 +699,7 @@ export class Engine {
   _initEvents() {
     const isUiElement = (el) => {
         if (!(el instanceof Element)) return false;
-        return Boolean(el.closest('.ui-panel, .tool-btn, .brutal-btn, .dots-btn, #top-bar, #top-bar-ref, #selection-mode-toolbar, .brutal-range, button, input, select, textarea, #recording-selection-box, .rec-handle, #modal-new-project, #modal-export, #modal-ref-editor, #modal-color-studio, #modal-layer-color'));
+        return Boolean(el.closest('.ui-panel, .tool-btn, .brutal-btn, .dots-btn, #top-bar, #top-bar-ref, #selection-mode-toolbar, .brutal-range, button, input, select, textarea, #recording-selection-box, .rec-handle, #modal-new-project, #modal-export, #modal-ref-editor, #modal-surface-creator, #modal-color-studio, #modal-layer-color'));
     };
 
     const countTouchPointers = () => {
@@ -817,14 +854,17 @@ export class Engine {
     });
     this.container.addEventListener('pointerleave', (e) => {
         if (!this.isDrawing && e.pointerType !== 'touch') {
+            this._cancelPendingHoverUpdate();
             if (this.brushCursor) this.brushCursor.style.display = 'none';
             if (this.brushCrosshair) this.brushCrosshair.style.display = 'none';
             this._hideLiquifyCursor();
+            this._hideGpuBrushCursor();
             clearGizmoHoverUI(this);
         }
     });
 
     this.container.addEventListener('pointerdown', (e) => {
+        this._cancelPendingHoverUpdate();
         if (this.perfMonitor) this.perfMonitor.markInteraction();
         if (e.pointerType === 'pen' || e.pointerType === 'touch') {
             this.lastPenTouchTime = performance.now();
@@ -1121,8 +1161,7 @@ export class Engine {
               }
           } else {
               if (e.pointerType !== 'touch') {
-                  this._handlePickerMove(e);
-                  this._updateBrushCursor(e);
+                  this._scheduleHoverUpdate(e);
               }
               return;
           }
@@ -1149,6 +1188,13 @@ export class Engine {
           this.captureReticle.style.height = '128px';
           this.captureReticle.style.left = (e.clientX - 64) + 'px';
           this.captureReticle.style.top = (e.clientY - 64) + 'px';
+          return;
+      }
+
+      // Passive hover: coalesce high-Hz pointermove events (120-240Hz mice/tablets) to 1 update per vsync frame
+      const isActiveInteraction = this.isDrawing || this.isPanning || this.isZooming || (this.keys['r'] && this.isMouseDown);
+      if (!isActiveInteraction) {
+          this._scheduleHoverUpdate(e);
           return;
       }
 
@@ -1203,8 +1249,7 @@ export class Engine {
         if (this.isDrawing || this.isPanning || this.isZooming || this.isGesture) return;
         if (now - (this._lastPointerMoveTime || 0) <= 25) return;
         if (this.lastPenTouchTime && (now - this.lastPenTouchTime < 75)) return;
-        this._handlePickerMove(e);
-        this._updateBrushCursor(e);
+        this._scheduleHoverUpdate(e);
     });
 
     // Mouseup fallback: if Chromium swallows pointerup when releasing off-window or during background flush
@@ -1385,6 +1430,9 @@ export class Engine {
             const now = performance.now();
             if (now - this.lastRKeyTime < 300) {
                 this.setRotation(0);
+                if (this._gpuBrushCursor && this._gpuBrushCursor.visible) {
+                    this._updateBrushCursor();
+                }
                 this._status('ROTATION RESET');
             }
             this.lastRKeyTime = now;
@@ -1490,6 +1538,9 @@ export class Engine {
 
     this.refresh();
     this.saveViewport();
+    if (this._gpuBrushCursor && this._gpuBrushCursor.visible) {
+        this._updateBrushCursor();
+    }
     this._status(this.isMirrored ? 'MIRRORED' : 'NORMAL');
   }
 
@@ -1521,11 +1572,13 @@ export class Engine {
     this._setContainerCursor(nextCursor);
   }
 
-  _markDirty(id, layer, isEmpty = false, fromSumi = false, fromOil = false) {
+  _markDirty(id, layer, isEmpty = false, fromSumi = false, fromOil = false, keepGpuClean = false) {
       if (this.chunks.has(id)) {
           const chunk = this.chunks.get(id);
           if (chunk.isEmpty) chunk.isEmpty[layer] = isEmpty;
-          if (chunk.gpuDirty) chunk.gpuDirty[layer] = true;
+          if (chunk.gpuDirty && (!keepGpuClean || !chunk.gpuTextures || !chunk.gpuTextures[layer])) {
+              chunk.gpuDirty[layer] = true;
+          }
           if (!chunk.layerRev) chunk.layerRev = [];
           chunk.layerRev[layer] = (chunk.layerRev[layer] || 0) + 1;
           if (!fromSumi) {
@@ -1793,6 +1846,9 @@ export class Engine {
   }
 
   _enableDomFallback() {
+    this._cancelPendingHoverUpdate();
+    this._hideGpuBrushCursor();
+    this._hideLiquifyCursor();
     if (this.canvasWrapper) {
         this.canvasWrapper.style.display = '';
     }
@@ -3026,6 +3082,41 @@ export class Engine {
     }
   }
 
+  _cancelPendingHoverUpdate() {
+    if (this._hoverRafId) {
+        cancelAnimationFrame(this._hoverRafId);
+        this._hoverRafId = null;
+    }
+    this._pendingHoverEvt = null;
+  }
+
+  _scheduleHoverUpdate(e) {
+    if (e && e.clientX !== undefined && e.clientY !== undefined) {
+        this.lastMousePos = { x: e.clientX, y: e.clientY };
+    }
+    this._pendingHoverEvt = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        target: e.target,
+        pointerType: e.pointerType,
+        altKey: !!e.altKey,
+        ctrlKey: !!e.ctrlKey,
+        metaKey: !!e.metaKey,
+        shiftKey: !!e.shiftKey,
+        buttons: e.buttons | 0
+    };
+    if (!this._hoverRafId) {
+        this._hoverRafId = requestAnimationFrame(() => {
+            this._hoverRafId = null;
+            const snap = this._pendingHoverEvt;
+            this._pendingHoverEvt = null;
+            if (!snap || this.isDrawing || this.isPanning || this.isZooming) return;
+            this._handlePickerMove(snap);
+            this._updateBrushCursor(snap);
+        });
+    }
+  }
+
   _hideLiquifyCursor() {
     if (this._liquifyCursor && this._liquifyCursor.visible) {
         this._liquifyCursor.visible = false;
@@ -3033,6 +3124,147 @@ export class Engine {
             this.gpuRenderer.requestRender();
         }
     }
+  }
+
+  _hideGpuBrushCursor() {
+    if (this._gpuBrushCursor && this._gpuBrushCursor.visible) {
+        this._gpuBrushCursor.visible = false;
+        if (this.gpuRenderer && this.gpuRenderer.supported) {
+            this.gpuRenderer.requestRender();
+        }
+    }
+  }
+
+  _getBrushColorRgba01(colorStr, alpha = 1.0) {
+    if (!colorStr || typeof colorStr !== 'string') return [0, 0, 0, alpha];
+    if (this._cachedCursorColorStr !== colorStr) {
+        const rgb = hexToRgb(colorStr);
+        this._cachedCursorColorStr = colorStr;
+        this._cachedCursorRgb01 = [rgb.r / 255, rgb.g / 255, rgb.b / 255];
+    }
+    const c = this._cachedCursorRgb01;
+    return [c[0], c[1], c[2], alpha];
+  }
+
+  _getTipCursorId(tip) {
+    if (!tip) return 0;
+    if (!tip._gpuCursorId) {
+        this._nextTipCursorId = (this._nextTipCursorId || 0) + 1;
+        tip._gpuCursorId = this._nextTipCursorId;
+    }
+    return tip._gpuCursorId;
+  }
+
+  _getDashedTipMeta(tip, s) {
+    const safeS = (Number.isFinite(s) && s > 0) ? s : 1;
+    const tipId = this._getTipCursorId(tip);
+    const tipVer = (tip && tip._tipVersion) || 0;
+    const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    const resBucket = Math.max(64, Math.min(512, Math.ceil((safeS * dpr) / 32) * 32));
+    const sBucket = safeS < 24
+        ? Math.round(safeS * 2) / 2
+        : (safeS < 96 ? Math.round(safeS / 2) * 2 : Math.round(safeS / 8) * 8);
+    return {
+        resBucket,
+        dashKey: `dash:${tipId}:${tipVer}:${resBucket}:${sBucket}`
+    };
+  }
+
+  _rebuildGpuBrushCursorTip() {
+    const bc = this._gpuBrushCursor;
+    if (!bc || bc.mode !== 0) return false;
+    const tip = this.brush && this.brush.tip;
+    if (!tip || tip.width <= 0 || tip.height <= 0) {
+        bc.tipCanvas = null;
+        bc.tipKey = '';
+        return false;
+    }
+    const bType = this.brush.type;
+    if (bType === TOOLS.AIR || bType === TOOLS.SUMI || bType === TOOLS.DRY) {
+        const rawS = (this.brush.size || 1) * (this.zoom || 1);
+        const s = (Number.isFinite(rawS) && rawS > 0) ? rawS : 1;
+        const { resBucket, dashKey } = this._getDashedTipMeta(tip, s);
+        bc.precolored = true;
+        bc.tipCanvas = this._buildDashedTipCanvas(tip, resBucket, s, dashKey);
+        bc.tipKey = dashKey;
+        return !!(bc.tipCanvas && bc.tipCanvas.width > 0 && bc.tipCanvas.height > 0);
+    }
+    if (bType === TOOLS.BRUSH || bType === TOOLS.FLUID || bType === TOOLS.ERASER || bType === TOOLS.SMUDGE) {
+        const tipId = this._getTipCursorId(tip);
+        const tipVer = tip._tipVersion || 0;
+        bc.precolored = false;
+        bc.tipCanvas = tip;
+        bc.tipKey = `tip:${tipId}:${tipVer}`;
+        return true;
+    }
+    return false;
+  }
+
+  _buildDashedTipCanvas(tip, targetRes, s, cacheKey) {
+    const safeRes = Math.max(64, Math.min(512, Math.round(Number.isFinite(targetRes) && targetRes > 0 ? targetRes : 64)));
+    const safeS = (Number.isFinite(s) && s > 0) ? s : 16;
+    if (!this._gpuDashCacheCanvas) {
+        this._gpuDashCacheCanvas = document.createElement('canvas');
+        this._gpuDashCacheCtx = this._gpuDashCacheCanvas.getContext('2d');
+        this._gpuDashCacheKey = '';
+    }
+    const tc = this._gpuDashCacheCanvas;
+    if (this._gpuDashCacheKey === cacheKey && tc.width === safeRes && tc.height === safeRes) {
+        return tc;
+    }
+    this._gpuDashCacheKey = cacheKey;
+    const tctx = this._gpuDashCacheCtx;
+    if (tc.width !== safeRes || tc.height !== safeRes) {
+        tc.width = safeRes;
+        tc.height = safeRes;
+    }
+    tctx.globalCompositeOperation = 'source-over';
+    tctx.globalAlpha = 1.0;
+    tctx.clearRect(0, 0, safeRes, safeRes);
+    const paths = this._getTipContourPaths(tip);
+    const pxRatio = safeRes / Math.max(8, safeS);
+    const smallScale = safeS < 24 ? Math.max(0.55, safeS / 24) : 1.0;
+    const dash = Math.max(1.8, (5.5 * smallScale) * pxRatio);
+    const gap = Math.max(1.5, (4.0 * smallScale) * pxRatio);
+    if (paths && paths.length > 0) {
+        tctx.save();
+        tctx.lineCap = 'round';
+        tctx.lineJoin = 'round';
+        tctx.setLineDash([dash, gap]);
+        tctx.beginPath();
+        for (let pIdx = 0; pIdx < paths.length; pIdx++) {
+            const poly = paths[pIdx];
+            const pts = poly.pts;
+            if (!pts || pts.length < 2) continue;
+            tctx.moveTo(pts[0].x * safeRes, pts[0].y * safeRes);
+            for (let k = 1; k < pts.length; k++) {
+                tctx.lineTo(pts[k].x * safeRes, pts[k].y * safeRes);
+            }
+            if (poly.closed) tctx.closePath();
+        }
+        tctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+        tctx.lineWidth = Math.max(1.4, (2.6 * smallScale) * pxRatio);
+        tctx.stroke();
+        tctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+        tctx.lineWidth = Math.max(0.8, (1.3 * smallScale) * pxRatio);
+        tctx.stroke();
+        tctx.restore();
+    } else {
+        const r = safeRes * 0.48;
+        tctx.save();
+        tctx.lineCap = 'round';
+        tctx.setLineDash([dash, gap]);
+        tctx.beginPath();
+        tctx.arc(safeRes * 0.5, safeRes * 0.5, r, 0, Math.PI * 2);
+        tctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+        tctx.lineWidth = Math.max(1.4, (2.6 * smallScale) * pxRatio);
+        tctx.stroke();
+        tctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+        tctx.lineWidth = Math.max(0.8, (1.3 * smallScale) * pxRatio);
+        tctx.stroke();
+        tctx.restore();
+    }
+    return tc;
   }
 
   _updateBrushCursor(e) {
@@ -3057,6 +3289,7 @@ export class Engine {
         if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
+        this._hideGpuBrushCursor();
         clearGizmoHoverUI(this);
         return;
     }
@@ -3077,6 +3310,7 @@ export class Engine {
         if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
+        this._hideGpuBrushCursor();
         clearGizmoHoverUI(this);
         this._setContainerCursor('default');
         return;
@@ -3090,6 +3324,7 @@ export class Engine {
         if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
+        this._hideGpuBrushCursor();
         clearGizmoHoverUI(this);
         return;
     }
@@ -3099,6 +3334,7 @@ export class Engine {
         if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
+        this._hideGpuBrushCursor();
         const isAltDown = Boolean((e && e.altKey) || this.keys['alt']);
         updateGizmoHoverUI(
             this,
@@ -3122,6 +3358,7 @@ export class Engine {
     ) {
         if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
+        this._hideGpuBrushCursor();
         if (!this._liquifyCursor) {
             this._liquifyCursor = { visible: false, mx: 0, my: 0, radiusCss: 25, falloff: 0.5 };
         }
@@ -3151,15 +3388,169 @@ export class Engine {
     // Hide bulky stamp cursor during active strokes (except Liquify to show deformation radius)
     if (this.isDrawing && this.brush.type !== TOOLS.LIQUIFY) {
         if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        this._hideGpuBrushCursor();
         return;
     }
+
+    const rawS = (this.brush.size || 1) * (this.zoom || 1);
+    const s = (Number.isFinite(rawS) && rawS > 0) ? rawS : 1;
+    const isLassoCtrlMove = Boolean(!this.isExportMode && !this.floatingSelection && this.activeSelectionPath && (this.keys['control'] || this.keys['meta'] || (e && (e.ctrlKey || e.metaKey))));
+    const angleOffset = (this.brush.type === TOOLS.AIR && this.brush.tip && !airSettings.followStroke)
+        ? ((airSettings.tipAngle || 0) * Math.PI / 180)
+        : (((this.brush.type === TOOLS.DRY || (this.brush.type === TOOLS.SUMI && drySettings.enabled)) && !drySettings.followStroke)
+            ? ((drySettings.tipAngle || 0) * Math.PI / 180)
+            : ((this.brush.type === TOOLS.SUMI && this.brush.tip && !sumiSettings.followStroke)
+                ? ((sumiSettings.tipAngle || 0) * Math.PI / 180)
+                : ((this.brush.type === TOOLS.FLUID && this.brush.tip)
+                    ? ((oilSettings.mode && oilSettings.mode !== 'fluid')
+                        ? (!oilSettings.followStroke ? ((oilSettings.tipAngle || 0) * Math.PI / 180) : 0)
+                        : (!fluidSettings.followStroke ? ((fluidSettings.tipAngle || 0) * Math.PI / 180) : 0))
+                    : 0)));
+
+    // Zero-DOM WebGL2 cursor rendering for painting/sculpting/erasing/picking tools
+    const bType = this.brush.type;
+    const isGpuCursorTool = (
+        bType === TOOLS.WIREFRAME ||
+        bType === TOOLS.AIR ||
+        bType === TOOLS.SUMI ||
+        bType === TOOLS.DRY ||
+        bType === TOOLS.BRUSH ||
+        bType === TOOLS.FLUID ||
+        bType === TOOLS.ERASER ||
+        bType === TOOLS.SMUDGE ||
+        bType === TOOLS.PICKER
+    );
+    const hasValidTip = !!(this.brush.tip && this.brush.tip.width > 0 && this.brush.tip.height > 0);
+    if (
+        this.gpuRenderer &&
+        this.gpuRenderer.supported &&
+        this.gpuRenderer.brushCursorProgram &&
+        !this.isExportMode &&
+        !isLassoCtrlMove &&
+        isGpuCursorTool
+    ) {
+        if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (!this._gpuBrushCursor) {
+            this._gpuBrushCursor = {
+                visible: false, mode: 1, mx: 0, my: 0, w: 0, h: 0, angle: 0, mirrored: false,
+                isRect: false, isDashed: false, fillRgba: [0, 0, 0, 0], borderRgba: [0, 0, 0, 0.4],
+                borderWidth: 1, tipCanvas: null, tipKey: '', tintRgba: [1, 1, 1, 1], precolored: false
+            };
+        }
+        const bc = this._gpuBrushCursor;
+        bc.visible = true;
+        bc.mx = mX;
+        bc.my = mY;
+        bc.w = s;
+        bc.angle = (this.rotation || 0) + angleOffset;
+        bc.mirrored = !!this.isMirrored;
+
+        if (this.brush.type === TOOLS.WIREFRAME) {
+            bc.mode = 1;
+            bc.h = s;
+            bc.isRect = false;
+            bc.isDashed = false;
+            bc.fillRgba = [0, 0, 0, 0];
+            bc.borderRgba = [0, 0, 0, 0.4];
+            bc.borderWidth = 1.0;
+        } else if (this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI || this.brush.type === TOOLS.DRY) {
+            bc.h = s;
+            if (hasValidTip) {
+                const tip = this.brush.tip;
+                const { resBucket, dashKey } = this._getDashedTipMeta(tip, s);
+                bc.mode = 0;
+                bc.precolored = true;
+                bc.tipCanvas = this._buildDashedTipCanvas(tip, resBucket, s, dashKey);
+                bc.tipKey = dashKey;
+                bc.tintRgba = [1, 1, 1, 1];
+            } else {
+                const isDrySumi = this.brush.type === TOOLS.DRY || (this.brush.type === TOOLS.SUMI && drySettings.enabled);
+                bc.mode = 1;
+                bc.isRect = !!(isDrySumi && drySettings.tuftShape === 'square');
+                bc.isDashed = true;
+                bc.fillRgba = [0, 0, 0, 0];
+                bc.borderWidth = 1.5;
+                if (this.brush.type === TOOLS.SUMI || this.brush.type === TOOLS.DRY) {
+                    if (isDrySumi) {
+                        bc.borderRgba = drySettings.waxiness >= 65
+                            ? [138 / 255, 90 / 255, 24 / 255, 1.0]
+                            : [31 / 255, 31 / 255, 31 / 255, 1.0];
+                    } else if (sumiSettings.mode === 'eraser') {
+                        bc.borderRgba = [215 / 255, 68 / 255, 80 / 255, 1.0];
+                    } else if (sumiSettings.mode === 'water') {
+                        bc.borderRgba = [38 / 255, 118 / 255, 210 / 255, 1.0];
+                    } else {
+                        bc.borderRgba = [17 / 255, 17 / 255, 17 / 255, 1.0];
+                    }
+                } else {
+                    bc.borderRgba = [51 / 255, 51 / 255, 51 / 255, 1.0];
+                }
+            }
+        } else if (this.brush.type === TOOLS.BRUSH || this.brush.type === TOOLS.FLUID) {
+            if (hasValidTip) {
+                const tip = this.brush.tip;
+                const tipId = this._getTipCursorId(tip);
+                const tipVer = tip._tipVersion || 0;
+                bc.mode = 0;
+                bc.h = s;
+                bc.precolored = false;
+                bc.tipCanvas = tip;
+                bc.tipKey = `tip:${tipId}:${tipVer}`;
+                bc.tintRgba = this._getBrushColorRgba01(this.brush.color, 1.0);
+            } else {
+                bc.mode = 1;
+                bc.h = (this.brush.type === TOOLS.BRUSH) ? s / 2 : s;
+                bc.isRect = false;
+                bc.isDashed = false;
+                bc.fillRgba = this._getBrushColorRgba01(this.brush.color, 1.0);
+                bc.borderRgba = [0, 0, 0, 0.4];
+                bc.borderWidth = 1.0;
+            }
+        } else if (this.brush.type === TOOLS.ERASER || this.brush.type === TOOLS.SMUDGE) {
+            const isEraser = this.brush.type === TOOLS.ERASER;
+            if (hasValidTip) {
+                const tip = this.brush.tip;
+                const tipId = this._getTipCursorId(tip);
+                const tipVer = tip._tipVersion || 0;
+                bc.mode = 0;
+                bc.h = s;
+                bc.precolored = false;
+                bc.tipCanvas = tip;
+                bc.tipKey = `tip:${tipId}:${tipVer}`;
+                bc.tintRgba = isEraser
+                    ? [1.0, 68 / 255, 68 / 255, 0.25]
+                    : [59 / 255, 130 / 255, 246 / 255, 0.25];
+            } else {
+                bc.mode = 1;
+                bc.h = s / 2;
+                bc.isRect = true;
+                bc.isDashed = false;
+                bc.fillRgba = [0, 0, 0, 0];
+                bc.borderRgba = isEraser
+                    ? [1.0, 68 / 255, 68 / 255, 1.0]
+                    : [59 / 255, 130 / 255, 246 / 255, 1.0];
+                bc.borderWidth = 2.0;
+            }
+        } else {
+            bc.mode = 1;
+            bc.h = s;
+            bc.isRect = true;
+            bc.isDashed = false;
+            bc.fillRgba = this._getBrushColorRgba01(this.brush.color, 1.0);
+            bc.borderRgba = [0, 0, 0, 0.4];
+            bc.borderWidth = 1.0;
+        }
+        this.gpuRenderer.requestRender();
+        return;
+    }
+
+    this._hideGpuBrushCursor();
     if (this.brushCursor.style.display !== 'block') {
         this.brushCursor.style.display = 'block';
     }
 
     this._ensureCursorNodes();
 
-    const s = this.brush.size * this.zoom;
     let w = s;
     let h = s;
     let br = '0px';
@@ -3188,7 +3579,7 @@ export class Engine {
         br = '50%';
         bgColor = 'transparent';
     } else if (this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI || this.brush.type === TOOLS.DRY) {
-        if (this.brush.tip) {
+        if (hasValidTip) {
             h = s;
             br = '0px';
             bgColor = 'transparent';
@@ -3211,7 +3602,7 @@ export class Engine {
                 : '1.5px dashed #333333';
         }
     } else if (this.brush.type === TOOLS.BRUSH || this.brush.type === TOOLS.FLUID) {
-        if (this.brush.tip) {
+        if (hasValidTip) {
             h = s;
             bgColor = 'transparent';
             border = 'none';
@@ -3222,7 +3613,7 @@ export class Engine {
             br = '50%';
         }
     } else if (this.brush.type === TOOLS.ERASER || this.brush.type === TOOLS.SMUDGE) {
-        if (this.brush.tip) {
+        if (hasValidTip) {
             h = s;
             bgColor = 'transparent';
             border = 'none';
@@ -3432,14 +3823,7 @@ export class Engine {
         }
     }
 
-    const airAngleOffset = (this.brush.type === TOOLS.AIR && this.brush.tip && !airSettings.followStroke)
-        ? ((airSettings.tipAngle || 0) * Math.PI / 180)
-        : (((this.brush.type === TOOLS.DRY || (this.brush.type === TOOLS.SUMI && drySettings.enabled)) && !drySettings.followStroke)
-            ? ((drySettings.tipAngle || 0) * Math.PI / 180)
-            : ((this.brush.type === TOOLS.SUMI && this.brush.tip && !sumiSettings.followStroke)
-                ? ((sumiSettings.tipAngle || 0) * Math.PI / 180)
-                : 0));
-    let transform = `translate3d(${mX - w * 0.5}px, ${mY - h * 0.5}px, 0) rotate(${this.rotation + airAngleOffset}rad)`;
+    let transform = `translate3d(${mX - w * 0.5}px, ${mY - h * 0.5}px, 0) rotate(${(this.rotation || 0) + angleOffset}rad)`;
     if (this.isMirrored) {
         transform += ' scaleX(-1)';
     }

@@ -1672,7 +1672,7 @@ class App {
       e.preventDefault();
       e.stopPropagation();
       
-      if (el.id === 'modal-ref-editor' || el.id === 'modal-color-studio' || el.id === 'modal-layer-color' || el.id === 'modal-new-project' || el.id === 'modal-export') {
+      if (el.id === 'modal-ref-editor' || el.id === 'modal-surface-creator' || el.id === 'modal-color-studio' || el.id === 'modal-layer-color' || el.id === 'modal-new-project' || el.id === 'modal-export') {
         const rect = el.getBoundingClientRect();
         el.style.transform = 'none';
         el.style.left = rect.left + 'px';
@@ -1715,7 +1715,7 @@ class App {
         }
       } catch (_) {}
       
-      if (el.id !== 'modal-ref-editor' && el.id !== 'modal-color-studio' && el.id !== 'modal-new-project' && el.id !== 'modal-export') {
+      if (el.id !== 'modal-ref-editor' && el.id !== 'modal-surface-creator' && el.id !== 'modal-color-studio' && el.id !== 'modal-new-project' && el.id !== 'modal-export') {
         self.windowPositions[el.id] = {
             top: el.offsetTop,
             left: el.offsetLeft
@@ -2399,7 +2399,7 @@ class App {
 
   _restoreWindowPositions() {
       Object.keys(this.windowPositions).forEach(id => {
-          if (id === 'modal-ref-editor' || id === 'modal-color-studio' || id === 'modal-layer-color' || id === 'modal-new-project' || id === 'modal-export') return;
+          if (id === 'modal-ref-editor' || id === 'modal-surface-creator' || id === 'modal-color-studio' || id === 'modal-layer-color' || id === 'modal-new-project' || id === 'modal-export') return;
           const el = document.getElementById(id);
           if (!el) return;
 
@@ -2567,6 +2567,13 @@ class App {
           if (btnCancel) btnCancel.click();
         }
         return; // Block other hotkeys
+      }
+      if (this.surfaceCreator && this.surfaceCreator.isOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this.surfaceCreator.close();
+        }
+        return;
       }
       
       if (

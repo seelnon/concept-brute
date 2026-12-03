@@ -7,6 +7,13 @@
  *  - Stroke & panning runtime overhead: zero procedural loops, only hardware textureGrad() lookups.
  */
 
+import {
+  CREATOR_TEMPLATES,
+  normalizeCreatorRecipe,
+  recipeToPhysicsPreset,
+  synthesizeCreatorSurface
+} from './surfaceCreator.js';
+
 export const SURFACE_TILE_RES = 512;
 export const SURFACE_CHILD_COUNT = 1;
 export const SURFACE_TOTAL_LAYERS = 2;
@@ -315,6 +322,7 @@ export const SURFACE_PRESETS = {
   },
   custom: {
     id: 'custom',
+    category: 'upload',
     label: 'CUSTOM UPLOADED IMAGE',
     hint: 'Auto-extracted height, slope & crevices from your uploaded photo.',
     slip: 0.32,
@@ -335,8 +343,78 @@ export const SURFACE_PRESETS = {
     allowRotate: 0.0,
     scaleSpread: 0.14,
     tint: [255, 255, 255]
+  },
+  cotton_duck: {
+    ...recipeToPhysicsPreset(CREATOR_TEMPLATES.cotton_duck.recipe, {
+      id: 'cotton_duck',
+      category: 'canvas',
+      label: CREATOR_TEMPLATES.cotton_duck.label,
+      hint: CREATOR_TEMPLATES.cotton_duck.hint,
+      patchMix: 0.34
+    })
+  },
+  primed_gesso: {
+    ...recipeToPhysicsPreset(CREATOR_TEMPLATES.primed_gesso.recipe, {
+      id: 'primed_gesso',
+      category: 'canvas',
+      label: CREATOR_TEMPLATES.primed_gesso.label,
+      hint: CREATOR_TEMPLATES.primed_gesso.hint,
+      patchMix: 0.28
+    })
+  },
+  slub_linen: {
+    ...recipeToPhysicsPreset(CREATOR_TEMPLATES.slub_linen.recipe, {
+      id: 'slub_linen',
+      category: 'canvas',
+      label: CREATOR_TEMPLATES.slub_linen.label,
+      hint: CREATOR_TEMPLATES.slub_linen.hint,
+      patchMix: 0.42
+    })
+  },
+  basket_panama: {
+    ...recipeToPhysicsPreset(CREATOR_TEMPLATES.basket_panama.recipe, {
+      id: 'basket_panama',
+      category: 'canvas',
+      label: CREATOR_TEMPLATES.basket_panama.label,
+      hint: CREATOR_TEMPLATES.basket_panama.hint,
+      patchMix: 0.36
+    })
+  },
+  burlap: {
+    ...recipeToPhysicsPreset(CREATOR_TEMPLATES.burlap.recipe, {
+      id: 'burlap',
+      category: 'canvas',
+      label: CREATOR_TEMPLATES.burlap.label,
+      hint: CREATOR_TEMPLATES.burlap.hint,
+      patchMix: 0.48
+    })
+  },
+  weathered_canvas: {
+    ...recipeToPhysicsPreset(CREATOR_TEMPLATES.weathered_canvas.recipe, {
+      id: 'weathered_canvas',
+      category: 'canvas',
+      label: CREATOR_TEMPLATES.weathered_canvas.label,
+      hint: CREATOR_TEMPLATES.weathered_canvas.hint,
+      patchMix: 0.56
+    })
   }
 };
+
+export const SURFACE_CATEGORY_ORDER = {
+  paper: ['raw_xuan', 'half_xuan', 'sized_xuan', 'hemp', 'paper'],
+  canvas: ['canvas', 'cloth', 'cotton_duck', 'primed_gesso', 'slub_linen', 'basket_panama', 'burlap', 'weathered_canvas'],
+  other: ['wood', 'stone', 'ceramic', 'glass']
+};
+
+export function getPresetCategory(typeId, customCategory = null) {
+  if (typeId === 'none') return 'flat';
+  if (typeId === 'custom') return 'upload';
+  if (typeId === 'created') return customCategory || 'canvas';
+  for (const cat in SURFACE_CATEGORY_ORDER) {
+    if (SURFACE_CATEGORY_ORDER[cat].includes(typeId)) return cat;
+  }
+  return 'other';
+}
 
 function clamp01(v) {
   return v < 0 ? 0 : (v > 1 ? 1 : v);
@@ -686,6 +764,21 @@ export function generateProceduralSurface(type = 'paper', opts = {}) {
   const res = opts.res || SURFACE_TILE_RES;
   const seed = (opts.seed | 0) || 1337;
   const variantRole = opts.variantRole || 'child';
+  if (type === 'created' && opts.recipe) {
+    return synthesizeCreatorSurface(opts.recipe, {
+      res,
+      seed,
+      invertHeight: !!opts.invertHeight
+    });
+  }
+  const tpl = CREATOR_TEMPLATES[type];
+  if (tpl && tpl.recipe) {
+    return synthesizeCreatorSurface(tpl.recipe, {
+      res,
+      seed,
+      invertHeight: !!opts.invertHeight
+    });
+  }
   const preset = SURFACE_PRESETS[type] || SURFACE_PRESETS.paper;
   const len = res * res;
 
@@ -1530,9 +1623,10 @@ export function generateProceduralSurfacePack(type = 'paper', opts = {}) {
 
   const base = generateProceduralSurface(type, {
     res,
-    seed: deriveChildSeed(parentSeed, 0),
+    seed: opts.useRecipeSeed ? parentSeed : deriveChildSeed(parentSeed, 0),
     invertHeight: !!opts.invertHeight,
     variantRole: 'child',
+    recipe: opts.recipe || null,
     _scratch: baseScratch
   });
 
@@ -1793,6 +1887,11 @@ export class CanvasSurfaceManager {
 
     this.customDataUrl = null;
     this._customImage = null;
+    this.customSurfaceId = null;
+    this.customSurfaceName = null;
+    this.customSurfaceCategory = 'canvas';
+    this.customRecipe = null;
+    this._customPresetCache = null;
 
     this.width = SURFACE_TILE_RES;
     this.height = SURFACE_TILE_RES;
@@ -1810,6 +1909,7 @@ export class CanvasSurfaceManager {
     this._colorCanvas = null;
     this._heightCanvas = null;
     this._poreCanvas = null;
+    this._normalCanvas = null;
     this._debrisScratch = null;
     this._bakedDebrisKey = '';
 
@@ -1820,6 +1920,22 @@ export class CanvasSurfaceManager {
     this._glPoreTex = null;
     this._uploadedVersion = -1;
     this._uploadedDebrisVersion = -1;
+  }
+
+  getActivePreset() {
+    if (this.type === 'created' && this._customPresetCache) {
+      return this._customPresetCache;
+    }
+    if (this.type === 'created' && this.customRecipe) {
+      this._customPresetCache = recipeToPhysicsPreset(this.customRecipe, {
+        id: 'created',
+        category: this.customSurfaceCategory || 'canvas',
+        label: this.customSurfaceName || 'CUSTOM CANVAS',
+        hint: 'Custom procedural surface baked in Surface Creator.'
+      });
+      return this._customPresetCache;
+    }
+    return SURFACE_PRESETS[this.type] || SURFACE_PRESETS.none;
   }
 
   get isActive() {
@@ -1865,6 +1981,10 @@ export class CanvasSurfaceManager {
   applyPresetDefaults(typeId) {
     const p = SURFACE_PRESETS[typeId] || SURFACE_PRESETS.none;
     this.type = p.id;
+    this.customSurfaceId = null;
+    this.customSurfaceName = null;
+    this.customRecipe = null;
+    this._customPresetCache = null;
     this.slip = p.slip;
     this.resist = p.resist;
     this.channel = p.channel;
@@ -1874,12 +1994,52 @@ export class CanvasSurfaceManager {
     this.bgOpacity = p.bgOpacity;
     this.biomeMix = p.biomeMix !== undefined ? p.biomeMix : 0.88;
     this.patchMix = p.patchMix !== undefined ? p.patchMix : 0.58;
+    this.invertHeight = false;
+    this.rebuild();
+  }
+
+  setCreatedSurface(entry, opts = {}) {
+    if (!entry) return;
+    const rawRecipe = entry.recipe || entry;
+    const normalized = normalizeCreatorRecipe(rawRecipe);
+    const category = entry.category || 'canvas';
+    const label = (entry.name || entry.label || 'CUSTOM CANVAS').trim() || 'CUSTOM CANVAS';
+    const preset = recipeToPhysicsPreset(normalized, {
+      id: 'created',
+      category,
+      label,
+      hint: `Created ${category.toUpperCase()} surface (${normalized.weaveType.replace(/_/g, ' ').toUpperCase()}, ${normalized.warpFreq}x${normalized.weftFreq}).`,
+      patchMix: opts.patchMix !== undefined ? opts.patchMix : 0.36
+    });
+    this.type = 'created';
+    this.customSurfaceId = entry.id || this.customSurfaceId || null;
+    this.customSurfaceName = label;
+    this.customSurfaceCategory = category;
+    this.customRecipe = normalized;
+    this._customPresetCache = preset;
+    this.seed = normalized.seed | 0 || 2049;
+    this.invertHeight = !!normalized.invertHeight;
+    if (!opts.preservePhysics) {
+      this.slip = preset.slip;
+      this.resist = preset.resist;
+      this.channel = preset.channel;
+      this.relief = preset.relief;
+      this.absorb = preset.absorb;
+      this.scale = preset.scale;
+      this.bgOpacity = preset.bgOpacity;
+      this.biomeMix = preset.biomeMix;
+      this.patchMix = preset.patchMix;
+    }
     this.rebuild();
   }
 
   setCustomImage(img, dataUrl = null) {
     this._customImage = img;
     if (dataUrl) this.customDataUrl = dataUrl;
+    this.customSurfaceId = null;
+    this.customSurfaceName = null;
+    this.customRecipe = null;
+    this._customPresetCache = null;
     const p = SURFACE_PRESETS.custom;
     if (this.type !== 'custom') {
       this.slip = p.slip;
@@ -1921,6 +2081,7 @@ export class CanvasSurfaceManager {
       this._colorCanvas = null;
       this._heightCanvas = null;
       this._poreCanvas = null;
+      this._normalCanvas = null;
       this.lastGenMs = 0;
       this._bakedDebrisKey = '';
       this.version++;
@@ -1943,8 +2104,19 @@ export class CanvasSurfaceManager {
         debrisTypes: this.debrisTypes || createDefaultDebrisTypes(),
         _debrisScratch: this._debrisScratch
       });
+    } else if (this.type === 'created' && this.customRecipe) {
+      result = generateProceduralSurfacePack('created', {
+        res: SURFACE_TILE_RES,
+        seed: this.seed,
+        useRecipeSeed: true,
+        invertHeight: this.invertHeight,
+        patchMix: this.patchMix,
+        recipe: this.customRecipe,
+        debrisTypes: this.debrisTypes || createDefaultDebrisTypes(),
+        _debrisScratch: this._debrisScratch
+      });
     } else {
-      const procType = this.type === 'custom' ? 'paper' : this.type;
+      const procType = (this.type === 'custom' || this.type === 'created') ? 'paper' : this.type;
       result = generateProceduralSurfacePack(procType, {
         res: SURFACE_TILE_RES,
         seed: this.seed,
@@ -1968,6 +2140,7 @@ export class CanvasSurfaceManager {
     this._colorCanvas = null;
     this._heightCanvas = null;
     this._poreCanvas = null;
+    this._normalCanvas = null;
     this._bakedDebrisKey = this._getDebrisKey();
     this.version++;
     this.debrisVersion++;
@@ -2033,6 +2206,23 @@ export class CanvasSurfaceManager {
       this._poreCanvas = this._updateCanvasFromBytes(null, vis);
     }
     return this._poreCanvas;
+  }
+
+  getNormalCanvas() {
+    if (!this.mapRgba) return null;
+    if (!this._normalCanvas) {
+      const len = this.width * this.height;
+      const vis = new Uint8Array(len * 4);
+      for (let i = 0; i < len; i++) {
+        const i4 = i * 4;
+        vis[i4] = this.mapRgba[i4 + 1];
+        vis[i4 + 1] = this.mapRgba[i4 + 2];
+        vis[i4 + 2] = 232;
+        vis[i4 + 3] = 255;
+      }
+      this._normalCanvas = this._updateCanvasFromBytes(null, vis);
+    }
+    return this._normalCanvas;
   }
 
   ensureGpuTextures(gl) {
@@ -2127,7 +2317,7 @@ export class CanvasSurfaceManager {
   }
 
   getShaderUniforms() {
-    const p = SURFACE_PRESETS[this.type] || SURFACE_PRESETS.none;
+    const p = this.getActivePreset();
     const seedVal = (this.seed | 0) || 1337;
     const debrisOffMask = this.getDebrisOffMask();
     if (!this.isActive) {
@@ -2167,7 +2357,7 @@ export class CanvasSurfaceManager {
   }
 
   getSumiPhysicsParams() {
-    const p = SURFACE_PRESETS[this.type] || SURFACE_PRESETS.none;
+    const p = this.getActivePreset();
     const seedVal = (this.seed | 0) || 1337;
     const debrisOffMask = this.getDebrisOffMask();
     if (!this.isActive) {
@@ -2232,7 +2422,11 @@ export class CanvasSurfaceManager {
       seed: this.seed,
       customDataUrl: (this.type === 'custom' && this.customDataUrl && this.customDataUrl.length < 350000)
         ? this.customDataUrl
-        : null
+        : null,
+      customSurfaceId: this.type === 'created' ? (this.customSurfaceId || null) : null,
+      customSurfaceName: this.type === 'created' ? (this.customSurfaceName || 'CUSTOM CANVAS') : null,
+      customSurfaceCategory: this.type === 'created' ? (this.customSurfaceCategory || 'canvas') : null,
+      customRecipe: (this.type === 'created' && this.customRecipe) ? { ...this.customRecipe } : null
     };
   }
 
@@ -2241,8 +2435,26 @@ export class CanvasSurfaceManager {
       this.applyPresetDefaults('none');
       return;
     }
-    const type = SURFACE_PRESETS[data.type] ? data.type : 'none';
-    const def = SURFACE_PRESETS[type];
+    const isCreated = data.type === 'created' && data.customRecipe;
+    const type = isCreated ? 'created' : (SURFACE_PRESETS[data.type] ? data.type : 'none');
+    if (isCreated) {
+      this.customSurfaceId = data.customSurfaceId || null;
+      this.customSurfaceName = data.customSurfaceName || 'CUSTOM CANVAS';
+      this.customSurfaceCategory = data.customSurfaceCategory || 'canvas';
+      this.customRecipe = normalizeCreatorRecipe(data.customRecipe);
+      this._customPresetCache = recipeToPhysicsPreset(this.customRecipe, {
+        id: 'created',
+        category: this.customSurfaceCategory,
+        label: this.customSurfaceName,
+        hint: 'Custom procedural surface baked in Surface Creator.'
+      });
+    } else {
+      this.customSurfaceId = null;
+      this.customSurfaceName = null;
+      this.customRecipe = null;
+      this._customPresetCache = null;
+    }
+    const def = isCreated ? this._customPresetCache : SURFACE_PRESETS[type];
     this.type = type;
     this.scale = Number.isFinite(data.scale) ? data.scale : def.scale;
     this.relief = Number.isFinite(data.relief) ? data.relief : def.relief;

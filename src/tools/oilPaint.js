@@ -576,6 +576,24 @@ const _knifeState = {
   slotLoads: null,
   pickupColor: null
 };
+let _pendingPreviewMode = null;
+
+function _applyReservoirSummary(mode, summary) {
+  if (!summary) return;
+  if (mode === 'blender') {
+    _spongeState.avgLoad = Math.max(0, Math.min(1, summary.avgLoad));
+    _spongeState.zoneLoads = summary.loads;
+    _spongeState.pickupColor = (_spongeState.avgLoad > 0.01 && summary.color) ? summary.color : null;
+  } else if (mode === 'spatula') {
+    _knifeState.avgLoad = Math.max(0, Math.min(1, summary.avgLoad));
+    _knifeState.slotLoads = summary.loads;
+    _knifeState.pickupColor = (_knifeState.avgLoad > 0.01 && summary.color) ? summary.color : null;
+  } else {
+    _bristleModel.avgLoad = Math.max(0, Math.min(1, summary.avgLoad));
+    _bristleModel.clumpLoads = summary.loads;
+    _bristleModel.pickupColor = (_bristleModel.avgLoad > 0.01 && summary.color) ? summary.color : null;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Live Bristle Tuft, Spatula Profile & Porous Sponge Preview Canvas
@@ -589,21 +607,20 @@ export function renderOilBristlePreview(engine, syncGpu = false, forceSync = fal
   if (syncGpu && (mode === 'oil' || mode === 'blender' || isKnife) && engine) {
     const solver = getGpuOilSolver(engine, { deferCompile: true });
     const zoneCount = mode === 'blender' ? SPONGE_ZONES : (isKnife ? 24 : _bristleModel.count);
-    const summary = solver && solver.readReservoirSummary(zoneCount, forceSync);
+    let onAsyncSummary = null;
+    if (_pendingPreviewMode !== mode) {
+      _pendingPreviewMode = mode;
+      onAsyncSummary = (asyncSummary) => {
+        if (_pendingPreviewMode === mode) _pendingPreviewMode = null;
+        if (!asyncSummary || (oilSettings.mode || 'fluid') !== mode) return;
+        _applyReservoirSummary(mode, asyncSummary);
+        renderOilBristlePreview(engine, false, false);
+      };
+    }
+    const summary = solver && solver.readReservoirSummary(zoneCount, forceSync, onAsyncSummary);
     if (summary) {
-      if (mode === 'blender') {
-        _spongeState.avgLoad = Math.max(0, Math.min(1, summary.avgLoad));
-        _spongeState.zoneLoads = summary.loads;
-        _spongeState.pickupColor = (_spongeState.avgLoad > 0.01 && summary.color) ? summary.color : null;
-      } else if (isKnife) {
-        _knifeState.avgLoad = Math.max(0, Math.min(1, summary.avgLoad));
-        _knifeState.slotLoads = summary.loads;
-        _knifeState.pickupColor = (_knifeState.avgLoad > 0.01 && summary.color) ? summary.color : null;
-      } else {
-        _bristleModel.avgLoad = Math.max(0, Math.min(1, summary.avgLoad));
-        _bristleModel.clumpLoads = summary.loads;
-        _bristleModel.pickupColor = (_bristleModel.avgLoad > 0.01 && summary.color) ? summary.color : null;
-      }
+      _pendingPreviewMode = null;
+      _applyReservoirSummary(mode, summary);
     }
   }
   const loadPct = Math.round(Math.max(0, Math.min(1, _bristleModel.avgLoad)) * 100);

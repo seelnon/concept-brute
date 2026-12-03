@@ -4,7 +4,8 @@ import { oilSettings, syncOilSettingsFromTip, updateOilSubtoolUI, renderOilBrist
 import { syncAirSettingsFromTip } from './tools/airPaint.js';
 import { sumiSettings, syncSumiSettingsFromTip, updateSumiSubtoolUI, syncSumiTip, reDipSumi, flushSumiToChunks, stopSumiSimulation, clearSumiPores } from './tools/sumiPaint.js';
 import { drySettings, syncDrySettingsFromTip, syncDryTip, sharpenDryTool, applyDryMediaPreset, updateDryMediaUI } from './tools/dryBrush.js';
-import { SURFACE_PRESETS } from './engine/canvasSurfaceGpu.js';
+import { SURFACE_PRESETS, SURFACE_CATEGORY_ORDER, getPresetCategory } from './engine/canvasSurfaceGpu.js';
+import { SurfaceCreatorController, CUSTOM_SURFACES_STORAGE_KEY } from './engine/surfaceCreatorUi.js';
 
 export function setupUI(app) {
     // Ensures keyboard hotkeys listen immediately when the user touches or interacts with the app
@@ -597,7 +598,25 @@ export function setupUI(app) {
     };
 
     let surfacePreviewMode = 'albedo'; // 'albedo' | 'height' | 'pores'
-    const surfaceTypeEl = document.getElementById('settings-surface-type');
+    let surfacePickerOpen = false;
+    const expandedSurfaceGroups = { paper: false, canvas: true, other: false };
+    const surfacePickerDropdownEl = document.getElementById('surface-picker-dropdown');
+    const surfacePickerBtn = document.getElementById('btn-surface-picker');
+    const surfacePickerLabelEl = document.getElementById('surface-picker-label');
+    const surfacePickerArrowEl = document.getElementById('surface-picker-arrow');
+    const surfacePickerMenuEl = document.getElementById('surface-picker-menu');
+    const surfaceGroupMenus = {
+        paper: document.getElementById('surface-group-menu-paper'),
+        canvas: document.getElementById('surface-group-menu-canvas'),
+        other: document.getElementById('surface-group-menu-other')
+    };
+    const surfaceGroupButtons = Array.from(document.querySelectorAll('[data-surface-group-btn]'));
+    const surfaceFlatBtn = surfacePickerMenuEl ? surfacePickerMenuEl.querySelector('[data-surface-id="none"]') : null;
+    const surfaceCustomActiveBtn = document.getElementById('btn-surface-menu-custom-active');
+    const surfaceMenuUploadBtn = document.getElementById('btn-surface-menu-upload');
+    const surfaceMenuCreateBtn = document.getElementById('btn-surface-menu-create');
+    const surfaceCreateTopBtn = document.getElementById('btn-surface-create-top');
+    const surfaceEditCreatorBtn = document.getElementById('btn-surface-edit-creator');
     const surfaceBoxEl = document.getElementById('surface-controls-box');
     const surfacePreviewEl = document.getElementById('surface-preview-canvas');
     const surfacePreviewBtn = document.getElementById('btn-surface-preview-mode');
@@ -665,13 +684,288 @@ export function setupUI(app) {
         }
     };
 
+    const syncSurfaceGroupAccordion = (activeCat) => {
+        for (let i = 0; i < surfaceGroupButtons.length; i++) {
+            const btn = surfaceGroupButtons[i];
+            const grp = btn.dataset.surfaceGroupBtn;
+            const isOpen = !!expandedSurfaceGroups[grp];
+            const arrow = btn.querySelector('.surface-group-arrow');
+            if (arrow) arrow.innerText = isOpen ? '▼' : '▶';
+            btn.classList.toggle('has-active', grp === activeCat);
+            const menu = surfaceGroupMenus[grp];
+            if (menu) menu.classList.toggle('hidden', !isOpen);
+        }
+        if (surfacePickerMenuEl) {
+            surfacePickerMenuEl.classList.toggle('hidden', !surfacePickerOpen);
+        }
+        if (surfacePickerArrowEl) {
+            surfacePickerArrowEl.innerText = surfacePickerOpen ? '▲' : '▼';
+        }
+    };
+
+    const closeSurfacePicker = () => {
+        if (!surfacePickerOpen) return;
+        surfacePickerOpen = false;
+        syncSurfaceGroupAccordion(getPresetCategory(app.engine?.surfaceManager?.type, app.engine?.surfaceManager?.customSurfaceCategory));
+    };
+
+    const renderSurfacePickerMenus = () => {
+        const mgr = app.engine?.surfaceManager;
+        const activeType = mgr?.type || 'none';
+        const activeCustomId = mgr?.customSurfaceId || null;
+        const activeCat = getPresetCategory(activeType, mgr?.customSurfaceCategory);
+        const customList = Array.isArray(app.customSurfaces) ? app.customSurfaces : [];
+
+        if (surfaceFlatBtn) {
+            surfaceFlatBtn.classList.toggle('is-active', activeType === 'none');
+        }
+        if (surfaceCustomActiveBtn) {
+            const hasUploaded = Boolean(mgr?._customImage || mgr?.customDataUrl);
+            surfaceCustomActiveBtn.classList.toggle('hidden', !hasUploaded && activeType !== 'custom');
+            surfaceCustomActiveBtn.classList.toggle('is-active', activeType === 'custom');
+        }
+
+        const categories = ['paper', 'canvas', 'other'];
+        for (let c = 0; c < categories.length; c++) {
+            const cat = categories[c];
+            const menu = surfaceGroupMenus[cat];
+            if (!menu) continue;
+            menu.innerHTML = '';
+
+            const ids = SURFACE_CATEGORY_ORDER[cat] || [];
+            for (let i = 0; i < ids.length; i++) {
+                const pid = ids[i];
+                const pDef = SURFACE_PRESETS[pid];
+                if (!pDef) continue;
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'surface-picker-item';
+                if (activeType === pid) btn.classList.add('is-active');
+                const span = document.createElement('span');
+                span.innerText = pDef.label;
+                btn.appendChild(span);
+                btn.onclick = () => {
+                    if (!app.engine?.surfaceManager) return;
+                    app.engine.surfaceManager.applyPresetDefaults(pid);
+                    surfacePickerOpen = false;
+                    app.syncSurfaceUI();
+                    app.engine.refreshGrid();
+                    queueSurfaceSettingsSave();
+                };
+                menu.appendChild(btn);
+            }
+
+            const catCustoms = customList.filter((item) => item && (item.category || 'canvas') === cat);
+            if (catCustoms.length > 0) {
+                const subhead = document.createElement('div');
+                subhead.className = 'surface-custom-subhead';
+                subhead.innerText = 'CREATED';
+                menu.appendChild(subhead);
+
+                for (let j = 0; j < catCustoms.length; j++) {
+                    const entry = catCustoms[j];
+                    const row = document.createElement('div');
+                    row.className = 'surface-picker-row';
+
+                    const pickBtn = document.createElement('button');
+                    pickBtn.type = 'button';
+                    pickBtn.className = 'surface-picker-item';
+                    const isMatch = activeType === 'created' && (
+                        (activeCustomId && entry.id === activeCustomId) ||
+                        (!activeCustomId && mgr?.customSurfaceName === entry.name)
+                    );
+                    if (isMatch) pickBtn.classList.add('is-active');
+                    const nameSpan = document.createElement('span');
+                    nameSpan.innerText = entry.name || 'CUSTOM CANVAS';
+                    pickBtn.appendChild(nameSpan);
+                    pickBtn.onclick = () => {
+                        if (!app.engine?.surfaceManager) return;
+                        app.engine.surfaceManager.setCreatedSurface(entry);
+                        surfacePickerOpen = false;
+                        app.syncSurfaceUI();
+                        app.engine.refreshGrid();
+                        queueSurfaceSettingsSave();
+                    };
+
+                    const actWrap = document.createElement('div');
+                    actWrap.className = 'surface-custom-actions';
+
+                    const editBtn = document.createElement('button');
+                    editBtn.type = 'button';
+                    editBtn.className = 'surface-custom-mini-btn';
+                    editBtn.title = 'Edit in Surface Creator';
+                    editBtn.innerText = 'EDIT';
+                    editBtn.onclick = (ev) => {
+                        ev.stopPropagation();
+                        surfacePickerOpen = false;
+                        syncSurfaceGroupAccordion(activeCat);
+                        app.surfaceCreator?.open({ entry });
+                    };
+
+                    const delBtn = document.createElement('button');
+                    delBtn.type = 'button';
+                    delBtn.className = 'surface-custom-mini-btn';
+                    delBtn.title = 'Delete Created Surface';
+                    delBtn.innerText = '×';
+                    delBtn.onclick = async (ev) => {
+                        ev.stopPropagation();
+                        app.customSurfaces = (app.customSurfaces || []).filter((x) => x && x.id !== entry.id);
+                        if (app.storage?.saveGlobalSetting) {
+                            await app.storage.saveGlobalSetting(CUSTOM_SURFACES_STORAGE_KEY, app.customSurfaces);
+                        }
+                        renderSurfacePickerMenus();
+                    };
+
+                    actWrap.appendChild(editBtn);
+                    actWrap.appendChild(delBtn);
+                    row.appendChild(pickBtn);
+                    row.appendChild(actWrap);
+                    menu.appendChild(row);
+                }
+            }
+        }
+        syncSurfaceGroupAccordion(activeCat);
+    };
+
+    if (!Array.isArray(app.customSurfaces)) app.customSurfaces = [];
+    app.surfaceCreator = new SurfaceCreatorController(app, {
+        onSurfaceApplied: () => {
+            app.syncSurfaceUI();
+            app.engine.refreshGrid();
+            queueSurfaceSettingsSave();
+        },
+        onLibraryChanged: () => {
+            renderSurfacePickerMenus();
+        }
+    });
+
+    if (app.storage?.loadGlobalSetting) {
+        app.storage.loadGlobalSetting(CUSTOM_SURFACES_STORAGE_KEY).then((savedList) => {
+            if (Array.isArray(savedList)) {
+                app.customSurfaces = savedList;
+                renderSurfacePickerMenus();
+            }
+        }).catch(() => {});
+    }
+
+    if (surfacePickerBtn) {
+        surfacePickerBtn.onclick = (e) => {
+            e.stopPropagation();
+            surfacePickerOpen = !surfacePickerOpen;
+            if (surfacePickerOpen) {
+                const mgr = app.engine?.surfaceManager;
+                const cat = getPresetCategory(mgr?.type, mgr?.customSurfaceCategory);
+                if (expandedSurfaceGroups[cat] !== undefined) {
+                    expandedSurfaceGroups[cat] = true;
+                }
+            }
+            renderSurfacePickerMenus();
+        };
+    }
+
+    for (let i = 0; i < surfaceGroupButtons.length; i++) {
+        const btn = surfaceGroupButtons[i];
+        btn.onclick = (e) => {
+            e.stopPropagation();
+            const grp = btn.dataset.surfaceGroupBtn;
+            if (!grp) return;
+            expandedSurfaceGroups[grp] = !expandedSurfaceGroups[grp];
+            syncSurfaceGroupAccordion(getPresetCategory(app.engine?.surfaceManager?.type, app.engine?.surfaceManager?.customSurfaceCategory));
+        };
+    }
+
+    if (surfaceFlatBtn) {
+        surfaceFlatBtn.onclick = () => {
+            if (!app.engine?.surfaceManager) return;
+            app.engine.surfaceManager.applyPresetDefaults('none');
+            surfacePickerOpen = false;
+            app.syncSurfaceUI();
+            app.engine.refreshGrid();
+            queueSurfaceSettingsSave();
+        };
+    }
+
+    if (surfaceCustomActiveBtn) {
+        surfaceCustomActiveBtn.onclick = () => {
+            const mgr = app.engine?.surfaceManager;
+            if (!mgr) return;
+            if (!mgr._customImage && !mgr.customDataUrl) {
+                surfaceFileInput?.click();
+            } else {
+                mgr.applyPresetDefaults('custom');
+                surfacePickerOpen = false;
+                app.syncSurfaceUI();
+                app.engine.refreshGrid();
+                queueSurfaceSettingsSave();
+            }
+        };
+    }
+
+    if (surfaceMenuUploadBtn) {
+        surfaceMenuUploadBtn.onclick = () => {
+            closeSurfacePicker();
+            if (surfaceFileInput) {
+                surfaceFileInput.value = '';
+                surfaceFileInput.click();
+            }
+        };
+    }
+
+    const openNewCreator = () => {
+        closeSurfacePicker();
+        app.surfaceCreator?.open({ forceNew: true });
+    };
+
+    const editCurrentInCreator = () => {
+        closeSurfacePicker();
+        const mgr = app.engine?.surfaceManager;
+        if (mgr && mgr.type === 'created' && mgr.customSurfaceId && Array.isArray(app.customSurfaces)) {
+            const found = app.customSurfaces.find((x) => x && x.id === mgr.customSurfaceId);
+            if (found) {
+                app.surfaceCreator?.open({ entry: found });
+                return;
+            }
+        }
+        app.surfaceCreator?.open();
+    };
+
+    if (surfaceMenuCreateBtn) surfaceMenuCreateBtn.onclick = openNewCreator;
+    if (surfaceCreateTopBtn) surfaceCreateTopBtn.onclick = openNewCreator;
+    if (surfaceEditCreatorBtn) surfaceEditCreatorBtn.onclick = editCurrentInCreator;
+
+    document.addEventListener('pointerdown', (e) => {
+        if (!surfacePickerOpen || !surfacePickerDropdownEl) return;
+        if (e.target instanceof Element && surfacePickerDropdownEl.contains(e.target)) return;
+        closeSurfacePicker();
+    });
+
     app.syncSurfaceUI = () => {
         const mgr = app.engine?.surfaceManager;
         if (!mgr) return;
-        const pDef = SURFACE_PRESETS[mgr.type] || SURFACE_PRESETS.none;
+        const pDef = typeof mgr.getActivePreset === 'function'
+            ? mgr.getActivePreset()
+            : (SURFACE_PRESETS[mgr.type] || SURFACE_PRESETS.none);
 
-        if (surfaceTypeEl) surfaceTypeEl.value = mgr.type || 'none';
+        if (surfacePickerLabelEl) {
+            if (mgr.type === 'none') {
+                surfacePickerLabelEl.innerText = 'FLAT / OFF (100% DIRECT)';
+            } else if (mgr.type === 'custom') {
+                surfacePickerLabelEl.innerText = 'UPLOAD · CUSTOM IMAGE';
+            } else if (mgr.type === 'created') {
+                const catTag = (mgr.customSurfaceCategory || 'canvas').toUpperCase();
+                surfacePickerLabelEl.innerText = `${catTag} · ${mgr.customSurfaceName || 'CUSTOM CANVAS'}`;
+            } else {
+                const catTag = getPresetCategory(mgr.type).toUpperCase();
+                surfacePickerLabelEl.innerText = `${catTag} · ${pDef.label}`;
+            }
+        }
+        renderSurfacePickerMenus();
         if (surfaceBoxEl) surfaceBoxEl.classList.toggle('hidden', mgr.type === 'none');
+        if (surfaceEditCreatorBtn) {
+            const showCreatorBtn = mgr.type !== 'none' && mgr.type !== 'custom';
+            surfaceEditCreatorBtn.classList.toggle('hidden', !showCreatorBtn);
+            surfaceEditCreatorBtn.innerText = mgr.type === 'created' ? 'EDIT IN CREATOR' : 'CUSTOMIZE IN CREATOR';
+        }
         if (surfaceSeamlessEl) surfaceSeamlessEl.checked = !!mgr.seamless;
         if (surfaceInvertEl) surfaceInvertEl.checked = !!mgr.invertHeight;
 
@@ -857,21 +1151,6 @@ export function setupUI(app) {
             }
         }
     };
-
-    if (surfaceTypeEl) {
-        surfaceTypeEl.onchange = (e) => {
-            const mgr = app.engine?.surfaceManager;
-            if (!mgr) return;
-            const val = e.target.value;
-            if (val === 'custom' && !mgr._customImage && !mgr.customDataUrl) {
-                surfaceFileInput?.click();
-            }
-            mgr.applyPresetDefaults(val);
-            app.syncSurfaceUI();
-            app.engine.refreshGrid();
-            queueSurfaceSettingsSave();
-        };
-    }
 
     if (surfaceUploadBtn && surfaceFileInput) {
         surfaceUploadBtn.onclick = () => {
@@ -1534,6 +1813,7 @@ export function setupUI(app) {
     app._makeDraggable(document.getElementById('modal-new-project'), document.getElementById('handle-new-project'));
     app._makeDraggable(document.getElementById('modal-export'), document.getElementById('handle-export'));
     app._makeDraggable(document.getElementById('modal-ref-editor'), document.getElementById('handle-ref-editor'));
+    app._makeDraggable(document.getElementById('modal-surface-creator'), document.getElementById('handle-surface-creator'));
     const modalLayerColor = document.getElementById('modal-layer-color');
     const handleLayerColor = document.getElementById('handle-layer-color');
     if (modalLayerColor && handleLayerColor) {

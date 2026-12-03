@@ -708,33 +708,68 @@
                         <div class="settings-group" style="margin-bottom: 6px;">
                            <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px; margin-bottom: 4px;">
                               <label class="settings-label" style="margin: 0;">SURFACE TEXTURE (FLUID / AIR / SUMI)</label>
-                              <button id="btn-surface-upload" class="mini-btn" style="padding: 2px 6px; font-size: 9px; font-weight: 900;">UPLOAD IMG</button>
+                              <div style="display: flex; gap: 3px;">
+                                 <button id="btn-surface-create-top" class="mini-btn" style="padding: 2px 6px; font-size: 9px; font-weight: 900;">CREATE</button>
+                                 <button id="btn-surface-upload" class="mini-btn" style="padding: 2px 6px; font-size: 9px; font-weight: 900;">UPLOAD</button>
+                              </div>
                               <input type="file" id="input-surface-file" accept="image/*" style="display: none;">
                            </div>
-                           <select id="settings-surface-type" class="full-width" style="border: 2px solid #000; font-family: inherit; font-size: 10px; font-weight: 800; padding: 3px 4px;">
-                              <option value="none">FLAT / OFF (100% DIRECT)</option>
-                              <option value="raw_xuan">RAW XUAN (SHENG)</option>
-                              <option value="half_xuan">HALF-SIZED XUAN</option>
-                              <option value="sized_xuan">SIZED XUAN (SHU)</option>
-                              <option value="hemp">MULBERRY / HEMP (MA ZHI)</option>
-                              <option value="paper">COLD-PRESS PAPER</option>
-                              <option value="canvas">WOVEN LINEN CANVAS</option>
-                              <option value="wood">OAK WOOD GRAIN</option>
-                              <option value="stone">SLATE / STONE</option>
-                              <option value="cloth">TWILL CLOTH</option>
-                              <option value="ceramic">GLAZED CERAMIC</option>
-                              <option value="glass">SLICK GLASS</option>
-                              <option value="custom">CUSTOM UPLOADED IMAGE</option>
-                           </select>
+                           <div id="surface-picker-dropdown" class="surface-picker-dropdown">
+                              <button type="button" id="btn-surface-picker" class="surface-picker-toggle">
+                                 <span id="surface-picker-label">FLAT / OFF (100% DIRECT)</span>
+                                 <span id="surface-picker-arrow">▼</span>
+                              </button>
+                              <div id="surface-picker-menu" class="surface-picker-menu hidden">
+                                 <button type="button" class="surface-picker-item is-active" data-surface-action="preset" data-surface-id="none">
+                                    <span>FLAT / OFF (100% DIRECT)</span>
+                                 </button>
+
+                                 <div class="surface-picker-group" data-surface-group="paper">
+                                    <button type="button" class="surface-group-toggle" data-surface-group-btn="paper">
+                                       <span>PAPER</span>
+                                       <span class="surface-group-arrow">▶</span>
+                                    </button>
+                                    <div id="surface-group-menu-paper" class="surface-group-menu hidden"></div>
+                                 </div>
+
+                                 <div class="surface-picker-group" data-surface-group="canvas">
+                                    <button type="button" class="surface-group-toggle" data-surface-group-btn="canvas">
+                                       <span>CANVAS</span>
+                                       <span class="surface-group-arrow">▶</span>
+                                    </button>
+                                    <div id="surface-group-menu-canvas" class="surface-group-menu hidden"></div>
+                                 </div>
+
+                                 <div class="surface-picker-group" data-surface-group="other">
+                                    <button type="button" class="surface-group-toggle" data-surface-group-btn="other">
+                                       <span>OTHER</span>
+                                       <span class="surface-group-arrow">▶</span>
+                                    </button>
+                                    <div id="surface-group-menu-other" class="surface-group-menu hidden"></div>
+                                 </div>
+
+                                 <div class="surface-picker-divider"></div>
+                                 <button type="button" id="btn-surface-menu-custom-active" class="surface-picker-item hidden" data-surface-action="preset" data-surface-id="custom">
+                                    <span>CUSTOM UPLOADED IMAGE</span>
+                                 </button>
+                                 <button type="button" id="btn-surface-menu-upload" class="surface-picker-item surface-picker-action">
+                                    <span>UPLOAD IMAGE...</span>
+                                 </button>
+                                 <button type="button" id="btn-surface-menu-create" class="surface-picker-item surface-picker-create">
+                                    <span>+ CREATE CANVAS / SURFACE...</span>
+                                 </button>
+                              </div>
+                           </div>
                         </div>
                         <div id="surface-controls-box" class="settings-group hidden" style="border: 2px solid #000; padding: 8px; background: #f6f6f6; margin-top: 6px; margin-bottom: 0;">
                            <div style="display: flex; gap: 8px; align-items: flex-start; margin-bottom: 8px;">
                               <canvas id="surface-preview-canvas" width="96" height="96" style="width: 72px; height: 72px; border: 2px solid #000; background: #fff; flex-shrink: 0;"></canvas>
                               <div style="flex: 1; display: flex; flex-direction: column; gap: 4px; min-width: 0;">
-                                 <div style="display: flex; gap: 4px;">
+                                 <div style="display: flex; gap: 4px; flex-wrap: wrap;">
                                     <button id="btn-surface-preview-mode" class="mini-btn" style="flex: 1; font-size: 8px; padding: 3px 4px; font-weight: 900;">HEIGHTMAP</button>
                                     <button id="btn-surface-regen" class="mini-btn" style="font-size: 8px; padding: 3px 6px; font-weight: 900;">SEED</button>
                                  </div>
+                                 <button id="btn-surface-edit-creator" class="mini-btn hidden" style="width: 100%; font-size: 8px; padding: 3px 4px; font-weight: 900;">EDIT IN CREATOR</button>
                                  <span id="surface-gen-info" style="font-size: 8px; font-weight: 800; color: #333; line-height: 1.25;">READY</span>
                                  <span id="surface-preset-hint" style="font-size: 8px; color: #555; line-height: 1.2;"></span>
                               </div>
@@ -1927,6 +1962,268 @@
                 <div style="display: flex; flex-direction: column; gap: 6px; margin-top: 12px; border-top: 2px solid black; padding-top: 12px;">
                     <button id="btn-ref-editor-apply" class="brutal-btn full-width" style="background: black; color: white; padding: 10px; font-weight: 900; letter-spacing: 0.5px; font-size: 10px;">BAKE & APPLY CHANGES</button>
                     <button id="btn-ref-editor-cancel" class="brutal-btn full-width" style="background: white; color: black; padding: 8px; font-size: 9px;">CANCEL</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- PROCEDURAL CANVAS / SURFACE CREATOR MODAL -->
+    <div id="modal-surface-creator" class="ui-panel hidden" style="width: 90vw; max-width: 980px; height: 88vh; max-height: 700px; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 10006; box-shadow: 12px 12px 0 0 #000; overflow: hidden; display: flex; flex-direction: column;">
+        <div id="handle-surface-creator" class="panel-handle" style="display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: black; color: white;">
+            <span class="panel-title" style="font-weight: 950; letter-spacing: 1px; font-size: 11px;">CANVAS / SURFACE CREATOR</span>
+            <button id="btn-close-surface-creator" class="mini-btn" style="background: white; border: 1px solid black; font-weight: 950; font-size: 10px; padding: 2px 6px; cursor: pointer;">X</button>
+        </div>
+        <div class="panel-content" style="display: flex; flex: 1; height: calc(100% - 28px); min-height: 0; box-sizing: border-box; overflow: hidden; background: #e5e5e5; padding: 0;">
+
+            <!-- Left half: Interactive Tile Stage -->
+            <div class="sc-workspace-col">
+                <div class="sc-stage-toolbar">
+                    <div class="sc-view-group">
+                        <button type="button" class="sc-view-btn is-active" data-sc-view="albedo">ALBEDO</button>
+                        <button type="button" class="sc-view-btn" data-sc-view="height">HEIGHTMAP</button>
+                        <button type="button" class="sc-view-btn" data-sc-view="normal">NORMAL</button>
+                        <button type="button" class="sc-view-btn" data-sc-view="pores">FIBERS / PORES</button>
+                    </div>
+                    <div class="sc-stage-actions">
+                        <button type="button" id="btn-sc-tile-toggle" class="sc-view-btn" title="Toggle 1x Tile vs 2x2 Seamless Check">2X2 TILE: OFF</button>
+                        <button type="button" id="btn-sc-reseed" class="sc-view-btn">RESEED</button>
+                    </div>
+                </div>
+                <div class="sc-canvas-wrap">
+                    <canvas id="sc-preview-canvas" width="512" height="512"></canvas>
+                </div>
+                <div class="sc-stage-footer">
+                    <span id="sc-stage-meta">512X512 · TOROIDAL TILE · SEED #2049</span>
+                    <span id="sc-stage-timing">READY</span>
+                </div>
+            </div>
+
+            <!-- Right half: Procedural 4-Layer Controls -->
+            <div class="sc-controls-col">
+                <div class="sc-header-meta">
+                    <div class="settings-group" style="margin-bottom: 6px;">
+                        <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">START FROM TEMPLATE</label>
+                        <select id="sc-template-select" class="full-width sc-select">
+                            <option value="cotton_duck">COTTON DUCK 8OZ (PLAIN)</option>
+                            <option value="primed_gesso">HEAVY GESSO 14OZ</option>
+                            <option value="slub_linen">SLUBBED BELGIAN LINEN</option>
+                            <option value="basket_panama">PANAMA BASKET 2X2</option>
+                            <option value="burlap">COARSE BURLAP / JUTE</option>
+                            <option value="weathered_canvas">DISTRESSED GESSO</option>
+                            <option value="twill_custom">HEAVY TWILL 2/2</option>
+                            <option value="felt_paper_custom">PRESSED FELT PAPER</option>
+                        </select>
+                    </div>
+                    <div style="display: flex; gap: 6px; margin-bottom: 8px;">
+                        <div style="flex: 1; min-width: 0;">
+                            <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">SURFACE NAME</label>
+                            <input type="text" id="sc-name-input" maxlength="32" value="CUSTOM CANVAS" class="sc-text-input">
+                        </div>
+                        <div style="width: 102px;">
+                            <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">CATEGORY</label>
+                            <select id="sc-category-select" class="full-width sc-select">
+                                <option value="canvas">CANVAS</option>
+                                <option value="paper">PAPER</option>
+                                <option value="other">OTHER</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Brutalist Tabs -->
+                <div class="ref-editor-tabs" style="display: flex; border: 2px solid black; margin-bottom: 10px; background: black; gap: 1px; flex-shrink: 0;">
+                    <button type="button" id="sc-btn-tab-weave" class="brutal-btn sc-tab-btn is-active" data-sc-tab="weave">WEAVE</button>
+                    <button type="button" id="sc-btn-tab-flaws" class="brutal-btn sc-tab-btn" data-sc-tab="flaws">FLAWS &amp; FIBERS</button>
+                    <button type="button" id="sc-btn-tab-gesso" class="brutal-btn sc-tab-btn" data-sc-tab="gesso">GESSO &amp; PHYSICS</button>
+                </div>
+
+                <div class="sc-tabs-scroll">
+                    <!-- TAB 1: WEAVE ARCHITECTURE -->
+                    <div id="sc-tab-weave" class="sc-tab-pane">
+                        <div class="settings-group" style="margin-bottom: 8px;">
+                            <label class="settings-label" style="font-size: 8px; margin-bottom: 2px;">WEAVE PATTERN</label>
+                            <select id="sc-weave-type" class="full-width sc-select">
+                                <option value="plain">PLAIN WEAVE 1X1 (COTTON DUCK)</option>
+                                <option value="linen_slub">SLUBBED LINEN (FLAX 1X1)</option>
+                                <option value="twill">DIAGONAL TWILL 2/2</option>
+                                <option value="twill_31">HEAVY TWILL 3/1</option>
+                                <option value="basket">PANAMA BASKET 2X2</option>
+                                <option value="burlap">OPEN JUTE / BURLAP WEAVE</option>
+                                <option value="primed_gesso">BEADED GESSO WEAVE</option>
+                                <option value="weathered">DISTRESSED WORN WEAVE</option>
+                                <option value="felt_paper">PRESSED FELT / PAPER MOLD</option>
+                            </select>
+                        </div>
+
+                        <div class="settings-row" style="margin: 0 0 8px 0;">
+                            <label class="settings-label" style="font-size: 8px;">LOCK WARP = WEFT COUNT</label>
+                            <div class="checkbox-wrapper">
+                                <input type="checkbox" id="sc-lock-freq" checked class="settings-input-check">
+                                <span class="checkbox-custom"></span>
+                            </div>
+                        </div>
+
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>WARP THREADS / TILE</label><span id="sc-val-warpFreq">30</span></div>
+                            <input type="range" id="sc-warpFreq" min="8" max="72" step="2" value="30" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>WEFT THREADS / TILE</label><span id="sc-val-weftFreq">30</span></div>
+                            <input type="range" id="sc-weftFreq" min="8" max="72" step="2" value="30" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>THREAD WIDTH (GAP OPENNESS)</label><span id="sc-val-threadWidth">78%</span></div>
+                            <input type="range" id="sc-threadWidth" min="20" max="105" value="78" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>CYLINDER PROFILE (CROWN)</label><span id="sc-val-threadProfile">0.58</span></div>
+                            <input type="range" id="sc-threadProfile" min="25" max="140" value="58" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>OVER-UNDER INTERLOCK DEPTH</label><span id="sc-val-overUnderDepth">58%</span></div>
+                            <input type="range" id="sc-overUnderDepth" min="0" max="100" value="58" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>WARP vs WEFT HEIGHT BIAS</label><span id="sc-val-warpWeftBias">+4%</span></div>
+                            <input type="range" id="sc-warpWeftBias" min="-50" max="50" value="4" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>TWISTED YARN PLY</label><span id="sc-val-twistPly">28%</span></div>
+                            <input type="range" id="sc-twistPly" min="0" max="100" value="28" class="minimal-range">
+                        </div>
+                    </div>
+
+                    <!-- TAB 2: ORGANIC VARIATION, LOOM MISTAKES & FIBERS -->
+                    <div id="sc-tab-flaws" class="sc-tab-pane hidden">
+                        <div class="sc-section-title">ORGANIC IRREGULARITY &amp; SLUBS</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>TENSION WOBBLE (WARP)</label><span id="sc-val-wobbleAmp">22%</span></div>
+                            <input type="range" id="sc-wobbleAmp" min="0" max="100" value="22" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>WARP LENGTHWISE SLUBS</label><span id="sc-val-slubWarp">26%</span></div>
+                            <input type="range" id="sc-slubWarp" min="0" max="100" value="26" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>WEFT LENGTHWISE SLUBS</label><span id="sc-val-slubWeft">18%</span></div>
+                            <input type="range" id="sc-slubWeft" min="0" max="100" value="18" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>REED SPACING JITTER</label><span id="sc-val-spacingJitter">16%</span></div>
+                            <input type="range" id="sc-spacingJitter" min="0" max="100" value="16" class="minimal-range">
+                        </div>
+
+                        <div class="sc-section-title">WEAVE MISTAKES &amp; LOOM FLAWS</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>SKIPPED / DOUBLE THREADS</label><span id="sc-val-skipFlaws">1</span></div>
+                            <input type="range" id="sc-skipFlaws" min="0" max="10" step="1" value="1" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>SNAGGED / PULLED YARN</label><span id="sc-val-snagThreads">1</span></div>
+                            <input type="range" id="sc-snagThreads" min="0" max="8" step="1" value="1" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>LOOM REED SEAM MARK</label><span id="sc-val-loomSeam">12%</span></div>
+                            <input type="range" id="sc-loomSeam" min="0" max="100" value="12" class="minimal-range">
+                        </div>
+
+                        <div class="sc-section-title">MICRO-FIBERS &amp; CHAFF</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>THREAD NAP / FUZZ HALO</label><span id="sc-val-napFuzz">28%</span></div>
+                            <input type="range" id="sc-napFuzz" min="0" max="100" value="28" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>STRAY MICRO-FIBERS</label><span id="sc-val-strayFibers">26%</span></div>
+                            <input type="range" id="sc-strayFibers" min="0" max="100" value="26" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>FLAX CHAFF / SEED FLECKS</label><span id="sc-val-chaffFlecks">18%</span></div>
+                            <input type="range" id="sc-chaffFlecks" min="0" max="100" value="18" class="minimal-range">
+                        </div>
+                    </div>
+
+                    <!-- TAB 3: GESSO, SHADING & BRUSH PHYSICS -->
+                    <div id="sc-tab-gesso" class="sc-tab-pane hidden">
+                        <div class="sc-section-title">GESSO PRIMER &amp; RELIEF</div>
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px;">
+                            <label class="settings-label" style="font-size: 8px; margin: 0;">FABRIC / GESSO COLOR</label>
+                            <input type="color" id="sc-baseColor" value="#efe9dc" style="width: 48px; height: 22px; border: 2px solid #000; padding: 0; background: #fff; cursor: pointer;">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>GESSO VALLEY FILL</label><span id="sc-val-gessoFill">24%</span></div>
+                            <input type="range" id="sc-gessoFill" min="0" max="100" value="24" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>DISTRESSED / UNEVEN WEAR</label><span id="sc-val-gessoUneven">8%</span></div>
+                            <input type="range" id="sc-gessoUneven" min="0" max="100" value="8" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>VALLEY CAVITY CONTRAST</label><span id="sc-val-valleyDepth">52%</span></div>
+                            <input type="range" id="sc-valleyDepth" min="10" max="100" value="52" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>PRIMER TOOTH / STIPPLE</label><span id="sc-val-toothGrain">28%</span></div>
+                            <input type="range" id="sc-toothGrain" min="0" max="100" value="28" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>YARN TONE VARIATION</label><span id="sc-val-colorVar">28%</span></div>
+                            <input type="range" id="sc-colorVar" min="0" max="100" value="28" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>NORMAL SLOPE RELIEF</label><span id="sc-val-reliefGain">1.05</span></div>
+                            <input type="range" id="sc-reliefGain" min="25" max="200" value="105" class="minimal-range">
+                        </div>
+                        <div class="settings-row" style="margin: 4px 0 10px 0;">
+                            <label class="settings-label" style="font-size: 8px;">INVERT HEIGHTMAP</label>
+                            <div class="checkbox-wrapper">
+                                <input type="checkbox" id="sc-invertHeight" class="settings-input-check">
+                                <span class="checkbox-custom"></span>
+                            </div>
+                        </div>
+
+                        <div class="sc-section-title">BRUSH &amp; FLUID PHYSICS DEFAULTS</div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>DEFAULT TILE SCALE</label><span id="sc-val-scale">240px</span></div>
+                            <input type="range" id="sc-scale" min="64" max="800" step="8" value="240" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>SLIP / GRIP</label><span id="sc-val-slip">28%</span></div>
+                            <input type="range" id="sc-slip" min="0" max="100" value="28" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>VALLEY RELIEF RESIST</label><span id="sc-val-relief">68%</span></div>
+                            <input type="range" id="sc-relief" min="0" max="100" value="68" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>GRAIN CHANNELING</label><span id="sc-val-channel">44%</span></div>
+                            <input type="range" id="sc-channel" min="0" max="100" value="44" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>ABSORBENCY (WET SEEP)</label><span id="sc-val-absorb">52%</span></div>
+                            <input type="range" id="sc-absorb" min="0" max="100" value="52" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>ALUM / GESSO SIZING</label><span id="sc-val-sizing">58%</span></div>
+                            <input type="range" id="sc-sizing" min="0" max="100" value="58" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>SECTOR BIOME BREAKUP</label><span id="sc-val-biomeMix">34%</span></div>
+                            <input type="range" id="sc-biomeMix" min="0" max="100" value="34" class="minimal-range">
+                        </div>
+                        <div class="sc-slider-row">
+                            <div class="sc-slider-head"><label>BG VISIBILITY</label><span id="sc-val-bgOpacity">70%</span></div>
+                            <input type="range" id="sc-bgOpacity" min="0" max="100" value="70" class="minimal-range">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Sticky Footer Actions -->
+                <div class="sc-footer-actions">
+                    <button type="button" id="btn-sc-bake-save" class="brutal-btn full-width" style="background: black; color: white; padding: 10px; font-weight: 900; letter-spacing: 0.5px; font-size: 10px;">BAKE &amp; SAVE TO SURFACES</button>
+                    <div style="display: flex; gap: 6px;">
+                        <button type="button" id="btn-sc-apply-only" class="brutal-btn" style="flex: 1; background: white; color: black; padding: 7px; font-size: 9px; font-weight: 800;">APPLY ONLY</button>
+                        <button type="button" id="btn-sc-cancel" class="brutal-btn" style="flex: 1; background: white; color: black; padding: 7px; font-size: 9px;">CANCEL</button>
+                    </div>
                 </div>
             </div>
         </div>

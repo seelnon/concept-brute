@@ -359,6 +359,138 @@ void main() {
 }
 `;
 
+const BRUSH_CURSOR_VS = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_unitPos;
+
+uniform vec2 u_viewport;
+uniform vec4 u_cursorRect;   // [leftCss, topCss, widthCss, heightCss]
+uniform vec2 u_cursorCenter; // [mxCss, myCss]
+
+out vec2 v_localPos;
+
+void main() {
+    vec2 screenPos = u_cursorRect.xy + a_unitPos * u_cursorRect.zw;
+    v_localPos = screenPos - u_cursorCenter;
+    vec2 clipPos = vec2(
+        (screenPos.x / u_viewport.x) * 2.0 - 1.0,
+        1.0 - (screenPos.y / u_viewport.y) * 2.0
+    );
+    gl_Position = vec4(clipPos, 0.0, 1.0);
+}
+`;
+
+const BRUSH_CURSOR_FS = `#version 300 es
+precision highp float;
+
+in vec2 v_localPos;
+
+uniform int u_mode;         // 0 = tip texture, 1 = procedural shape (ellipse/rect)
+uniform vec2 u_size;        // [wCss, hCss]
+uniform float u_cosA;       // cos(angle)
+uniform float u_sinA;       // sin(angle)
+uniform float u_mirrored;   // 0.0 or 1.0
+
+uniform sampler2D u_tex;
+uniform int u_precolored;   // 1 = precolored contour canvas, 0 = tint via tex.a
+uniform vec4 u_tintColor;   // straight rgba
+
+uniform int u_isRect;       // 0 = ellipse/circle, 1 = rect/square
+uniform int u_isDashed;     // 0 = solid border, 1 = dashed border
+uniform vec4 u_fillColor;   // straight rgba
+uniform vec4 u_borderColor; // straight rgba
+uniform float u_borderWidth;
+
+out vec4 outColor;
+
+void main() {
+    vec2 p = vec2(
+        v_localPos.x * u_cosA + v_localPos.y * u_sinA,
+        -v_localPos.x * u_sinA + v_localPos.y * u_cosA
+    );
+    if (u_mirrored > 0.5) {
+        p.x = -p.x;
+    }
+
+    if (u_mode == 0) {
+        vec2 uv = p / max(vec2(1.0), u_size) + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            discard;
+        }
+        vec4 texel = texture(u_tex, uv);
+        if (u_precolored == 1) {
+            if (texel.a <= 0.002) discard;
+            outColor = texel;
+        } else {
+            float a = texel.a * u_tintColor.a;
+            if (a <= 0.002) discard;
+            outColor = vec4(u_tintColor.rgb * a, a);
+        }
+        return;
+    }
+
+    vec2 halfSz = max(vec2(0.75), u_size * 0.5);
+    float sd;
+    float dStroke;
+
+    if (u_isRect == 1) {
+        vec2 q = abs(p) - halfSz;
+        sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+        if (u_isDashed == 1) {
+            float w = halfSz.x * 2.0;
+            float h = halfSz.y * 2.0;
+            float perim = 2.0 * (w + h);
+            float dashCount = max(4.0, floor(perim / 10.0));
+            float period = perim / dashCount;
+            float arc;
+            if (abs(p.y) * halfSz.x >= abs(p.x) * halfSz.y) {
+                arc = (p.y < 0.0) ? (p.x + halfSz.x) : (w + h + (halfSz.x - p.x));
+            } else {
+                arc = (p.x >= 0.0) ? (w + (p.y + halfSz.y)) : (2.0 * w + h + (halfSz.y - p.y));
+            }
+            float sArc = fract(arc / period) * period;
+            float dArc = abs(sArc - period * 0.5) - period * 0.27;
+            dStroke = length(vec2(max(0.0, dArc), abs(sd)));
+        } else {
+            dStroke = abs(sd);
+        }
+    } else {
+        vec2 ap = abs(p) / halfSz;
+        float lenAp = length(ap);
+        if (lenAp < 0.0001) {
+            sd = -min(halfSz.x, halfSz.y);
+        } else {
+            float gradLen = length(ap / halfSz);
+            sd = ((lenAp - 1.0) * lenAp) / max(1e-5, gradLen);
+        }
+        if (u_isDashed == 1) {
+            float circum = 3.14159265 * (halfSz.x + halfSz.y);
+            float dashCount = max(8.0, floor(circum / 9.5));
+            float period = circum / dashCount;
+            float ang = atan(p.y / halfSz.y, p.x / halfSz.x) + 3.14159265;
+            float sArc = fract((ang / 6.2831853) * dashCount) * period;
+            float dArc = abs(sArc - period * 0.5) - period * 0.27;
+            dStroke = length(vec2(max(0.0, dArc), abs(sd)));
+        } else {
+            dStroke = abs(sd);
+        }
+    }
+
+    float fillMask = (u_fillColor.a > 0.001) ? (1.0 - smoothstep(-0.5, 0.5, sd)) : 0.0;
+    float halfBW = max(0.45, u_borderWidth * 0.5);
+    float borderMask = (u_borderColor.a > 0.001) ? (1.0 - smoothstep(halfBW - 0.5, halfBW + 0.5, dStroke)) : 0.0;
+
+    vec4 fillPremul = vec4(u_fillColor.rgb * u_fillColor.a, u_fillColor.a) * fillMask;
+    vec4 borderPremul = vec4(u_borderColor.rgb * u_borderColor.a, u_borderColor.a) * borderMask;
+    vec4 combined = borderPremul + fillPremul * (1.0 - borderPremul.a);
+    if (combined.a <= 0.002) {
+        discard;
+    }
+    outColor = combined;
+}
+`;
+
 function parseHexColor(hex) {
   if (!hex || typeof hex !== 'string') return [1, 1, 1];
   const s = hex.trim();
@@ -425,6 +557,10 @@ export class GPURenderer {
     this.ccPreviewPaused = false;
     this.ccPreviewLayer = -1;
     this.ccLutSize = 21;
+    this._brushCursorTipTex = null;
+    this._brushCursorTipKey = '';
+    this._brushCursorTipCanvas = null;
+    this._brushCursorTipValid = false;
 
     this.canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
@@ -443,9 +579,17 @@ export class GPURenderer {
         this.fluidSolver.ready = false;
       }
       if (this.oilSolver) {
-        this.oilSolver.active = false;
-        this.oilSolver.ready = false;
+        if (this.oilSolver.onContextLost) {
+          this.oilSolver.onContextLost();
+        } else {
+          this.oilSolver.active = false;
+          this.oilSolver.ready = false;
+        }
       }
+      this._brushCursorTipTex = null;
+      this._brushCursorTipKey = '';
+      this._brushCursorTipCanvas = null;
+      this._brushCursorTipValid = false;
       if (this.airSolver) {
         this.airSolver.active = false;
         this.airSolver.ready = false;
@@ -519,6 +663,10 @@ export class GPURenderer {
     this.ccPreviewPaused = false;
     this.ccPreviewLayer = -1;
     this.ccLutSize = 21;
+    this._brushCursorTipTex = null;
+    this._brushCursorTipKey = '';
+    this._brushCursorTipCanvas = null;
+    this._brushCursorTipValid = false;
     this.airSolver = null;
     this.airOverlay = null;
     this.fluidSolver = null;
@@ -678,6 +826,28 @@ export class GPURenderer {
       };
     }
 
+    this.brushCursorProgram = this._createProgram(BRUSH_CURSOR_VS, BRUSH_CURSOR_FS);
+    if (this.brushCursorProgram) {
+      this.brushCursorLocs = {
+        u_viewport: gl.getUniformLocation(this.brushCursorProgram, 'u_viewport'),
+        u_cursorRect: gl.getUniformLocation(this.brushCursorProgram, 'u_cursorRect'),
+        u_cursorCenter: gl.getUniformLocation(this.brushCursorProgram, 'u_cursorCenter'),
+        u_mode: gl.getUniformLocation(this.brushCursorProgram, 'u_mode'),
+        u_size: gl.getUniformLocation(this.brushCursorProgram, 'u_size'),
+        u_cosA: gl.getUniformLocation(this.brushCursorProgram, 'u_cosA'),
+        u_sinA: gl.getUniformLocation(this.brushCursorProgram, 'u_sinA'),
+        u_mirrored: gl.getUniformLocation(this.brushCursorProgram, 'u_mirrored'),
+        u_tex: gl.getUniformLocation(this.brushCursorProgram, 'u_tex'),
+        u_precolored: gl.getUniformLocation(this.brushCursorProgram, 'u_precolored'),
+        u_tintColor: gl.getUniformLocation(this.brushCursorProgram, 'u_tintColor'),
+        u_isRect: gl.getUniformLocation(this.brushCursorProgram, 'u_isRect'),
+        u_isDashed: gl.getUniformLocation(this.brushCursorProgram, 'u_isDashed'),
+        u_fillColor: gl.getUniformLocation(this.brushCursorProgram, 'u_fillColor'),
+        u_borderColor: gl.getUniformLocation(this.brushCursorProgram, 'u_borderColor'),
+        u_borderWidth: gl.getUniformLocation(this.brushCursorProgram, 'u_borderWidth')
+      };
+    }
+
     // Unit quad VAO [0,0] -> [1,1]
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
@@ -732,8 +902,22 @@ export class GPURenderer {
     return tex;
   }
 
+  _isValidTexSource(sourceCanvasOrImg) {
+    if (!sourceCanvasOrImg) return false;
+    if (typeof HTMLImageElement !== 'undefined' && sourceCanvasOrImg instanceof HTMLImageElement) {
+      return !!(sourceCanvasOrImg.complete && sourceCanvasOrImg.naturalWidth > 0 && sourceCanvasOrImg.naturalHeight > 0);
+    }
+    const w = sourceCanvasOrImg.width | 0;
+    const h = sourceCanvasOrImg.height | 0;
+    return w > 0 && h > 0;
+  }
+
   _createOrUpdateTexture(existingTex, sourceCanvasOrImg, useLinear = true) {
+    if (!this._isValidTexSource(sourceCanvasOrImg)) {
+      return existingTex || null;
+    }
     const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
     let tex = existingTex;
     if (!tex) {
       tex = gl.createTexture();
@@ -745,6 +929,7 @@ export class GPURenderer {
     } else {
       gl.bindTexture(gl.TEXTURE_2D, tex);
     }
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvasOrImg);
@@ -1086,6 +1271,15 @@ export class GPURenderer {
       this._workSelMask = null;
       this._workSelMaskSize = 0;
     }
+    if (aggressive && this._brushCursorTipTex) {
+      gl.deleteTexture(this._brushCursorTipTex);
+      this._brushCursorTipTex = null;
+      this._brushCursorTipKey = '';
+      this._brushCursorTipCanvas = null;
+      this._brushCursorTipValid = false;
+    } else if (!this.engine?._gpuBrushCursor?.tipCanvas) {
+      this._brushCursorTipCanvas = null;
+    }
     const opts = { aggressive };
     this.airSolver?.trimPooledResources?.(opts);
     this.fluidSolver?.trimPooledResources?.(opts);
@@ -1130,6 +1324,18 @@ export class GPURenderer {
     if (this.ccLutTex) {
       this.gl.deleteTexture(this.ccLutTex);
       this.ccLutTex = null;
+    }
+    if (this._brushCursorTipTex) {
+      this.gl.deleteTexture(this._brushCursorTipTex);
+      this._brushCursorTipTex = null;
+      this._brushCursorTipKey = '';
+      this._brushCursorTipCanvas = null;
+      this._brushCursorTipValid = false;
+    }
+    if (this.brushCursorProgram) {
+      this.gl.deleteProgram(this.brushCursorProgram);
+      this.brushCursorProgram = null;
+      this.brushCursorLocs = null;
     }
     if (this._clearFbo) {
       this.gl.deleteFramebuffer(this._clearFbo);
@@ -1721,6 +1927,84 @@ export class GPURenderer {
       gl.uniform1f(this.liquifyCursorLocs.u_cursorRadius, outerR);
       gl.uniform1f(this.liquifyCursorLocs.u_falloff, lc.falloff !== undefined ? lc.falloff : 0.5);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+
+    // 7. Zero-DOM GPU brush cursor preview (eliminates 240Hz DOM layer compositing lag)
+    const bc = engine._gpuBrushCursor;
+    if (
+      this.brushCursorProgram &&
+      bc &&
+      bc.visible &&
+      !engine.isExportMode &&
+      !engine.floatingSelection
+    ) {
+      if (bc.mode === 0 && (!bc.tipCanvas || !this._isValidTexSource(bc.tipCanvas))) {
+        engine._rebuildGpuBrushCursorTip?.();
+      }
+      const hasReadyTipSource = (bc.mode === 0 && this._isValidTexSource(bc.tipCanvas));
+      if (bc.mode !== 0 || hasReadyTipSource) {
+        const cw = Math.max(1.0, bc.w || 1.0);
+        const ch = Math.max(1.0, bc.h || 1.0);
+        const bw = bc.mode === 1 ? (bc.borderWidth || 1.0) : 0.0;
+        const halfDiag = Math.hypot(cw, ch) * 0.5 + bw + 3.0;
+        const ang = bc.angle || 0.0;
+
+        gl.enable(gl.BLEND);
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.useProgram(this.brushCursorProgram);
+        gl.uniform2f(this.brushCursorLocs.u_viewport, viewW, viewH);
+        gl.uniform4f(
+          this.brushCursorLocs.u_cursorRect,
+          bc.mx - halfDiag,
+          bc.my - halfDiag,
+          halfDiag * 2.0,
+          halfDiag * 2.0
+        );
+        gl.uniform2f(this.brushCursorLocs.u_cursorCenter, bc.mx, bc.my);
+        gl.uniform1i(this.brushCursorLocs.u_mode, bc.mode);
+        gl.uniform2f(this.brushCursorLocs.u_size, cw, ch);
+        gl.uniform1f(this.brushCursorLocs.u_cosA, Math.cos(ang));
+        gl.uniform1f(this.brushCursorLocs.u_sinA, Math.sin(ang));
+        gl.uniform1f(this.brushCursorLocs.u_mirrored, bc.mirrored ? 1.0 : 0.0);
+
+        if (bc.mode === 0) {
+          if (
+            !this._brushCursorTipTex ||
+            !this._brushCursorTipValid ||
+            this._brushCursorTipKey !== bc.tipKey ||
+            this._brushCursorTipCanvas !== bc.tipCanvas
+          ) {
+            const uploaded = this._createOrUpdateTexture(this._brushCursorTipTex, bc.tipCanvas, true);
+            if (uploaded) {
+              this._brushCursorTipTex = uploaded;
+              this._brushCursorTipKey = bc.tipKey || '';
+              this._brushCursorTipCanvas = bc.tipCanvas;
+              this._brushCursorTipValid = true;
+            } else {
+              this._brushCursorTipValid = false;
+            }
+          }
+          if (this._brushCursorTipTex && this._brushCursorTipValid) {
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this._brushCursorTipTex);
+            gl.uniform1i(this.brushCursorLocs.u_tex, 0);
+            gl.uniform1i(this.brushCursorLocs.u_precolored, bc.precolored ? 1 : 0);
+            const tr = bc.tintRgba || [1, 1, 1, 1];
+            gl.uniform4f(this.brushCursorLocs.u_tintColor, tr[0], tr[1], tr[2], tr[3]);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+          }
+        } else if (bc.mode === 1) {
+          gl.uniform1i(this.brushCursorLocs.u_isRect, bc.isRect ? 1 : 0);
+          gl.uniform1i(this.brushCursorLocs.u_isDashed, bc.isDashed ? 1 : 0);
+          const fc = bc.fillRgba || [0, 0, 0, 0];
+          const sc = bc.borderRgba || [0, 0, 0, 0.4];
+          gl.uniform4f(this.brushCursorLocs.u_fillColor, fc[0], fc[1], fc[2], fc[3]);
+          gl.uniform4f(this.brushCursorLocs.u_borderColor, sc[0], sc[1], sc[2], sc[3]);
+          gl.uniform1f(this.brushCursorLocs.u_borderWidth, bw);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        }
+      }
     }
 
     gl.bindVertexArray(null);
