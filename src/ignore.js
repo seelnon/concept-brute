@@ -16,16 +16,35 @@ export function setupIgnoreSystem(engine) {
         return false;
     };
 
-    const isEditingText = () => isTextInputEl(document.activeElement);
+    const isInteractiveFormEl = (el) => {
+        if (!el || !(el instanceof Element)) return false;
+        const tag = el.tagName;
+        if (tag === 'SELECT' || tag === 'OPTION' || tag === 'TEXTAREA') return true;
+        if (tag === 'INPUT') {
+            const type = (el.type || 'text').toLowerCase();
+            return !['button', 'submit', 'reset', 'image'].includes(type);
+        }
+        return !!el.isContentEditable;
+    };
+
+    const isEditingText = () => {
+        const active = document.activeElement;
+        if (!isTextInputEl(active)) return false;
+        if (active.closest('.hidden') || (active.offsetParent === null && getComputedStyle(active).position !== 'fixed')) {
+            return false;
+        }
+        return true;
+    };
 
     const clearRogueSelection = () => {
         const sel = window.getSelection?.();
-        if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+        if (!sel || sel.rangeCount === 0) return;
         const active = document.activeElement;
         if (!isTextInputEl(active)) {
             sel.removeAllRanges();
             return;
         }
+        if (sel.isCollapsed) return;
         if (active.isContentEditable) {
             if (!active.contains(sel.anchorNode) || !active.contains(sel.focusNode)) {
                 sel.removeAllRanges();
@@ -47,6 +66,7 @@ export function setupIgnoreSystem(engine) {
     window.addEventListener('keydown', (e) => {
         const key = e.key;
         const lowKey = key.toLowerCase();
+        const code = e.code || '';
         
         // Block Alt on its own to prevent Windows/Linux/Firefox menu bar focus activation
         if (key === 'Alt') {
@@ -59,7 +79,13 @@ export function setupIgnoreSystem(engine) {
             return;
         }
 
-        // Tab focus shifting - highly annoying in drawing/canvas apps
+        // Block bare Shift to avoid browser sticky/caret/focus/highlighter triggers
+        if (key === 'Shift') {
+            e.preventDefault();
+            return;
+        }
+
+        // Tab & Shift+Tab focus shifting - highly annoying in drawing/canvas apps
         if (key === 'Tab') {
             e.preventDefault();
             return;
@@ -71,15 +97,15 @@ export function setupIgnoreSystem(engine) {
             return;
         }
 
-        // Ctrl Combinations
+        // Ctrl / Meta Combinations
         if (e.ctrlKey || e.metaKey) {
             // Ctrl+1..5 (Fluid / Oil subtools — prevent browser tab switching)
-            if (/^Digit[1-5]$/.test(e.code) || /^[1-5]$/.test(key)) {
+            if (/^Digit[1-5]$/.test(code) || /^[1-5]$/.test(key)) {
                 e.preventDefault();
                 return;
             }
-            // Ctrl+A (Select All text/elements)
-            if (lowKey === 'a' || e.code === 'KeyA') {
+            // Ctrl+A / Ctrl+Shift+A (Select All / Tab search)
+            if (lowKey === 'a' || code === 'KeyA') {
                 e.preventDefault();
                 clearRogueSelection();
                 return;
@@ -87,17 +113,43 @@ export function setupIgnoreSystem(engine) {
             // Ctrl+Q/W/E/R/S/D/F/G/T & Ctrl+Z/Y/C/V/X/P (block browser defaults & workspace focus jumps)
             if (
                 ['q', 'w', 'e', 'r', 's', 'd', 'f', 'g', 't', 'z', 'y', 'c', 'v', 'x', 'p'].includes(lowKey) ||
-                /^Key[QWERSDFGTZYCVXP]$/.test(e.code)
+                /^Key[QWERSDFGTZYCVXP]$/.test(code)
             ) {
                 e.preventDefault();
                 return;
             }
+            // Most Ctrl/Meta+Shift combos (Unicode highlight Ctrl+Shift+U, Web Select, panels, word selection)
+            // Keep Ctrl+Shift+I / J / N and F11 / F12 available for DevTools & window controls
+            if (e.shiftKey) {
+                const isDevOrWindow = (
+                    lowKey === 'i' || lowKey === 'j' || lowKey === 'n' ||
+                    code === 'KeyI' || code === 'KeyJ' || code === 'KeyN' ||
+                    key === 'F11' || key === 'F12' || code === 'F11' || code === 'F12'
+                );
+                if (!isDevOrWindow) {
+                    e.preventDefault();
+                    clearRogueSelection();
+                    return;
+                }
+            }
         }
 
-        // Alt Combinations (e.g. Alt+F, Alt+E, Alt+D, etc.) to prevent menus
+        // Shift + key combos without Ctrl/Meta/Alt (Quick Find word highlighter, Caret Browsing Shift+F7,
+        // Find Prev Shift+F3, Shift+Arrows/Space/Letters/Punctuation)
+        if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (key !== 'F11' && key !== 'F12' && code !== 'F11' && code !== 'F12') {
+                e.preventDefault();
+                clearRogueSelection();
+                return;
+            }
+        }
+
+        // Alt & Alt+Shift Combinations (e.g. Alt+F, Alt+E, Alt+Shift+...) to prevent menus & OS/browser hooks
         if (e.altKey && key !== 'Alt') {
-            e.preventDefault();
-            return;
+            if (key !== 'F11' && key !== 'F12' && code !== 'F11' && code !== 'F12') {
+                e.preventDefault();
+                return;
+            }
         }
 
         // Backspace going back in history (older or customized browsers)
@@ -112,6 +164,7 @@ export function setupIgnoreSystem(engine) {
         const el = getTargetEl(e.target);
         if (!isTextInputEl(el)) {
             e.preventDefault();
+            clearRogueSelection();
         }
     }, { capture: true });
 
@@ -124,19 +177,34 @@ export function setupIgnoreSystem(engine) {
 
     document.addEventListener('selectionchange', clearRogueSelection);
 
-    // 3. Prevent Alt+Click standard behaviors and clear any non-input text selection
+    // 3. Prevent Shift/Alt+Click & double-click word highlighting/selection and clear any non-input selection
     window.addEventListener('pointerdown', (e) => {
         const el = getTargetEl(e.target);
         if (!isTextInputEl(el)) {
-            const sel = window.getSelection?.();
-            if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-                sel.removeAllRanges();
+            clearRogueSelection();
+            if ((e.altKey || e.shiftKey) && !isInteractiveFormEl(el) && !(el && el.closest('[draggable="true"]'))) {
+                e.preventDefault();
             }
         }
-        if (e.altKey) {
-            // Prevent default behavior (e.g., Firefox window dragging, text selection)
-            // but still allow our pointer handlers to capture coordinates.
-            e.preventDefault();
+    }, { capture: true });
+
+    window.addEventListener('mousedown', (e) => {
+        const el = getTargetEl(e.target);
+        if (!isTextInputEl(el)) {
+            clearRogueSelection();
+            if ((e.altKey || e.shiftKey || e.detail >= 2) && !isInteractiveFormEl(el) && !(el && el.closest('[draggable="true"]'))) {
+                e.preventDefault();
+            }
+        }
+    }, { capture: true });
+
+    window.addEventListener('dblclick', (e) => {
+        const el = getTargetEl(e.target);
+        if (!isTextInputEl(el)) {
+            clearRogueSelection();
+            if ((e.altKey || e.shiftKey || !isInteractiveFormEl(el)) && !(el && el.closest('[draggable="true"]'))) {
+                e.preventDefault();
+            }
         }
     }, { capture: true });
 
