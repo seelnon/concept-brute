@@ -580,7 +580,8 @@ export function _moveStroke(e) {
               translateSelectionPath(this.activeSelectionPath, dx, dy);
               bumpSelectionVersion(this);
               this._moveSelectionPrevWorld = { x: mMove.wx, y: mMove.wy };
-              if (this._drawSelectionViz) this._drawSelectionViz();
+              if (this._requestSelectionViz) this._requestSelectionViz();
+              else if (this._drawSelectionViz) this._drawSelectionViz();
               this._status('MOVING SELECTION');
           }
       }
@@ -809,7 +810,8 @@ export function _moveStroke(e) {
 
       this.lastMousePos = { x: e.clientX, y: e.clientY };
       this._updateSelectionPreview();
-      if (this._drawSelectionViz) this._drawSelectionViz();
+      if (this._requestSelectionViz) this._requestSelectionViz();
+      else if (this._drawSelectionViz) this._drawSelectionViz();
       if (drag) {
           updateGizmoHoverUI(this, e.clientX, e.clientY, isAltDown, {
               zone: drag.zone,
@@ -904,7 +906,8 @@ export function _moveStroke(e) {
                   translateSelectionPath(this.activeSelectionPath, dx, dy);
                   bumpSelectionVersion(this);
                   this._moveSelectionPrevWorld = { x: m.wx, y: m.wy };
-                  if (this._drawSelectionViz) this._drawSelectionViz();
+                  if (this._requestSelectionViz) this._requestSelectionViz();
+                  else if (this._drawSelectionViz) this._drawSelectionViz();
                   this._status('MOVING SELECTION');
               }
           }
@@ -931,7 +934,8 @@ export function _moveStroke(e) {
           );
           this.lassoPath = [...poly, poly[0]];
           this._status(`SHAPE: ${(selectionSettings.shapeType || 'rect').toUpperCase()}`);
-          if (this._drawSelectionViz) this._drawSelectionViz();
+          if (this._requestSelectionViz) this._requestSelectionViz();
+          else if (this._drawSelectionViz) this._drawSelectionViz();
           this.lastPos = currentPos;
           return;
       }
@@ -1059,9 +1063,13 @@ export function _moveStroke(e) {
       const lastP = this.strokePoints[this.strokePoints.length - 1];
       const dist = Math.hypot(worldTo.x - lastP.x, worldTo.y - lastP.y);
       const spacingRatio = this.brush.spacing !== undefined ? this.brush.spacing : 0.05;
-      const minFluidDist = isOilMode
-          ? Math.max(0.55, Math.min(2.2, dynamicSize * Math.max(0.015, spacingRatio * 0.30)))
-          : Math.max(0.8, Math.min(Math.max(10.0, dynamicSize * 0.65), dynamicSize * Math.max(0.02, spacingRatio * 0.85)));
+      const isDabSpacing = spacingRatio > 0.08;
+      const spScale = Math.max(0.25, spacingRatio / 0.05);
+      const minFluidDist = isDabSpacing
+          ? Math.max(2.0, dynamicSize * spacingRatio)
+          : (isOilMode
+              ? Math.max(0.45, Math.min(1.6, dynamicSize * 0.028 * spScale))
+              : Math.max(0.6, Math.min(3.0, dynamicSize * 0.04 * spScale)));
       if (dist >= minFluidDist) {
           if (isOilMode) {
               paintOilOnChunks(this, lastP, worldTo, dynamicSize, opacMod, color, pressure, currentTime, vFactor);
@@ -1574,6 +1582,7 @@ export function _endStroke(e = null) {
   if (this.onDrawEnd && this.isDrawing) this.onDrawEnd();
   
   this.isDrawing = false;
+  if (this._syncSelectionAnim) this._syncSelectionAnim();
   this._activeStrokePointerId = null;
   this._activeStrokePointerType = null;
   this._fluidBristles = null;
@@ -1695,6 +1704,7 @@ export function _cancelStroke() {
 
   const wasDrawing = this.isDrawing;
   this.isDrawing = false;
+  if (this._syncSelectionAnim) this._syncSelectionAnim();
   this._activeStrokePointerId = null;
   this._activeStrokePointerType = null;
   this.isMouseDown = false;

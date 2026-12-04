@@ -278,25 +278,61 @@ export class Engine {
         this._resizeObserver.observe(this.container);
     }
     this.offscreenDirty = new Set();
-    this._startAnimationLoop();
+    this._selectionVizRafId = null;
+    this._cachedSelectionPath2D = null;
+    this._onVisibilityChangeSelection = () => {
+        if (typeof document !== 'undefined' && !document.hidden) {
+            if (this._hasActiveSelectionVisuals()) {
+                this._requestSelectionViz();
+            }
+        } else {
+            this._cancelSelectionViz();
+        }
+    };
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', this._onVisibilityChangeSelection);
+    }
   }
 
-  _startAnimationLoop() {
-      const loop = () => {
+  _hasActiveSelectionVisuals() {
+      return !!(
+          this.isExportMode ||
+          (this.lassoPath && this.lassoPath.length > 0) ||
+          this.activeSelectionPath ||
+          (this.floatingSelection && this.floatingSelection.sourcePath)
+      );
+  }
+
+  _syncSelectionAnim() {
+      if (!this.selectionViz || !this._hasActiveSelectionVisuals() || (typeof document !== 'undefined' && document.hidden)) {
+          return;
+      }
+      this._requestSelectionViz();
+  }
+
+  _cancelSelectionViz() {
+      if (this._selectionVizRafId) {
+          cancelAnimationFrame(this._selectionVizRafId);
+          this._selectionVizRafId = null;
+      }
+  }
+
+  _requestSelectionViz() {
+      if (!this.selectionViz || this._selectionVizRafId) return;
+      this._selectionVizRafId = requestAnimationFrame(() => {
+          this._selectionVizRafId = null;
           this._drawSelectionViz();
-          requestAnimationFrame(loop);
-      };
-      requestAnimationFrame(loop);
+      });
   }
 
   hasPendingGpuCommits() {
       const sumi = this.gpuRenderer?.sumiSolver;
-const oil = this.gpuRenderer?.oilSolver;
+      const oil = this.gpuRenderer?.oilSolver;
       return !!(
-liquify.hasPendingLiquifyCommits(this) ||
-(sumi && sumi.hasPendingSyncs && sumi.hasPendingSyncs()) ||
+          liquify.hasPendingLiquifyCommits(this) ||
+          (sumi && sumi.hasPendingSyncs && sumi.hasPendingSyncs()) ||
           (oil && oil.hasPendingCommits && oil.hasPendingCommits())
-);
+      );
   }
 
   flushPendingGpuCommits(options = {}) {
@@ -341,14 +377,14 @@ liquify.hasPendingLiquifyCommits(this) ||
       if (this.activeOilBrush) {
           endOilPaintStroke(this);
       }
-const oil = this.gpuRenderer?.oilSolver;
+      const oil = this.gpuRenderer?.oilSolver;
       if (oil && oil.flushPendingCommits) {
           oil.flushPendingCommits(this);
       }
   }
 
   whenGpuCommitsDone(cb) {
-if (typeof cb !== 'function') return;
+      if (typeof cb !== 'function') return;
       const oil = this.gpuRenderer?.oilSolver;
       let pending = 2;
       const done = () => {
@@ -360,7 +396,7 @@ if (typeof cb !== 'function') return;
           oil.whenCommitsDone(done);
       } else {
           done();
-}
+      }
   }
 
   invalidateLiquifySession() {
@@ -452,10 +488,9 @@ if (typeof cb !== 'function') return;
               this._gpuBrushCursor.tipKey = '';
           }
       }
-      if (this._stripePatternCanvas) { clearCanvasRef(this._stripePatternCanvas); this._stripePatternCanvas = null; this._stripePattern = null; }
       if (!this.activeSelectionPath && !(this.floatingSelection && this.floatingSelection.sourcePath)) {
           if (this._tempMaskCanvas) { clearCanvasRef(this._tempMaskCanvas); this._tempMaskCanvas = null; }
-          if (this._tempOutlineCanvas) { clearCanvasRef(this._tempOutlineCanvas); this._tempOutlineCanvas = null; }
+          this._cachedSelectionPath2D = null;
           this._outlineCacheKey = null;
           this._outlineBBox = null;
       }
@@ -552,7 +587,7 @@ if (typeof cb !== 'function') return;
       }
       this._releaseCachedCanvases();
       if (this._tempMaskCanvas) { this._tempMaskCanvas.width = 0; this._tempMaskCanvas.height = 0; this._tempMaskCanvas = null; }
-      if (this._tempOutlineCanvas) { this._tempOutlineCanvas.width = 0; this._tempOutlineCanvas.height = 0; this._tempOutlineCanvas = null; }
+      this._cachedSelectionPath2D = null;
       this._outlineCacheKey = null;
       this._outlineBBox = null;
 
@@ -613,6 +648,11 @@ if (typeof cb !== 'function') return;
           this.floatingSelection = null;
       }
       this.activeSelectionPath = null;
+      this.lassoPath = null;
+      this.exportRect = null;
+      this.isExportMode = false;
+      this._cancelSelectionViz();
+      this._drawSelectionViz();
       this.activeLayer = 2; // Default to layer 2
       if (this.gpuRenderer) {
           this.gpuRenderer.requestRender();
@@ -1299,6 +1339,7 @@ if (typeof cb !== 'function') return;
                 if (this.onExportSelectionDone) this.onExportSelectionDone(this.exportRect);
             }
             this.exportRect = null;
+            this._drawSelectionViz();
             return;
         }
         this.isMouseDown = false;
@@ -2120,9 +2161,223 @@ if (typeof cb !== 'function') return;
     return _worldToScreen.call(this, wx, wy);
   }
 
+  _buildSelectionOutlinePath2D(displayPath, rect) {
+      const norm = this.normalizeSelectionPath(displayPath);
+      if (!norm || norm.length === 0) return null;
+
+      // Fast direct vector Path2D for a single polygon selection
+      if (norm.length === 1 && norm[0] && norm[0].kind !== 'mask') {
+          const points = norm[0].points;
+          if (!points || points.length < 3) return null;
+          const p2d = new Path2D();
+          const skip = Math.max(1, Math.floor(points.length / 500));
+          let started = false;
+          for (let i = 0; i < points.length; i++) {
+              if (i % skip !== 0 && i !== points.length - 1) continue;
+              const s = this._worldToScreen(points[i].x, points[i].y);
+              if (!started) {
+                  p2d.moveTo(s.x, s.y);
+                  started = true;
+              } else {
+                  p2d.lineTo(s.x, s.y);
+              }
+          }
+          if (!started) return null;
+          p2d.closePath();
+          return p2d;
+      }
+
+      // Compound (add/subtract) or raster mask selection: render tight screen bbox and trace closed contour with Marching Squares
+      let minSX = Infinity, minSY = Infinity, maxSX = -Infinity, maxSY = -Infinity;
+      const trackPt = (sx, sy) => {
+          if (sx < minSX) minSX = sx;
+          if (sy < minSY) minSY = sy;
+          if (sx > maxSX) maxSX = sx;
+          if (sy > maxSY) maxSY = sy;
+      };
+
+      const screenPolys = new Array(norm.length);
+      for (let k = 0; k < norm.length; k++) {
+          const sub = norm[k];
+          if (!sub) continue;
+          if (sub.kind === 'mask' && sub.canvas) {
+              const mw = sub.width || sub.canvas.width;
+              const mh = sub.height || sub.canvas.height;
+              const p0 = this._worldToScreen(sub.x, sub.y);
+              const px = this._worldToScreen(sub.x + mw, sub.y);
+              const py = this._worldToScreen(sub.x, sub.y + mh);
+              const pxy = this._worldToScreen(sub.x + mw, sub.y + mh);
+              trackPt(p0.x, p0.y);
+              trackPt(px.x, px.y);
+              trackPt(py.x, py.y);
+              trackPt(pxy.x, pxy.y);
+              screenPolys[k] = { isMask: true, sub, p0, px, py };
+          } else if (sub.points && sub.points.length >= 3) {
+              const pts = sub.points;
+              const skip = Math.max(1, Math.floor(pts.length / 500));
+              const sp = [];
+              for (let i = 0; i < pts.length; i++) {
+                  if (i % skip !== 0 && i !== pts.length - 1) continue;
+                  const s = this._worldToScreen(pts[i].x, pts[i].y);
+                  trackPt(s.x, s.y);
+                  sp.push(s);
+              }
+              screenPolys[k] = { isMask: false, type: sub.type, sp };
+          }
+      }
+
+      if (!Number.isFinite(minSX)) return null;
+      const pad = 2;
+      const bx0 = Math.max(0, Math.floor(minSX - pad));
+      const by0 = Math.max(0, Math.floor(minSY - pad));
+      const bx1 = Math.min(rect.width, Math.ceil(maxSX + pad));
+      const by1 = Math.min(rect.height, Math.ceil(maxSY + pad));
+      const bw = bx1 - bx0;
+      const bh = by1 - by0;
+      if (bw <= 0 || bh <= 0) return null;
+
+      if (!this._tempMaskCanvas) {
+          this._tempMaskCanvas = document.createElement('canvas');
+      }
+      if (this._tempMaskCanvas.width !== bw || this._tempMaskCanvas.height !== bh) {
+          this._tempMaskCanvas.width = bw;
+          this._tempMaskCanvas.height = bh;
+      }
+      const mCtx = this._tempMaskCanvas.getContext('2d', { willReadFrequently: true });
+      mCtx.clearRect(0, 0, bw, bh);
+
+      for (let k = 0; k < screenPolys.length; k++) {
+          const item = screenPolys[k];
+          if (!item) continue;
+          if (item.isMask) {
+              const { sub, p0, px, py } = item;
+              const cw = sub.canvas.width || 1;
+              const ch = sub.canvas.height || 1;
+              mCtx.save();
+              mCtx.globalCompositeOperation = sub.type === 'subtract' ? 'destination-out' : 'source-over';
+              mCtx.setTransform(
+                  (px.x - p0.x) / cw, (px.y - p0.y) / cw,
+                  (py.x - p0.x) / ch, (py.y - p0.y) / ch,
+                  p0.x - bx0, p0.y - by0
+              );
+              mCtx.imageSmoothingEnabled = false;
+              mCtx.drawImage(sub.canvas, 0, 0);
+              mCtx.restore();
+          } else if (item.sp.length >= 3) {
+              const sp = item.sp;
+              mCtx.beginPath();
+              mCtx.moveTo(sp[0].x - bx0, sp[0].y - by0);
+              for (let i = 1; i < sp.length; i++) {
+                  mCtx.lineTo(sp[i].x - bx0, sp[i].y - by0);
+              }
+              mCtx.closePath();
+              mCtx.globalCompositeOperation = item.type === 'subtract' ? 'destination-out' : 'source-over';
+              mCtx.fillStyle = '#ffffff';
+              mCtx.fill();
+          }
+      }
+
+      const imgData = mCtx.getImageData(0, 0, bw, bh).data;
+      const pw = bw + 2;
+      const ph = bh + 2;
+      const bin = new Uint8Array(pw * ph);
+      let hasAny = false;
+      for (let y = 0; y < bh; y++) {
+          const srcRow = y * bw * 4 + 3;
+          const dstRow = (y + 1) * pw + 1;
+          for (let x = 0; x < bw; x++) {
+              if (imgData[srcRow + x * 4] >= 128) {
+                  bin[dstRow + x] = 1;
+                  hasAny = true;
+              }
+          }
+      }
+      if (!hasAny) return null;
+
+      // Directed Marching Squares contour edges chained into continuous loops
+      const stride = pw * 2 + 2;
+      const edges = new Map();
+      const addEdge = (cx, cy, e0, e1) => {
+          const hx0 = e0 === 1 ? (cx * 2 + 2) : (e0 === 3 ? (cx * 2) : (cx * 2 + 1));
+          const hy0 = e0 === 2 ? (cy * 2 + 2) : (e0 === 0 ? (cy * 2) : (cy * 2 + 1));
+          const hx1 = e1 === 1 ? (cx * 2 + 2) : (e1 === 3 ? (cx * 2) : (cx * 2 + 1));
+          const hy1 = e1 === 2 ? (cy * 2 + 2) : (e1 === 0 ? (cy * 2) : (cy * 2 + 1));
+          edges.set(hy0 * stride + hx0, hy1 * stride + hx1);
+      };
+
+      for (let cy = 0; cy < ph - 1; cy++) {
+          const row0 = cy * pw;
+          const row1 = row0 + pw;
+          for (let cx = 0; cx < pw - 1; cx++) {
+              const tl = bin[row0 + cx];
+              const tr = bin[row0 + cx + 1];
+              const br = bin[row1 + cx + 1];
+              const bl = bin[row1 + cx];
+              const code = tl | (tr << 1) | (br << 2) | (bl << 3);
+              if (code === 0 || code === 15) continue;
+              switch (code) {
+                  case 1:  addEdge(cx, cy, 0, 3); break;
+                  case 2:  addEdge(cx, cy, 1, 0); break;
+                  case 3:  addEdge(cx, cy, 1, 3); break;
+                  case 4:  addEdge(cx, cy, 2, 1); break;
+                  case 5:  addEdge(cx, cy, 0, 3); addEdge(cx, cy, 2, 1); break;
+                  case 6:  addEdge(cx, cy, 2, 0); break;
+                  case 7:  addEdge(cx, cy, 2, 3); break;
+                  case 8:  addEdge(cx, cy, 3, 2); break;
+                  case 9:  addEdge(cx, cy, 0, 2); break;
+                  case 10: addEdge(cx, cy, 1, 0); addEdge(cx, cy, 3, 2); break;
+                  case 11: addEdge(cx, cy, 1, 2); break;
+                  case 12: addEdge(cx, cy, 3, 1); break;
+                  case 13: addEdge(cx, cy, 0, 1); break;
+                  case 14: addEdge(cx, cy, 3, 0); break;
+              }
+          }
+      }
+
+      if (edges.size === 0) return null;
+      const p2d = new Path2D();
+      const ox = bx0 - 0.5;
+      const oy = by0 - 0.5;
+      while (edges.size > 0) {
+          const startId = edges.keys().next().value;
+          let cur = startId;
+          const loop = [];
+          while (edges.has(cur)) {
+              const nxt = edges.get(cur);
+              edges.delete(cur);
+              const hy = Math.floor(cur / stride);
+              const hx = cur - hy * stride;
+              loop.push(hx, hy);
+              cur = nxt;
+              if (cur === startId) break;
+          }
+          const nPts = loop.length >> 1;
+          if (nPts < 3) continue;
+          const sx0 = ox + loop[0] * 0.5;
+          const sy0 = oy + loop[1] * 0.5;
+          p2d.moveTo(sx0, sy0);
+          let prevX = loop[0];
+          let prevY = loop[1];
+          for (let i = 1; i < nPts; i++) {
+              const cx = loop[i * 2];
+              const cy = loop[i * 2 + 1];
+              const ni = (i + 1 < nPts) ? i + 1 : 0;
+              const nx = loop[ni * 2];
+              const ny = loop[ni * 2 + 1];
+              if ((cx - prevX) * (ny - cy) === (cy - prevY) * (nx - cx)) continue;
+              p2d.lineTo(ox + cx * 0.5, oy + cy * 0.5);
+              prevX = cx;
+              prevY = cy;
+          }
+          p2d.closePath();
+      }
+      return p2d;
+  }
+
   _drawSelectionViz() {
+      this._cancelSelectionViz();
       if (!this.selectionViz) return;
-      
+
       const isExport = this.isExportMode;
       const hasLasso = !!(this.lassoPath && this.lassoPath.length > 0);
       const floatingOutlinePath = (this.floatingSelection && this.floatingSelection.sourcePath)
@@ -2130,17 +2385,18 @@ if (typeof cb !== 'function') return;
           : null;
       const displayPath = this.activeSelectionPath || floatingOutlinePath;
       const hasSelection = !!(displayPath);
-      
+
       if (!hasLasso && !hasSelection && !isExport) {
+          this._cachedSelectionPath2D = null;
+          this._outlineCacheKey = null;
           if (this._selectionVizCleared) return;
           const ctx = this.selectionViz.getContext('2d');
-          const rect = this.getContainerRect();
-          ctx.clearRect(0, 0, rect.width, rect.height);
+          ctx.clearRect(0, 0, this.selectionViz.width, this.selectionViz.height);
           this._selectionVizCleared = true;
           return;
       }
       this._selectionVizCleared = false;
-      
+
       const ctx = this.selectionViz.getContext('2d');
       const rect = this.getContainerRect();
       if (this.selectionViz.width !== rect.width || this.selectionViz.height !== rect.height) {
@@ -2148,46 +2404,41 @@ if (typeof cb !== 'function') return;
           this.selectionViz.height = rect.height;
       }
       ctx.clearRect(0, 0, rect.width, rect.height);
-      
+
+      const dashOff = (Date.now() / 65) % 10;
       ctx.save();
 
       if (this.isExportMode) {
-          // Draw dimming overlay
           ctx.fillStyle = 'rgba(0,0,0,0.4)';
-          
+
           if (this.exportRect) {
               const r = this.exportRect;
-              // Handle export rect bounds in screen space
-              // Rect is defined by two world points
               const s1 = this._worldToScreen(r.x, r.y);
               const s2 = this._worldToScreen(r.x + r.w, r.y + r.h);
-              
+
               const sx = Math.min(s1.x, s2.x);
               const sy = Math.min(s1.y, s2.y);
               const sw = Math.abs(s2.x - s1.x);
               const sh = Math.abs(s2.y - s1.y);
 
-              // Dim around selection
               ctx.fillRect(0, 0, rect.width, sy);
               ctx.fillRect(0, sy + sh, rect.width, rect.height - (sy + sh));
               ctx.fillRect(0, sy, sx, sh);
               ctx.fillRect(sx + sw, sy, rect.width - (sx + sw), sh);
 
-              // Border
-              ctx.strokeStyle = '#3b82f6';
               ctx.setLineDash([5, 5]);
-              ctx.lineDashOffset = (Date.now() / 50) % 10;
               ctx.lineWidth = 2;
+              ctx.strokeStyle = '#3b82f6';
+              ctx.lineDashOffset = -dashOff;
               ctx.strokeRect(sx, sy, sw, sh);
-              
+
               ctx.strokeStyle = '#fff';
-              ctx.lineDashOffset = (Date.now() / 50) % 10 + 5;
+              ctx.lineDashOffset = -dashOff + 5;
               ctx.strokeRect(sx, sy, sw, sh);
           } else {
               ctx.fillRect(0, 0, rect.width, rect.height);
           }
       } else {
-          // Draw existing active selection or transformed floating contour if present
           if (hasSelection) {
               const fs = this.floatingSelection;
               const floatingSelKey = (fs && fs.sourcePath)
@@ -2195,222 +2446,66 @@ if (typeof cb !== 'function') return;
                   : '';
               const outlineKey = `${rect.width},${rect.height}|${this.zoom}|${this.pan.x},${this.pan.y}|${this.rotation || 0}|${this.isMirrored ? 1 : 0}|${this._selectionVersion || 0}|${this.activeSelectionPath ? 1 : 0}|${floatingSelKey}`;
 
-              if (this._outlineCacheKey !== outlineKey || !this._tempOutlineCanvas || this._tempOutlineCanvas.width !== rect.width || this._tempOutlineCanvas.height !== rect.height) {
-                  // 1. Ensure our offscreen mask layout canvases exist and have correct dimensions
-                  if (!this._tempMaskCanvas) {
-                      this._tempMaskCanvas = document.createElement('canvas');
-                  }
-                  if (this._tempMaskCanvas.width !== rect.width || this._tempMaskCanvas.height !== rect.height) {
-                      this._tempMaskCanvas.width = rect.width;
-                      this._tempMaskCanvas.height = rect.height;
-                  }
-                  const tempMaskCtx = this._tempMaskCanvas.getContext('2d');
-                  tempMaskCtx.clearRect(0, 0, rect.width, rect.height);
-
-                  let minSX = Infinity, minSY = Infinity, maxSX = -Infinity, maxSY = -Infinity;
-                  const trackScreenPt = (sx, sy) => {
-                      if (sx < minSX) minSX = sx;
-                      if (sy < minSY) minSY = sy;
-                      if (sx > maxSX) maxSX = sx;
-                      if (sy > maxSY) maxSY = sy;
-                  };
-
-                  // Draw the unified compound mask onto tempMaskCanvas
-                  const norm = this.normalizeSelectionPath(displayPath);
-                  norm.forEach(sub => {
-                      if (!sub) return;
-                      if (sub.kind === 'mask' && sub.canvas) {
-                          tempMaskCtx.save();
-                          tempMaskCtx.globalCompositeOperation = sub.type === 'subtract' ? 'destination-out' : 'source-over';
-                          const mw = sub.width || sub.canvas.width;
-                          const mh = sub.height || sub.canvas.height;
-                          const p0 = this._worldToScreen(sub.x, sub.y);
-                          const px = this._worldToScreen(sub.x + mw, sub.y);
-                          const py = this._worldToScreen(sub.x, sub.y + mh);
-                          const pxy = this._worldToScreen(sub.x + mw, sub.y + mh);
-                          trackScreenPt(p0.x, p0.y);
-                          trackScreenPt(px.x, px.y);
-                          trackScreenPt(py.x, py.y);
-                          trackScreenPt(pxy.x, pxy.y);
-                          const cw = sub.canvas.width || 1;
-                          const ch = sub.canvas.height || 1;
-                          tempMaskCtx.setTransform(
-                              (px.x - p0.x) / cw, (px.y - p0.y) / cw,
-                              (py.x - p0.x) / ch, (py.y - p0.y) / ch,
-                              p0.x, p0.y
-                          );
-                          tempMaskCtx.imageSmoothingEnabled = false;
-                          tempMaskCtx.drawImage(sub.canvas, 0, 0);
-                          tempMaskCtx.restore();
-                          return;
-                      }
-                      const points = sub.points;
-                      if (!points || points.length < 3) return;
-                      tempMaskCtx.beginPath();
-                      const skip = Math.max(1, Math.floor(points.length / 500));
-                      points.forEach((p, i) => {
-                          if (i % skip !== 0 && i !== points.length - 1) return;
-                          const s = this._worldToScreen(p.x, p.y);
-                          trackScreenPt(s.x, s.y);
-                          if (i === 0) tempMaskCtx.moveTo(s.x, s.y);
-                          else tempMaskCtx.lineTo(s.x, s.y);
-                      });
-                      tempMaskCtx.closePath();
-
-                      if (sub.type === 'subtract') {
-                          tempMaskCtx.globalCompositeOperation = 'destination-out';
-                      } else {
-                          tempMaskCtx.globalCompositeOperation = 'source-over';
-                      }
-                      tempMaskCtx.fillStyle = '#ffffff';
-                      tempMaskCtx.fill();
-                  });
-
-                  // 2. Ensure our outline canvas exists and matches size
-                  if (!this._tempOutlineCanvas) {
-                      this._tempOutlineCanvas = document.createElement('canvas');
-                  }
-                  if (this._tempOutlineCanvas.width !== rect.width || this._tempOutlineCanvas.height !== rect.height) {
-                      this._tempOutlineCanvas.width = rect.width;
-                      this._tempOutlineCanvas.height = rect.height;
-                  }
-                  const tempOutlineCtx = this._tempOutlineCanvas.getContext('2d');
-                  tempOutlineCtx.clearRect(0, 0, rect.width, rect.height);
-
-                  if (Number.isFinite(minSX)) {
-                      const pad = 4;
-                      const bx0 = Math.max(0, Math.floor(minSX - pad));
-                      const by0 = Math.max(0, Math.floor(minSY - pad));
-                      const bx1 = Math.min(rect.width, Math.ceil(maxSX + pad));
-                      const by1 = Math.min(rect.height, Math.ceil(maxSY + pad));
-                      const bw = bx1 - bx0;
-                      const bh = by1 - by0;
-                      if (bw > 0 && bh > 0) {
-                          tempOutlineCtx.save();
-                          const thickness = 1.5;
-                          const offsets = [
-                              [-thickness, 0], [thickness, 0], [0, -thickness], [0, thickness],
-                              [-thickness, -thickness], [thickness, thickness], [thickness, -thickness], [-thickness, thickness]
-                          ];
-                          const sw = Math.min(rect.width, bw + 4);
-                          const sh = Math.min(rect.height, bh + 4);
-                          const sx0 = Math.max(0, bx0 - 2);
-                          const sy0 = Math.max(0, by0 - 2);
-                          const swClip = Math.min(rect.width - sx0, sw);
-                          const shClip = Math.min(rect.height - sy0, sh);
-                          if (swClip > 0 && shClip > 0) {
-                              for (let i = 0; i < offsets.length; i++) {
-                                  const [dx, dy] = offsets[i];
-                                  tempOutlineCtx.drawImage(this._tempMaskCanvas, sx0, sy0, swClip, shClip, sx0 + dx, sy0 + dy, swClip, shClip);
-                              }
-                              tempOutlineCtx.globalCompositeOperation = 'destination-out';
-                              tempOutlineCtx.drawImage(this._tempMaskCanvas, sx0, sy0, swClip, shClip, sx0, sy0, swClip, shClip);
-                          }
-                          tempOutlineCtx.restore();
-                          this._outlineBBox = { x: bx0, y: by0, w: bw, h: bh };
-                      } else {
-                          this._outlineBBox = null;
-                      }
-                  } else {
-                      this._outlineBBox = null;
-                  }
+              if (this._outlineCacheKey !== outlineKey) {
+                  this._cachedSelectionPath2D = this._buildSelectionOutlinePath2D(displayPath, rect);
                   this._outlineCacheKey = outlineKey;
               }
 
-              // 3. Create the gorgeous animating marching-ants pattern if we haven't already
-              if (!this._stripePatternCanvas) {
-                  this._stripePatternCanvas = document.createElement('canvas');
-                  this._stripePatternCanvas.width = 16;
-                  this._stripePatternCanvas.height = 16;
-                  const stripeCtx = this._stripePatternCanvas.getContext('2d');
-                  // alternating blue and white stripes
-                  stripeCtx.fillStyle = '#3b82f6';
-                  stripeCtx.fillRect(0, 0, 16, 16);
-                  stripeCtx.fillStyle = '#ffffff';
-                  stripeCtx.beginPath();
-                  stripeCtx.moveTo(0, 16);
-                  stripeCtx.lineTo(16, 0);
-                  stripeCtx.lineTo(16, 8);
-                  stripeCtx.lineTo(8, 16);
-                  stripeCtx.fill();
-                  stripeCtx.beginPath();
-                  stripeCtx.moveTo(0, 8);
-                  stripeCtx.lineTo(8, 0);
-                  stripeCtx.lineTo(0, 0);
-                  stripeCtx.fill();
-              }
+              if (this._cachedSelectionPath2D) {
+                  ctx.lineWidth = 1.5;
+                  ctx.lineCap = 'butt';
+                  ctx.lineJoin = 'round';
+                  ctx.setLineDash([5, 5]);
+                  ctx.strokeStyle = '#3b82f6';
+                  ctx.lineDashOffset = -dashOff;
+                  ctx.stroke(this._cachedSelectionPath2D);
 
-              // 4. Fill with pattern clipped strictly to outline screen bbox, then mask it to the exact 1px outline
-              if (this._outlineBBox) {
-                  const bb = this._outlineBBox;
-                  ctx.save();
-                  if (!this._stripePattern) {
-                      this._stripePattern = ctx.createPattern(this._stripePatternCanvas, 'repeat');
-                  }
-                  ctx.fillStyle = this._stripePattern;
-
-                  const moveOffset = (Date.now() / 40) % 16;
-                  ctx.translate(moveOffset, 0);
-                  ctx.fillRect(bb.x - moveOffset, bb.y, bb.w + moveOffset, bb.h);
-                  ctx.restore();
-
-                  ctx.save();
-                  ctx.globalCompositeOperation = 'destination-in';
-                  ctx.drawImage(this._tempOutlineCanvas, bb.x, bb.y, bb.w, bb.h, bb.x, bb.y, bb.w, bb.h);
-                  ctx.restore();
+                  ctx.strokeStyle = '#ffffff';
+                  ctx.lineDashOffset = -dashOff + 5;
+                  ctx.stroke(this._cachedSelectionPath2D);
               }
           }
 
-          // Draw the actively dragging lasso if present (WITHOUT ctx.closePath())
           if (hasLasso) {
               const points = this.lassoPath;
               const skip = Math.max(1, Math.floor(points.length / 500));
-              
+
               const strokeMode = this.lassoStrokeMode;
               const isAdditive = strokeMode === 'add' || (strokeMode === undefined && this.keys['shift']);
               const isSubtractive = strokeMode === 'subtract' || (strokeMode === undefined && this.keys['alt']);
-              
-              // Use distinctive colors for additive/subtractive lasso lines during draw
-              let dragColor = '#3b82f6'; // normal blue
+
+              let dragColor = '#3b82f6';
               if (isSubtractive) {
-                  dragColor = '#ef4444'; // warm red for subtract path
+                  dragColor = '#ef4444';
               } else if (isAdditive) {
-                  dragColor = '#10b981'; // green for add path
+                  dragColor = '#10b981';
               }
 
-              ctx.strokeStyle = dragColor;
-              ctx.setLineDash([5, 5]);
-              ctx.lineDashOffset = (Date.now() / 50) % 10;
-              ctx.lineWidth = 2.0;
-              
               ctx.beginPath();
-              points.forEach((p, i) => {
-                  if (i % skip !== 0 && i !== points.length - 1) return;
-                  const s = this._worldToScreen(p.x, p.y);
+              for (let i = 0; i < points.length; i++) {
+                  if (i % skip !== 0 && i !== points.length - 1) continue;
+                  const s = this._worldToScreen(points[i].x, points[i].y);
                   if (i === 0) ctx.moveTo(s.x, s.y);
                   else ctx.lineTo(s.x, s.y);
-              });
+              }
+
+              ctx.setLineDash([5, 5]);
+              ctx.lineWidth = 2.0;
+              ctx.strokeStyle = dragColor;
+              ctx.lineDashOffset = -dashOff;
               ctx.stroke();
 
-              // High-contrast second pass (dashed white offkey)
               ctx.strokeStyle = '#fff';
-              ctx.lineDashOffset = (Date.now() / 50) % 10 + 5;
-              ctx.lineWidth = 2.0;
-              ctx.beginPath();
-              points.forEach((p, i) => {
-                  if (i % skip !== 0 && i !== points.length - 1) return;
-                  const s = this._worldToScreen(p.x, p.y);
-                  if (i === 0) ctx.moveTo(s.x, s.y);
-                  else ctx.lineTo(s.x, s.y);
-              });
+              ctx.lineDashOffset = -dashOff + 5;
               ctx.stroke();
           }
       }
       ctx.restore();
+      this._syncSelectionAnim();
   }
 
   _updateExportReticle() {
-      // Reticle is just visual, mostly handled by _drawSelectionViz for precision
+      this._requestSelectionViz();
   }
 
   _getSelectionData(clearSource = false) {

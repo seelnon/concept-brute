@@ -34,7 +34,8 @@ const MAX_CLUMPS = 48;
 const MAX_POOL_TILES = 48;
 const MAX_HEIGHT = 64.0;
 const PBO_RING_SIZE = 12;
-const ASYNC_FRAME_BUDGET_MS = 3.5;
+const ASYNC_FRAME_BUDGET_MS = 5.0;
+const MAX_PASSIVE_TILES = 160;
 
 const QUAD_UNIT_VS = `#version 300 es
 precision highp float;
@@ -279,8 +280,8 @@ void main() {
   vec2 sampleCenter = c0.zw;
   float probeR = (u_mode == 1) ? clamp(u_radius * 0.16, 1.5, 5.5) : max(1.5, c1.x * 0.55);
 
-  vec3 pickAccum = vec3(0.0);
-  float pickLuma = 0.0;
+  vec4 pickWAccum = vec4(0.0);
+  vec3 pickRAccum = vec3(0.0);
   float pickW = 0.0;
   float pickA = 0.0;
   float pickRawAlpha = 0.0;
@@ -293,7 +294,7 @@ void main() {
 
   float knifeWakeSpan = max(u_radius * 2.5, 32.0);
   float localMaxZ = 0.0;
-  if (u_mode == 1) {
+  if (u_mode == 1 && u_stackHeight == 1) {
     for (int j = 0; j < ${MAX_CLUMPS}; j++) {
       if (j >= u_clumpCount) break;
       vec2 sp = texelFetch(u_clumpTex, ivec2(j, 0), 0).zw;
@@ -320,8 +321,6 @@ void main() {
   float engageW = smoothstep(0.0, 0.004, digFrac);
   float knifeZ = mix(localMaxZ + hoverMargin, targetZ, engageW);
 
-  vec3 extPickAccum = vec3(0.0);
-  float extPickLuma = 0.0;
   float extPickW = 0.0;
   float extPickA = 0.0;
   float extPickH = 0.0;
@@ -355,10 +354,11 @@ void main() {
             float alphaTrust = smoothstep(0.022, 0.075, p.a);
             float w = p.a * alphaTrust * (0.45 + 0.55 * clamp(st.g + 0.35, 0.0, 1.0));
             if (u_physicalMix == 1) {
-              pickAccum += rgbToRyb01(straight) * w;
-              pickLuma += rgbLuma(straight) * w;
+              MixboxLatent lat = mixboxToLatent(straight);
+              pickWAccum += lat.w * w;
+              pickRAccum += lat.r * w;
             } else {
-              pickAccum += straight * w;
+              pickRAccum += straight * w;
             }
             pickW += w;
             float aW = alphaTrust * (0.35 + 0.65 * clamp(excess, 0.0, 1.0));
@@ -375,7 +375,6 @@ void main() {
         }
       } else if (p.a > 0.025) {
         vec3 straight = clamp(p.rgb / p.a, 0.0, 1.0);
-        vec3 sampleCol = straight;
         float w = p.a * (0.45 + 0.55 * clamp(st.g + 0.35, 0.0, 1.0));
 
         bool isOldStroke = (st.b < -50000.0);
@@ -384,10 +383,11 @@ void main() {
 
         if (isOldStroke || isAgedSelfStroke) {
           if (u_physicalMix == 1) {
-            pickAccum += rgbToRyb01(sampleCol) * w;
-            pickLuma += rgbLuma(sampleCol) * w;
+            MixboxLatent lat = mixboxToLatent(straight);
+            pickWAccum += lat.w * w;
+            pickRAccum += lat.r * w;
           } else {
-            pickAccum += sampleCol * w;
+            pickRAccum += straight * w;
           }
           pickW += w;
           pickA += p.a;
@@ -397,12 +397,6 @@ void main() {
 
         if (isOldStroke || isAgedSelfStroke || hasMoundReserve) {
           float reserveH = (isOldStroke || isAgedSelfStroke) ? physH : min(physH, st.a);
-          if (u_physicalMix == 1) {
-            extPickAccum += rgbToRyb01(sampleCol) * w;
-            extPickLuma += rgbLuma(sampleCol) * w;
-          } else {
-            extPickAccum += sampleCol * w;
-          }
           extPickW += w;
           extPickA += p.a;
           extPickH += reserveH * p.a;
@@ -432,13 +426,13 @@ void main() {
     float eqZSum = 0.0;
     float eqWSum = 0.0;
 
-    vec3 nbrColAccum = vec3(0.0);
-    float nbrColLuma = 0.0;
+    vec4 nbrWAccum = vec4(0.0);
+    vec3 nbrRAccum = vec3(0.0);
     float nbrAlphaAccum = 0.0;
     float nbrColW = 0.0;
 
-    vec3 wideColAccum = vec3(0.0);
-    float wideColLuma = 0.0;
+    vec4 wideWAccum = vec4(0.0);
+    vec3 wideRAccum = vec3(0.0);
     float wideAlphaAccum = 0.0;
     float wideColW = 0.0;
 
@@ -478,15 +472,14 @@ void main() {
         float ncw = cw * effSlotVol;
         float wcw = vw * effSlotVol;
         if (u_physicalMix == 1) {
-          vec3 rybCol = rgbToRyb01(rp.rgb);
-          float colLum = rgbLuma(rp.rgb);
-          nbrColAccum += rybCol * ncw;
-          nbrColLuma += colLum * ncw;
-          wideColAccum += rybCol * wcw;
-          wideColLuma += colLum * wcw;
+          MixboxLatent lat = mixboxToLatent(rp.rgb);
+          nbrWAccum += lat.w * ncw;
+          nbrRAccum += lat.r * ncw;
+          wideWAccum += lat.w * wcw;
+          wideRAccum += lat.r * wcw;
         } else {
-          nbrColAccum += rp.rgb * ncw;
-          wideColAccum += rp.rgb * wcw;
+          nbrRAccum += rp.rgb * ncw;
+          wideRAccum += rp.rgb * wcw;
         }
         nbrAlphaAccum += slotAlpha * ncw;
         nbrColW += ncw;
@@ -503,13 +496,13 @@ void main() {
     vec3 nbrMeanCol = resCol;
     float nbrMeanAlpha = resAlpha;
     if (hasNbrCol) {
-      nbrMeanCol = clamp(nbrColAccum / nbrColW, 0.0, 1.0);
-      if (u_physicalMix == 1) nbrMeanCol = rybToRgb01Match(nbrMeanCol, nbrColLuma / nbrColW);
-      nbrMeanAlpha = clamp(nbrAlphaAccum / nbrColW, 0.0, 1.0);
+      float invNcw = 1.0 / nbrColW;
+      nbrMeanCol = (u_physicalMix == 1) ? mixboxFromAccum(nbrWAccum, nbrRAccum, invNcw) : clamp(nbrRAccum * invNcw, 0.0, 1.0);
+      nbrMeanAlpha = clamp(nbrAlphaAccum * invNcw, 0.0, 1.0);
     } else if (hasWideCol) {
-      nbrMeanCol = clamp(wideColAccum / wideColW, 0.0, 1.0);
-      if (u_physicalMix == 1) nbrMeanCol = rybToRgb01Match(nbrMeanCol, wideColLuma / wideColW);
-      nbrMeanAlpha = clamp(wideAlphaAccum / wideColW, 0.0, 1.0);
+      float invWcw = 1.0 / wideColW;
+      nbrMeanCol = (u_physicalMix == 1) ? mixboxFromAccum(wideWAccum, wideRAccum, invWcw) : clamp(wideRAccum * invWcw, 0.0, 1.0);
+      nbrMeanAlpha = clamp(wideAlphaAccum * invWcw, 0.0, 1.0);
     }
 
     // Track whether this slot genuinely holds valid pigment BEFORE neighbor volume bleed!
@@ -557,8 +550,8 @@ void main() {
       : 0.0;
 
     if (pickW > 0.006 && (lifted + swapMass) > 0.0005) {
-      vec3 pickedCol = clamp(pickAccum / pickW, 0.0, 1.0);
-      if (u_physicalMix == 1) pickedCol = rybToRgb01Match(pickedCol, pickLuma / pickW);
+      float invPw = 1.0 / pickW;
+      vec3 pickedCol = (u_physicalMix == 1) ? mixboxFromAccum(pickWAccum, pickRAccum, invPw) : clamp(pickRAccum * invPw, 0.0, 1.0);
       float colTransfer = lifted + swapMass;
       float colorBase = max(prevSelfVol, resVol * (hasSelfCol ? 1.0 : 0.0));
       float totalMass = colorBase + colTransfer;
@@ -601,7 +594,7 @@ void main() {
       resAlpha = 0.0;
     }
     outRes = (row == 1)
-      ? vec4(clamp(resZ, 0.0, ${MAX_HEIGHT.toFixed(1)}), clamp(nextEx, 0.0, 1.0), clamp(resAlpha, 0.0, 1.0), 1.0)
+      ? vec4(clamp(resZ, 0.0, ${MAX_HEIGHT.toFixed(1)}), clamp(nextEx, 0.0, 1.0), clamp(resAlpha, 0.0, 1.0), clamp(localMaxZ, 0.0, ${MAX_HEIGHT.toFixed(1)}))
       : vec4(clamp(resCol, 0.0, 1.0), resVol);
     return;
   }
@@ -609,10 +602,8 @@ void main() {
   if ((pickW > 0.03 || (u_mode == 0 && extPickW > 0.03)) && u_pickupRatio > 0.005) {
     vec3 pickedCol = resCol;
     if (pickW > 0.03) {
-      pickedCol = clamp(pickAccum / pickW, 0.0, 1.0);
-      if (u_physicalMix == 1) {
-        pickedCol = rybToRgb01Match(pickedCol, pickLuma / pickW);
-      }
+      float invPw = 1.0 / pickW;
+      pickedCol = (u_physicalMix == 1) ? mixboxFromAccum(pickWAccum, pickRAccum, invPw) : clamp(pickRAccum * invPw, 0.0, 1.0);
     }
     float avgH = (pickW > 0.03) ? (pickH / max(0.04, pickW)) : (extPickH / max(0.04, extPickW));
     float thickFactor = clamp(0.45 + avgH * 0.08, 0.45, 1.25);
@@ -957,14 +948,7 @@ void main() {
     worldTipPush = sPerp * (aLatP - aLatM);
   }
 
-  // Sample paper surface biome
-  vec4 surf = (u_hasSurface == 1)
-    ? sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix)
-    : vec4(0.5, 0.5, 0.5, 0.0);
-  float sHeight = surf.r;
-  vec2 sSlope = (surf.gb - 0.5) * 2.0;
-  float sCavity = surf.a;
-  vec2 sTangent = vec2(-sSlope.y, sSlope.x);
+  // Surface biome sampling is deferred inside each mode after cheap coverage early-outs!
 
   // =========================================================================
   // MODE 0 (OIL IMPASTO BRUSH)
@@ -977,8 +961,8 @@ void main() {
     float smudgeWeightedSum = 0.0;
     float maxClumpLoad = 0.0;
     float maxClumpSmudge = 0.0;
-    vec3 clumpColAccum = vec3(0.0);
-    float clumpLumaAccum = 0.0;
+    vec4 clumpColWAccum = vec4(0.0);
+    vec3 clumpColRAccum = vec3(0.0);
     float clumpZAccum = 0.0;
     float clumpZWeight = 0.0;
     float clumpWetAccum = 0.0;
@@ -1065,10 +1049,11 @@ void main() {
         float cW = wEff * hairMask * colActive;
         if (cW > 0.0001) {
           if (u_physicalMix == 1) {
-            clumpColAccum += rgbToRyb01(res.rgb) * cW;
-            clumpLumaAccum += rgbLuma(res.rgb) * cW;
+            MixboxLatent lat = mixboxToLatent(res.rgb);
+            clumpColWAccum += lat.w * cW;
+            clumpColRAccum += lat.r * cW;
           } else {
-            clumpColAccum += res.rgb * cW;
+            clumpColRAccum += res.rgb * cW;
           }
           clumpContamAccum += clamp(resZ.b, 0.0, 1.0) * cW;
           clumpColW += cW;
@@ -1103,6 +1088,14 @@ void main() {
       return;
     }
 
+    vec4 surf = (u_hasSurface == 1)
+      ? sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix)
+      : vec4(0.5, 0.5, 0.5, 0.0);
+    float sHeight = surf.r;
+    vec2 sSlope = (surf.gb - 0.5) * 2.0;
+    float sCavity = surf.a;
+    vec2 sTangent = vec2(-sSlope.y, sSlope.x);
+
     float centerMask = smoothstep(0.92, 0.18, absPerp);
     float sideBermMask = smoothstep(0.55, 0.94, absPerp) * smoothstep(1.22, 0.95, absPerp) * rawBodyCov;
     float outerBermMask = clamp(max(edgePileFactor * 0.92, sideBermMask * 0.85), 0.0, 1.0);
@@ -1132,13 +1125,13 @@ void main() {
     hairAvg = mix(hairAvg, 1.0, hairReassemble);
 
     // Continuous capsule sweep weight -> ZERO 3.5px discrete cap striping!
-    float stepTravelFrac = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(2.2, u_radius * 0.30), 0.08, 1.0);
-    float leadSweep = smoothstep(-u_radius * 0.35, u_safeDist + 0.5, proj);
+    float stepTravelFrac = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(1.8, u_radius * 0.28), 0.06, 1.0);
+    float leadSweep = smoothstep(-u_radius * 0.85, u_safeDist + u_radius * 0.25, proj);
     float wakeUpdateW = isSameWake
-      ? clamp(normCov * mix(0.28 * stepTravelFrac, 1.0, leadSweep * stepTravelFrac), 0.0, normCov)
+      ? clamp(normCov * mix(0.42 * stepTravelFrac + 0.18, 1.0, leadSweep * stepTravelFrac), 0.0, normCov)
       : normCov;
     float physWakeW = isSameWake
-      ? clamp(rawBodyCov * mix(0.28 * stepTravelFrac, 1.0, leadSweep * stepTravelFrac), 0.0, rawBodyCov)
+      ? clamp(rawBodyCov * mix(0.42 * stepTravelFrac + 0.18, 1.0, leadSweep * stepTravelFrac), 0.0, rawBodyCov)
       : rawBodyCov;
 
     // Directional shear & multi-tap smudge advection + symmetric local equilibrium:
@@ -1295,8 +1288,8 @@ void main() {
 
     vec3 brushCol = u_tubeColorFallback();
     if (clumpColW > 0.0005) {
-      brushCol = clamp(clumpColAccum / clumpColW, 0.0, 1.0);
-      if (u_physicalMix == 1) brushCol = rybToRgb01Match(brushCol, clumpLumaAccum / clumpColW);
+      float invCcw = 1.0 / clumpColW;
+      brushCol = (u_physicalMix == 1) ? mixboxFromAccum(clumpColWAccum, clumpColRAccum, invCcw) : clamp(clumpColRAccum * invCcw, 0.0, 1.0);
     }
     if (u_hasSurface == 1) {
       float surfTone = (sHeight - 0.5) * u_surfRelief * surfExpose * (10.0 / 255.0);
@@ -1316,7 +1309,7 @@ void main() {
 
     float fullRaw = clamp(normCov * viscCoatMod, 0.0, 1.0) * hairOpacityMod * toothCatch * dryScumbleAlpha * loadAlphaGate;
     float fullStep = isSameWake
-      ? clamp(fullRaw * max(mix(0.26, 0.62, dryStage), wakeUpdateW / max(0.01, normCov)), 0.0, 1.0)
+      ? clamp(fullRaw * max(mix(0.45, 0.72, dryStage), wakeUpdateW / max(0.01, normCov)), 0.0, 1.0)
       : clamp(fullRaw, 0.0, 1.0);
     float opacCeil = clamp(u_strokeOpacity, 0.0, 0.995);
     float glazeStep;
@@ -1324,7 +1317,7 @@ void main() {
       glazeStep = clamp(opacCeil * flowRate * fullRaw, 0.0, 1.0);
     } else {
       float ds = clamp(u_safeDist / max(3.5, u_radius * 1.15), 0.004, 0.65);
-      float wakeW = mix(0.32, 1.0, clamp(wakeUpdateW / max(0.01, normCov), 0.0, 1.0));
+      float wakeW = mix(0.45, 1.0, clamp(wakeUpdateW / max(0.01, normCov), 0.0, 1.0));
       float rateK = -log(max(0.005, 1.0 - opacCeil * flowRate));
       float glazeShape = clamp(normCov * viscCoatMod * mix(1.0, hairOpacityMod * toothCatch, mix(0.30, 0.92, dryStage)) * dryScumbleAlpha * loadAlphaGate, 0.0, 1.0);
       glazeStep = clamp((1.0 - exp(-rateK * ds * wakeW)) * glazeShape, 0.0, 1.0);
@@ -1511,6 +1504,9 @@ void main() {
       return;
     }
     // MODE 3: PAINT SCRAPER / IMPASTO CARVER
+    float sHeight = (u_hasSurface == 1)
+      ? sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix).r
+      : 0.5;
     float crush = pow(u_pressure, 1.15) * (0.45 + 0.55 * u_pressureCrush);
     float poreStay = (u_hasSurface == 1) ? clamp((1.0 - sHeight) * (1.0 - crush) * 0.65, 0.0, 0.60) : 0.0;
     float scrapePow = clamp(maxBladeVert * (0.40 + 0.60 * u_pressure) * u_strokeOpacity * (u_paintSupply <= 0.001 ? 0.0 : (0.15 + 0.85 * u_paintSupply)) * (1.0 - poreStay), 0.0, 1.0);
@@ -1530,126 +1526,8 @@ void main() {
   }
 
   // MODE 1: RIGID RELATIVE AUTO-HOVER PALETTE KNIFE (EVEN Z-HEIGHT DISTRIBUTION + EXCESS SQUEEZE)
-  // Auto-hover senses localMaxZ across the blade footprint: knife always hovers just above localMaxZ at 0% dig,
-  // cuts excess above knifeZ cleanly along the stroke direction (never carves lateral bell streaks!),
-  // and distributes picked-up Z-height paint evenly across the active knife edge. Excess paint squeezes out
-  // just past the lateral boundary of the knife ONLY when genuinely cutting thick impasto or overloading.
-  vec3 localRgbAccum = vec3(0.0);
-  float localLumaAccum = 0.0;
-  float localAlphaAccum = 0.0;
-  float localColW = 0.0;
-  float localVolAccum = 0.0;
-  float localWAccum = 0.0;
-
-  vec3 globalRgbAccum = vec3(0.0);
-  float globalLumaAccum = 0.0;
-  float globalAlphaAccum = 0.0;
-  float globalColW = 0.0;
-  float globalVolSum = 0.0;
-  float globalZSum = 0.0;
-  float globalExSum = 0.0;
-  float globalCnt = 0.0;
-
-  float localMaxZ = 0.0;
-  float knifeWakeSpan = max(u_radius * 2.5, 32.0);
-  float localKernSq = max(12.0, u_radius * u_radius * 0.048);
-
-  for (int i = 0; i < ${MAX_CLUMPS}; i++) {
-    if (i >= u_clumpCount) break;
-    vec4 c0 = texelFetch(u_clumpTex, ivec2(i, 0), 0);
-    vec2 sp = c0.zw;
-    if (inSelWorld(sp) && u_stackHeight == 1) {
-      vec2 spUv = clamp((sp - u_simOrigin) / 1024.0, u_uvClamp.xy, u_uvClamp.zw);
-      vec4 stJ = texture(u_state, spUv);
-      if (!(stJ.b >= 0.0 && stJ.a < -0.5)) {
-        bool wakeJ = (u_prevDistTotal > 0.001) && (stJ.b >= 0.0) && (u_prevDistTotal >= stJ.b) && ((u_prevDistTotal - stJ.b) <= knifeWakeSpan);
-        float zJ = (wakeJ && stJ.a > 0.0) ? stJ.a : max(0.0, stJ.r);
-        localMaxZ = max(localMaxZ, zJ);
-      }
-    }
-
-    vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
-    vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
-    float slotVol = clamp(slotRes.a, 0.0, 1.0);
-    float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
-    bool slotValid = (slotVol > 0.005 && slotAlpha > 0.002);
-    float effSlotVol = slotValid ? slotVol : 0.0;
-    globalVolSum += effSlotVol;
-    globalZSum += slotValid ? max(0.0, slotZ.r) : 0.0;
-    globalExSum += slotValid ? clamp(slotZ.g, 0.0, 1.0) : 0.0;
-    globalCnt += 1.0;
-
-    if (slotValid) {
-      if (u_physicalMix == 1) {
-        globalRgbAccum += rgbToRyb01(slotRes.rgb) * effSlotVol;
-        globalLumaAccum += rgbLuma(slotRes.rgb) * effSlotVol;
-      } else {
-        globalRgbAccum += slotRes.rgb * effSlotVol;
-      }
-      globalAlphaAccum += slotAlpha * effSlotVol;
-      globalColW += effSlotVol;
-    }
-
-    float dBlade = length(wp - sp);
-    float bw = exp(-(dBlade * dBlade) / localKernSq);
-    if (bw > 0.005) {
-      if (slotValid) {
-        float cw = bw * effSlotVol;
-        if (u_physicalMix == 1) {
-          localRgbAccum += rgbToRyb01(slotRes.rgb) * cw;
-          localLumaAccum += rgbLuma(slotRes.rgb) * cw;
-        } else {
-          localRgbAccum += slotRes.rgb * cw;
-        }
-        localAlphaAccum += slotAlpha * cw;
-        localColW += cw;
-      }
-      localVolAccum += effSlotVol * bw;
-      localWAccum += bw;
-    }
-  }
-
-  if (u_stackHeight == 1) {
-    float rProbe1 = u_radius * 0.45;
-    float rProbe2 = u_radius * 0.78;
-    vec2 probeOffsets[9] = vec2[9](
-      vec2(0.0, 0.0), vec2(rProbe1, 0.0), vec2(-rProbe1, 0.0), vec2(0.0, rProbe1), vec2(0.0, -rProbe1),
-      vec2(rProbe2 * 0.7071, rProbe2 * 0.7071), vec2(-rProbe2 * 0.7071, rProbe2 * 0.7071),
-      vec2(rProbe2 * 0.7071, -rProbe2 * 0.7071), vec2(-rProbe2 * 0.7071, -rProbe2 * 0.7071)
-    );
-    for (int k = 0; k < 9; k++) {
-      vec2 sp = u_to + probeOffsets[k];
-      if (inSelWorld(sp)) {
-        vec2 spUv = clamp((sp - u_simOrigin) / 1024.0, u_uvClamp.xy, u_uvClamp.zw);
-        vec4 stC = texture(u_state, spUv);
-        if (!(stC.b >= 0.0 && stC.a < -0.5)) {
-          bool wakeC = (u_prevDistTotal > 0.001) && (stC.b >= 0.0) && (u_prevDistTotal >= stC.b) && ((u_prevDistTotal - stC.b) <= knifeWakeSpan);
-          float zC = (wakeC && stC.a > 0.0) ? stC.a : max(0.0, stC.r);
-          localMaxZ = max(localMaxZ, zC);
-        }
-      }
-    }
-  }
-
-  vec3 globalCol = globalColW > 0.0001 ? clamp(globalRgbAccum / globalColW, 0.0, 1.0) : vec3(0.0);
-  if (globalColW > 0.0001 && u_physicalMix == 1) globalCol = rybToRgb01Match(globalCol, globalLumaAccum / globalColW);
-  float globalAlpha = globalColW > 0.0001 ? clamp(globalAlphaAccum / globalColW, 0.0, 1.0) : 0.0;
-  vec3 localCol = localColW > 0.0001 ? clamp(localRgbAccum / localColW, 0.0, 1.0) : globalCol;
-  if (localColW > 0.0001 && u_physicalMix == 1) localCol = rybToRgb01Match(localCol, localLumaAccum / localColW);
-  float localAlpha = localColW > 0.0001 ? clamp(localAlphaAccum / localColW, 0.0, 1.0) : globalAlpha;
-
-  float globalMass = globalCnt > 0.5 ? clamp(globalVolSum / globalCnt, 0.0, 1.0) : 0.0;
-  float localMass = localWAccum > 0.01 ? clamp(localVolAccum / localWAccum, 0.0, 1.0) : globalMass;
-  // Distribute picked-up Z-height paint volume smoothly across loaded blade regions,
-  // while keeping pigment color & translucency strictly spatial so left & right sides smear simultaneously!
-  float bladeMass = (localWAccum > 0.01 && localColW > 0.0001)
-    ? mix(localMass, globalMass, 0.14)
-    : ((globalColW > 0.0001) ? globalMass * 0.25 : 0.0);
-  vec3 bladeCol = (localColW > 0.0001) ? localCol : globalCol;
-  float bladeAlpha = (localColW > 0.0001) ? localAlpha : globalAlpha;
-  float bladeZCarry = globalCnt > 0.5 ? max(0.0, globalZSum / globalCnt) : 0.0;
-  float bladeCutExcess = globalCnt > 0.5 ? clamp(globalExSum / globalCnt, 0.0, 1.0) : 0.0;
-
+  // Auto-hover reads precomputed localMaxZ from OIL_PICKUP_FS row 1 (.a) to avoid 33 redundant texture fetches per fragment.
+  float localMaxZ = (u_stackHeight == 1) ? texelFetch(u_reservoir, ivec2(0, 1), 0).a : 0.0;
   float bladeCov = smoothstep(0.16, 0.48, maxTipA);
   float bladeMove = smoothstep(0.01, 0.14, u_safeDist);
   float digFrac = clamp(u_pressureCrush * clamp(1.28 - 0.40 * visc, 0.88, 1.28), 0.0, 1.0);
@@ -1662,18 +1540,28 @@ void main() {
   float knifeZ = mix(localMaxZ + hoverMargin, targetZ, engageW);
   float hitTall = smoothstep(knifeZ, knifeZ + max(0.12, min(0.35, localMaxZ * 0.18)), curH);
 
+  // Stationary dab/press: skip clump color math and surface sampling cleanly
+  if (bladeCov > 0.005 && bladeMove <= 0.005) {
+    float initFlatH = (curH > knifeZ) ? mix(curH, knifeZ, bladeCov) : curH;
+    if (u_stackHeight == 0) initFlatH = 0.0;
+    bool dabCut = curH > knifeZ;
+    float dabB = dabCut ? max(srcS.b, u_prevDistTotal) : srcS.b;
+    float dabA = dabCut ? max(srcS.b < -50000.0 ? curH : max(0.0, srcS.a), curH) : srcS.a;
+    outPaint = srcP;
+    outState = vec4(initFlatH, srcS.g, dabB, dabA);
+    return;
+  }
+
+  float localKernSq = max(12.0, u_radius * u_radius * 0.048);
+
   // Lateral Excess Squeeze ONLY outside the active knife shape when plowing thick impasto or overfull crush
   if (bladeCov <= 0.005) {
-    float squeezeSource = max(
-      bladeCutExcess,
-      hitTall * (0.45 + 0.55 * digFrac)
-    );
-    if (squeezeSource <= 0.05 || bladeMove <= 0.01 || engageW <= 0.01 || bladeMass <= 0.01) {
+    if (bladeMove <= 0.01 || engageW <= 0.01) {
       outPaint = srcP;
       outState = srcS;
       return;
     }
-    // Probe inward perpendicular to stroke direction toward the knife body to find lateral edge proximity
+    // Probe perpendicular alignment before scanning reservoir slots
     float segRLen = length(segRVec);
     float latAlign = segRLen > 0.001 ? abs(dot(segRVec, sPerp)) / segRLen : 0.0;
     float latGate = smoothstep(0.28, 0.65, latAlign);
@@ -1682,6 +1570,58 @@ void main() {
       outState = srcS;
       return;
     }
+
+    float sqGlobalVolSum = 0.0;
+    float sqGlobalExSum = 0.0;
+    float sqGlobalCnt = 0.0;
+    float sqGlobalValidW = 0.0;
+    float sqLocalVolAccum = 0.0;
+    float sqLocalWAccum = 0.0;
+    float sqLocalValidW = 0.0;
+
+    for (int i = 0; i < ${MAX_CLUMPS}; i++) {
+      if (i >= u_clumpCount) break;
+      vec2 sp = texelFetch(u_clumpTex, ivec2(i, 0), 0).zw;
+      vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
+      vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
+      float slotVol = clamp(slotRes.a, 0.0, 1.0);
+      float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
+      bool slotValid = (slotVol > 0.005 && slotAlpha > 0.002);
+      float effSlotVol = slotValid ? slotVol : 0.0;
+      sqGlobalVolSum += effSlotVol;
+      sqGlobalExSum += slotValid ? clamp(slotZ.g, 0.0, 1.0) : 0.0;
+      sqGlobalCnt += 1.0;
+      if (slotValid) sqGlobalValidW += effSlotVol;
+
+      vec2 dVec = wp - sp;
+      float d2 = dot(dVec, dVec);
+      if (d2 < localKernSq * 5.3) {
+        float bw = exp(-d2 / localKernSq);
+        if (bw > 0.005) {
+          if (slotValid) sqLocalValidW += bw * effSlotVol;
+          sqLocalVolAccum += effSlotVol * bw;
+          sqLocalWAccum += bw;
+        }
+      }
+    }
+
+    float sqGlobalMass = sqGlobalCnt > 0.5 ? clamp(sqGlobalVolSum / sqGlobalCnt, 0.0, 1.0) : 0.0;
+    float sqLocalMass = sqLocalWAccum > 0.01 ? clamp(sqLocalVolAccum / sqLocalWAccum, 0.0, 1.0) : sqGlobalMass;
+    float sqBladeMass = (sqLocalWAccum > 0.01 && sqLocalValidW > 0.0001)
+      ? mix(sqLocalMass, sqGlobalMass, 0.14)
+      : ((sqGlobalValidW > 0.0001) ? sqGlobalMass * 0.25 : 0.0);
+    float sqCutExcess = sqGlobalCnt > 0.5 ? clamp(sqGlobalExSum / sqGlobalCnt, 0.0, 1.0) : 0.0;
+    float squeezeSource = max(
+      sqCutExcess,
+      hitTall * (0.45 + 0.55 * digFrac)
+    );
+    if (squeezeSource <= 0.05 || sqBladeMass <= 0.01) {
+      outPaint = srcP;
+      outState = srcS;
+      return;
+    }
+
+    // Probe inward perpendicular to stroke direction toward the knife body to find lateral edge proximity
     float latSignOut = dot(segRVec, sPerp) >= 0.0 ? 1.0 : -1.0;
     vec2 inwardDirWorld = -sPerp * latSignOut;
     float reachPx = clamp(2.0 + squeezeSource * min(7.0, u_radius * 0.14) * mix(1.30, 0.78, visc), 2.0, 9.5);
@@ -1708,11 +1648,51 @@ void main() {
       outState = srcS;
       return;
     }
+
+    vec4 sqWAccum = vec4(0.0);
+    vec3 sqRAccum = vec3(0.0);
+    float sqAlphaAccum = 0.0;
+    float sqColW = 0.0;
+    bool useLocalCol = (sqLocalValidW > 0.0001);
+    for (int i = 0; i < ${MAX_CLUMPS}; i++) {
+      if (i >= u_clumpCount) break;
+      vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
+      vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
+      float slotVol = clamp(slotRes.a, 0.0, 1.0);
+      float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
+      if (slotVol <= 0.005 || slotAlpha <= 0.002) continue;
+      float cw = slotVol;
+      if (useLocalCol) {
+        vec2 sp = texelFetch(u_clumpTex, ivec2(i, 0), 0).zw;
+        vec2 dVec = wp - sp;
+        float d2 = dot(dVec, dVec);
+        if (d2 >= localKernSq * 5.3) continue;
+        float bw = exp(-d2 / localKernSq);
+        if (bw <= 0.005) continue;
+        cw = bw * slotVol;
+      }
+      if (u_physicalMix == 1) {
+        MixboxLatent lat = mixboxToLatent(slotRes.rgb);
+        sqWAccum += lat.w * cw;
+        sqRAccum += lat.r * cw;
+      } else {
+        sqRAccum += slotRes.rgb * cw;
+      }
+      sqAlphaAccum += slotAlpha * cw;
+      sqColW += cw;
+    }
+    vec3 bladeCol = vec3(0.0);
+    if (sqColW > 0.0001) {
+      float invSq = 1.0 / sqColW;
+      bladeCol = (u_physicalMix == 1) ? mixboxFromAccum(sqWAccum, sqRAccum, invSq) : clamp(sqRAccum * invSq, 0.0, 1.0);
+    }
+    float bladeAlpha = sqColW > 0.0001 ? clamp(sqAlphaAccum / sqColW, 0.0, 1.0) : 0.0;
+
     float squeezeStep = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(2.0, u_radius * 0.22), 0.16, 0.85);
     float beadSrcA = clamp(max(bladeAlpha, srcP.a * hitTall), 0.0, 1.0);
-    float beadA = clamp(beadMask * (0.32 + 0.62 * bladeMass) * u_paintSupply * u_strokeOpacity * squeezeStep * beadSrcA, 0.0, 0.94);
+    float beadA = clamp(beadMask * (0.32 + 0.62 * sqBladeMass) * u_paintSupply * u_strokeOpacity * squeezeStep * beadSrcA, 0.0, 0.94);
     float beadH = (u_stackHeight == 1)
-      ? clamp(beadMask * squeezeSource * u_impasto * (0.60 + 0.40 * bladeMass) * clamp(0.18 + 0.82 * beadSrcA, 0.0, 1.0) * clamp(0.35 + 0.93 * visc, 0.35, 1.32), 0.0, 4.5)
+      ? clamp(beadMask * squeezeSource * u_impasto * (0.60 + 0.40 * sqBladeMass) * clamp(0.18 + 0.82 * beadSrcA, 0.0, 1.0) * clamp(0.35 + 0.93 * visc, 0.35, 1.32), 0.0, 4.5)
       : 0.0;
     vec4 nextBeadP = srcP;
     if (beadA > 0.004 && u_alphaLock == 0) {
@@ -1733,6 +1713,75 @@ void main() {
     return;
   }
 
+  vec4 localRgbWAccum = vec4(0.0);
+  vec3 localRgbRAccum = vec3(0.0);
+  float localAlphaAccum = 0.0;
+  float localColW = 0.0;
+  float localVolAccum = 0.0;
+  float localWAccum = 0.0;
+
+  vec4 globalRgbWAccum = vec4(0.0);
+  vec3 globalRgbRAccum = vec3(0.0);
+  float globalAlphaAccum = 0.0;
+  float globalColW = 0.0;
+  float globalVolSum = 0.0;
+  float globalZSum = 0.0;
+  float globalCnt = 0.0;
+
+  for (int i = 0; i < ${MAX_CLUMPS}; i++) {
+    if (i >= u_clumpCount) break;
+    vec2 sp = texelFetch(u_clumpTex, ivec2(i, 0), 0).zw;
+    vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
+    vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
+    float slotVol = clamp(slotRes.a, 0.0, 1.0);
+    float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
+    bool slotValid = (slotVol > 0.005 && slotAlpha > 0.002);
+    float effSlotVol = slotValid ? slotVol : 0.0;
+    globalVolSum += effSlotVol;
+    globalZSum += slotValid ? max(0.0, slotZ.r) : 0.0;
+    globalCnt += 1.0;
+
+    vec2 dVec = wp - sp;
+    float d2 = dot(dVec, dVec);
+    float bw = (d2 < localKernSq * 5.3) ? exp(-d2 / localKernSq) : 0.0;
+    if (slotValid) {
+      if (u_physicalMix == 1) {
+        MixboxLatent lat = mixboxToLatent(slotRes.rgb);
+        globalRgbWAccum += lat.w * effSlotVol;
+        globalRgbRAccum += lat.r * effSlotVol;
+        if (bw > 0.005) {
+          float cw = bw * effSlotVol;
+          localRgbWAccum += lat.w * cw;
+          localRgbRAccum += lat.r * cw;
+          localAlphaAccum += slotAlpha * cw;
+          localColW += cw;
+        }
+      } else {
+        globalRgbRAccum += slotRes.rgb * effSlotVol;
+        if (bw > 0.005) {
+          float cw = bw * effSlotVol;
+          localRgbRAccum += slotRes.rgb * cw;
+          localAlphaAccum += slotAlpha * cw;
+          localColW += cw;
+        }
+      }
+      globalAlphaAccum += slotAlpha * effSlotVol;
+      globalColW += effSlotVol;
+    }
+    if (bw > 0.005) {
+      localVolAccum += effSlotVol * bw;
+      localWAccum += bw;
+    }
+  }
+
+  float globalMass = globalCnt > 0.5 ? clamp(globalVolSum / globalCnt, 0.0, 1.0) : 0.0;
+  float localMass = localWAccum > 0.01 ? clamp(localVolAccum / localWAccum, 0.0, 1.0) : globalMass;
+  // Distribute picked-up Z-height paint volume smoothly across loaded blade regions,
+  // while keeping pigment color & translucency strictly spatial so left & right sides smear simultaneously!
+  float bladeMass = (localWAccum > 0.01 && localColW > 0.0001)
+    ? mix(localMass, globalMass, 0.14)
+    : ((globalColW > 0.0001) ? globalMass * 0.25 : 0.0);
+
   // If blade is clean (no picked-up paint) AND canvas height is at/below knifeZ (or hovering at 0%), glide untouched!
   if ((bladeMass <= 0.005 || engageW <= 0.005) && curH <= knifeZ + 0.002 && (u_stackHeight == 1 || digFrac < 0.72)) {
     outPaint = srcP;
@@ -1740,16 +1789,21 @@ void main() {
     return;
   }
 
-  if (bladeMove <= 0.005) {
-    float initFlatH = (curH > knifeZ) ? mix(curH, knifeZ, bladeCov) : curH;
-    if (u_stackHeight == 0) initFlatH = 0.0;
-    bool dabCut = curH > knifeZ;
-    float dabB = dabCut ? max(srcS.b, u_prevDistTotal) : srcS.b;
-    float dabA = dabCut ? max(srcS.b < -50000.0 ? curH : max(0.0, srcS.a), curH) : srcS.a;
-    outPaint = srcP;
-    outState = vec4(initFlatH, srcS.g, dabB, dabA);
-    return;
+  vec3 bladeCol;
+  float bladeAlpha;
+  if (localColW > 0.0001) {
+    float invLcw = 1.0 / localColW;
+    bladeCol = (u_physicalMix == 1) ? mixboxFromAccum(localRgbWAccum, localRgbRAccum, invLcw) : clamp(localRgbRAccum * invLcw, 0.0, 1.0);
+    bladeAlpha = clamp(localAlphaAccum * invLcw, 0.0, 1.0);
+  } else if (globalColW > 0.0001) {
+    float invGcw = 1.0 / globalColW;
+    bladeCol = (u_physicalMix == 1) ? mixboxFromAccum(globalRgbWAccum, globalRgbRAccum, invGcw) : clamp(globalRgbRAccum * invGcw, 0.0, 1.0);
+    bladeAlpha = clamp(globalAlphaAccum * invGcw, 0.0, 1.0);
+  } else {
+    bladeCol = vec3(0.0);
+    bladeAlpha = 0.0;
   }
+  float bladeZCarry = globalCnt > 0.5 ? max(0.0, globalZSum / globalCnt) : 0.0;
 
   // Canvas-level scrape factor: active only when blade presses down right onto/into canvas relief
   float nearCanvas = 1.0 - smoothstep(0.08, 0.95, knifeZ);
@@ -1799,15 +1853,22 @@ void main() {
   float kd11 = fract(sin(dot(kdC + vec2(1.0, 1.0), vec2(419.2, 371.9))) * 43758.5453);
   float dragFibers = mix(mix(kd00, kd10, kdF.x), mix(kd01, kd11, kdF.x), kdF.y);
 
+  // Determine whether canvas surface texture is covered by an existing paint layer
+  // On bare canvas -> break on canvas surface texture. On existing paint -> break on layer heightmap!
+  float layerCover = clamp(max(smoothstep(0.10, 0.58, srcP.a), smoothstep(0.03, 0.28, curH)), 0.0, 1.0);
+  float sHeight = 0.5;
+  float sCavity = 0.0;
+  if (u_hasSurface == 1 && layerCover < 0.999) {
+    vec4 surf = sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
+    sHeight = surf.r;
+    sCavity = surf.a;
+  }
+
   float rawPaperH = (u_hasSurface == 1)
     ? clamp(sHeight * 0.80 + (1.0 - sCavity) * 0.20, 0.0, 1.0)
     : clamp(0.28 + 0.44 * fineGrain + 0.28 * broadGrain, 0.0, 1.0);
   float filmLevel = clamp(bladeMass * (0.82 + 0.18 * max(u_pressure, digFrac)), 0.0, 1.0);
   float dryProg = clamp((0.72 - filmLevel) / 0.70, 0.0, 1.0);
-
-  // Determine whether canvas surface texture is covered by an existing paint layer
-  // On bare canvas -> break on canvas surface texture. On existing paint -> break on layer heightmap!
-  float layerCover = clamp(max(smoothstep(0.10, 0.58, srcP.a), smoothstep(0.03, 0.28, curH)), 0.0, 1.0);
 
   float knifeResist = (u_hasSurface == 1) ? clamp(0.32 + 0.68 * u_surfResist, 0.0, 1.0) : 1.0;
   float knifeShieldBias = smoothstep(0.0, 0.12, u_heightShield);
@@ -2212,6 +2273,11 @@ export class GpuOilSolver {
     this._latestResSummary = null;
     this._resOnReady = [];
     this._resPollRafId = null;
+
+    this._inMoveBatch = false;
+    this._batchStepCount = 0;
+    this._batchBounds = null;
+    this._batchSingleWork = null;
 
     if (!opts.deferCompile) {
       this.ensureReadySync();
@@ -3676,7 +3742,7 @@ export class GpuOilSolver {
     return tiles;
   }
 
-  _storeTilesAndUpdateChunks(engine, tiles, workX, workY, boxW, boxH, apron) {
+  _storeTilesFromWork(tiles, workX, workY, boxW, boxH, apron) {
     const gl = this.gl;
     const paintTex = this._srcPaint().tex;
     const stateTex = this._srcState().tex;
@@ -3726,6 +3792,16 @@ export class GpuOilSolver {
       gl.bindTexture(gl.TEXTURE_2D, stateTex);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  _blitLitToChunks(engine, workX, workY, boxW, boxH, apron) {
+    const gl = this.gl;
+    const innerX = workX + apron;
+    const innerY = workY + apron;
+    const innerW = Math.max(1, boxW - apron * 2);
+    const innerH = Math.max(1, boxH - apron * 2);
 
     const layer = this._strokeLayer >= 0 ? this._strokeLayer : engine.activeLayer;
     const sCX = engine.isStatic ? 0 : Math.floor(innerX / engine.chunkSize);
@@ -3733,6 +3809,8 @@ export class GpuOilSolver {
     const sCY = engine.isStatic ? 0 : Math.floor(innerY / engine.chunkSize);
     const eCY = engine.isStatic ? 0 : Math.floor((innerY + innerH - 1) / engine.chunkSize);
 
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(this.gpuRenderer.vao);
     gl.useProgram(this.progRectMap);
     gl.uniform4f(this.rectLocs.u_srcRect, innerX, innerY, innerW, innerH);
     gl.uniform4f(
@@ -3815,6 +3893,140 @@ export class GpuOilSolver {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
+  _storeTilesAndUpdateChunks(engine, tiles, workX, workY, boxW, boxH, apron) {
+    this._storeTilesFromWork(tiles, workX, workY, boxW, boxH, apron);
+    this._blitLitToChunks(engine, workX, workY, boxW, boxH, apron);
+  }
+
+  _runLightPass(workX, workY, boxW, boxH, apron, selInfo, hasSurf, surfU, surfTex, shadeParams) {
+    const gl = this.gl;
+    const texel = 1.0 / WORK_SIZE;
+    const minU = 0.5 * texel;
+    const minV = 0.5 * texel;
+    const maxU = (boxW - 0.5) * texel;
+    const maxV = (boxH - 0.5) * texel;
+    const hasSelMask = (selInfo && selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
+    const selTex = hasSelMask ? selInfo.tex : this.tipTex;
+    const selRect = (selInfo && selInfo.rect) ? selInfo.rect : [0, 0, 1, 1];
+
+    const imp = shadeParams.impasto <= 0.005 ? 0.0 : shadeParams.impasto;
+    const doShade = (shadeParams.isShading && (imp > 0.005 || shadeParams.gloss > 0.005)) ? 1 : 0;
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(this.gpuRenderer.vao);
+    gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(apron, apron, Math.max(1, boxW - apron * 2), Math.max(1, boxH - apron * 2));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workLit.fbo);
+    gl.useProgram(this.progLight);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this._srcPaint().tex);
+    gl.uniform1i(this.lightLocs.u_paint, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this._srcState().tex);
+    gl.uniform1i(this.lightLocs.u_state, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurf ? surfTex.mapTex : getDummySurfaceArrayTex(gl));
+    gl.uniform1i(this.lightLocs.u_surfaceMap, 2);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, selTex);
+    gl.uniform1i(this.lightLocs.u_selMask, 3);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.workOrigLit.tex);
+    gl.uniform1i(this.lightLocs.u_origLit, 4);
+
+    gl.uniform2f(this.lightLocs.u_texel, texel, texel);
+    gl.uniform4f(this.lightLocs.u_uvClamp, minU, minV, maxU, maxV);
+    gl.uniform1i(this.lightLocs.u_doShade, doShade);
+    gl.uniform1f(this.lightLocs.u_bumpScale, imp * 0.52);
+    gl.uniform1f(this.lightLocs.u_diffIntensity, imp * 1.15);
+    gl.uniform1f(this.lightLocs.u_rimMax, imp * 32.0);
+    gl.uniform1f(this.lightLocs.u_specScale, imp <= 0.005 ? 0.0 : shadeParams.gloss);
+    gl.uniform1i(this.lightLocs.u_hasSurface, hasSurf ? 1 : 0);
+    gl.uniform2f(this.lightLocs.u_simOrigin, workX, workY);
+    gl.uniform1f(this.lightLocs.u_surfaceInvScale, surfU.invScale || (1.0 / 320.0));
+    gl.uniform1f(this.lightLocs.u_surfaceBiomeMix, surfU.biomeMix ?? 0.88);
+    gl.uniform1f(this.lightLocs.u_surfaceAllowRotate, surfU.allowRotate ?? 1.0);
+    gl.uniform1f(this.lightLocs.u_surfaceScaleSpread, surfU.scaleSpread ?? 1.0);
+    gl.uniform1f(this.lightLocs.u_surfacePatchMix, surfU.patchMix ?? 0.58);
+    gl.uniform1f(this.lightLocs.u_surfaceSeed, surfU.seed ?? 1337);
+    gl.uniform1f(this.lightLocs.u_surfaceDebrisOffMask, surfU.debrisOffMask ?? 0.0);
+    gl.uniform1f(this.lightLocs.u_surfRelief, surfU.relief ?? 0.0);
+    gl.uniform1f(this.lightLocs.u_heightShield, shadeParams.heightShield !== undefined ? shadeParams.heightShield : 0.65);
+    gl.uniform1i(this.lightLocs.u_hasSelMask, hasSelMask);
+    gl.uniform4f(this.lightLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  _resetMoveBatch() {
+    this._inMoveBatch = false;
+    this._batchStepCount = 0;
+    this._batchBounds = null;
+    this._batchSingleWork = null;
+  }
+
+  beginMoveBatch() {
+    this._inMoveBatch = true;
+    this._batchStepCount = 0;
+    this._batchBounds = null;
+    this._batchSingleWork = null;
+  }
+
+  _flushMoveBatch(engine) {
+    const count = this._batchStepCount;
+    const bounds = this._batchBounds;
+    const single = this._batchSingleWork;
+    this._batchStepCount = 0;
+    this._batchBounds = null;
+    this._batchSingleWork = null;
+    if (count <= 0 || !bounds || !engine || !this.ready || !this.gl || this.gl.isContextLost()) return;
+
+    const apron = 2;
+    if (count === 1 && single) {
+      this._runLightPass(
+        single.workX, single.workY, single.boxW, single.boxH, apron,
+        single.selInfo, single.hasSurf, single.surfU, single.surfTex,
+        this.lastShadeParams
+      );
+      this._blitLitToChunks(engine, single.workX, single.workY, single.boxW, single.boxH, apron);
+      this.gpuRenderer.requestRender();
+      return;
+    }
+
+    const workX = bounds.minX - apron;
+    const workY = bounds.minY - apron;
+    const boxW = Math.min(WORK_SIZE, Math.max(8, (bounds.maxX - bounds.minX) + apron * 2));
+    const boxH = Math.min(WORK_SIZE, Math.max(8, (bounds.maxY - bounds.minY) + apron * 2));
+    const selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
+    if (selInfo.mode === 'allOutside') return;
+
+    const tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH);
+    if (tiles.length === 0) return;
+
+    const gl = this.gl;
+    const surfMgr = engine.surfaceManager;
+    const surfU = surfMgr ? surfMgr.getShaderUniforms() : { active: false };
+    const surfTex = surfU.active ? surfMgr.ensureGpuTextures(gl) : { mapTex: null };
+    const hasSurf = !!(surfU.active && surfTex.mapTex);
+
+    this._runLightPass(
+      workX, workY, boxW, boxH, apron,
+      selInfo, hasSurf, surfU, surfTex,
+      this.lastShadeParams
+    );
+    this._blitLitToChunks(engine, workX, workY, boxW, boxH, apron);
+    this.gpuRenderer.requestRender();
+  }
+
+  endMoveBatch(engine) {
+    this._flushMoveBatch(engine);
+    this._inMoveBatch = false;
+  }
+
   beginStroke(engine, _startPoint, tipRaw, tipBump, tipGray, tipVersion, initColor01, initLoad01, resetReservoir) {
     if (!this.ready || !this.gl || this.gl.isContextLost()) return false;
     if (this.hasPendingCommits()) {
@@ -3868,6 +4080,19 @@ export class GpuOilSolver {
       if (workX + boxW <= -halfW || workX >= halfW || workY + boxH <= -halfH || workY >= halfH) return;
     }
 
+    const innerMinX = workX + apron;
+    const innerMinY = workY + apron;
+    const innerMaxX = workX + boxW - apron;
+    const innerMaxY = workY + boxH - apron;
+
+    if (this._inMoveBatch && this._batchStepCount > 0 && this._batchBounds) {
+      const uW = Math.max(this._batchBounds.maxX, innerMaxX) - Math.min(this._batchBounds.minX, innerMinX) + apron * 2;
+      const uH = Math.max(this._batchBounds.maxY, innerMaxY) - Math.min(this._batchBounds.minY, innerMinY) + apron * 2;
+      if (uW > WORK_SIZE || uH > WORK_SIZE) {
+        this._flushMoveBatch(engine);
+      }
+    }
+
     const selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
     if (selInfo.mode === 'allOutside') return;
     const hasSelMask = (selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
@@ -3911,7 +4136,7 @@ export class GpuOilSolver {
     const surfU = surfMgr ? surfMgr.getShaderUniforms() : { active: false };
     const surfTex = surfU.active ? surfMgr.ensureGpuTextures(gl) : { mapTex: null };
     const hasSurf = !!(surfU.active && surfTex.mapTex);
-    const nSteps = Math.max(1, Math.min(30, Math.ceil(params.safeDist / 0.55)));
+    const nSteps = Math.max(1, Math.min(30, Math.ceil(params.safeDist / 0.40)));
 
     if (isSponge) {
       if (!this._ensureAux('progSpongePickup') || !this._ensureAux('progSpongeDeposit')) return false;
@@ -4180,52 +4405,29 @@ export class GpuOilSolver {
       this._swapWork();
     }
 
+    if (this._inMoveBatch) {
+      this._storeTilesFromWork(tiles, workX, workY, boxW, boxH, apron);
+      this._batchStepCount++;
+      if (!this._batchBounds) {
+        this._batchBounds = { minX: innerMinX, minY: innerMinY, maxX: innerMaxX, maxY: innerMaxY };
+      } else {
+        if (innerMinX < this._batchBounds.minX) this._batchBounds.minX = innerMinX;
+        if (innerMinY < this._batchBounds.minY) this._batchBounds.minY = innerMinY;
+        if (innerMaxX > this._batchBounds.maxX) this._batchBounds.maxX = innerMaxX;
+        if (innerMaxY > this._batchBounds.maxY) this._batchBounds.maxY = innerMaxY;
+      }
+      this._batchSingleWork = (this._batchStepCount === 1)
+        ? { workX, workY, boxW, boxH, selInfo, hasSurf, surfU, surfTex }
+        : null;
+      return;
+    }
+
     // 4. 3x3 Sobel + Cavity AO + Wet Specular Lighting Pass
-    const imp = shadeImpasto <= 0.005 ? 0.0 : shadeImpasto;
-    const doShade = (params.isShading && (imp > 0.005 || params.gloss > 0.005)) ? 1 : 0;
-    gl.scissor(apron, apron, Math.max(1, boxW - apron * 2), Math.max(1, boxH - apron * 2));
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.workLit.fbo);
-    gl.useProgram(this.progLight);
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this._srcPaint().tex);
-    gl.uniform1i(this.lightLocs.u_paint, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this._srcState().tex);
-    gl.uniform1i(this.lightLocs.u_state, 1);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurf ? surfTex.mapTex : getDummySurfaceArrayTex(gl));
-    gl.uniform1i(this.lightLocs.u_surfaceMap, 2);
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, selTex);
-    gl.uniform1i(this.lightLocs.u_selMask, 3);
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.workOrigLit.tex);
-    gl.uniform1i(this.lightLocs.u_origLit, 4);
-
-    gl.uniform2f(this.lightLocs.u_texel, texel, texel);
-    gl.uniform4f(this.lightLocs.u_uvClamp, minU, minV, maxU, maxV);
-    gl.uniform1i(this.lightLocs.u_doShade, doShade);
-    gl.uniform1f(this.lightLocs.u_bumpScale, imp * 0.52);
-    gl.uniform1f(this.lightLocs.u_diffIntensity, imp * 1.15);
-    gl.uniform1f(this.lightLocs.u_rimMax, imp * 32.0);
-    gl.uniform1f(this.lightLocs.u_specScale, imp <= 0.005 ? 0.0 : params.gloss);
-    gl.uniform1i(this.lightLocs.u_hasSurface, hasSurf ? 1 : 0);
-    gl.uniform2f(this.lightLocs.u_simOrigin, workX, workY);
-    gl.uniform1f(this.lightLocs.u_surfaceInvScale, surfU.invScale || (1.0 / 320.0));
-    gl.uniform1f(this.lightLocs.u_surfaceBiomeMix, surfU.biomeMix ?? 0.88);
-    gl.uniform1f(this.lightLocs.u_surfaceAllowRotate, surfU.allowRotate ?? 1.0);
-    gl.uniform1f(this.lightLocs.u_surfaceScaleSpread, surfU.scaleSpread ?? 1.0);
-    gl.uniform1f(this.lightLocs.u_surfacePatchMix, surfU.patchMix ?? 0.58);
-    gl.uniform1f(this.lightLocs.u_surfaceSeed, surfU.seed ?? 1337);
-    gl.uniform1f(this.lightLocs.u_surfaceDebrisOffMask, surfU.debrisOffMask ?? 0.0);
-    gl.uniform1f(this.lightLocs.u_surfRelief, surfU.relief ?? 0.0);
-    gl.uniform1f(this.lightLocs.u_heightShield, params.heightShield !== undefined ? params.heightShield : 0.65);
-    gl.uniform1i(this.lightLocs.u_hasSelMask, hasSelMask);
-    gl.uniform4f(this.lightLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
-
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    gl.activeTexture(gl.TEXTURE0);
+    this._runLightPass(
+      workX, workY, boxW, boxH, apron,
+      selInfo, hasSurf, surfU, surfTex,
+      this.lastShadeParams
+    );
 
     // 5. Save tile state & update chunk textures immediately
     this._storeTilesAndUpdateChunks(engine, tiles, workX, workY, boxW, boxH, apron);
@@ -4517,6 +4719,21 @@ export class GpuOilSolver {
       chunkRevs,
       lastUsed: ++this._passiveTick
     });
+    this._trimPassiveArchive();
+  }
+
+  _trimPassiveArchive() {
+    if (this.passiveTiles.size <= MAX_PASSIVE_TILES) return;
+    const entries = [];
+    this.passiveTiles.forEach((v, k) => {
+      if (v) entries.push({ k, lastUsed: v.lastUsed || 0 });
+    });
+    if (entries.length <= MAX_PASSIVE_TILES) return;
+    entries.sort((a, b) => a.lastUsed - b.lastUsed);
+    const toRemove = entries.length - MAX_PASSIVE_TILES;
+    for (let i = 0; i < toRemove; i++) {
+      this.passiveTiles.delete(entries[i].k);
+    }
   }
 
   _dispatchNextTilePBOs(maxTiles = 2) {
@@ -4687,7 +4904,7 @@ export class GpuOilSolver {
     }
 
     if (this._pendingTileQueue.length > 0 && (performance.now() - tStart) < ASYNC_FRAME_BUDGET_MS) {
-      this._dispatchNextTilePBOs(2);
+      this._dispatchNextTilePBOs(4);
     }
 
     if (this.hasPendingCommits()) {
@@ -4936,7 +5153,7 @@ export class GpuOilSolver {
     if (mustSync) {
       this.flushPendingCommits(engine);
     } else {
-      this._dispatchNextTilePBOs(2);
+      this._dispatchNextTilePBOs(4);
       this._scheduleCommitPump(engine);
     }
   }
@@ -5031,6 +5248,7 @@ export class GpuOilSolver {
   endStroke(engine, syncImmediate = false) {
     if (!this.ready || !this.active) return;
 
+    this.endMoveBatch(engine);
     this._commitTilesToChunks(engine, syncImmediate);
     this.touchedChunks.clear();
 
@@ -5039,6 +5257,7 @@ export class GpuOilSolver {
   }
 
   cancel(engine = null, restoreDirty = true) {
+    this._resetMoveBatch();
     this._discardPendingCommits();
     this._discardReservoirReads();
     const targetEngine = engine || (this.gpuRenderer ? this.gpuRenderer.engine : null);

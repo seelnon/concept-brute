@@ -957,6 +957,23 @@ export function clearOilPassiveArchive(engine, layerIndex = null) {
   }
 }
 
+export function clearOilHeightMap(engine) {
+  if (!engine || engine.isDrawing) return false;
+  const solver = engine.gpuRenderer?.oilSolver;
+  if (!solver || solver.active) return false;
+  if (typeof solver.flushPendingCommits === 'function' && solver.hasPendingCommits?.()) {
+    solver.flushPendingCommits(engine);
+  }
+  if (typeof solver.clearPassiveArchive === 'function') {
+    solver.clearPassiveArchive(engine, engine.activeLayer);
+  }
+  if (typeof solver.trimPooledResources === 'function') {
+    solver.trimPooledResources({ aggressive: false });
+  }
+  engine.gpuRenderer?.requestRender?.();
+  return true;
+}
+
 function getModeInt(modeStr) {
   if (modeStr === 'spatula') return 1;
   if (modeStr === 'blender') return 2;
@@ -1211,7 +1228,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
       flowDepleteScale,
       isRigidBlade,
       clumpSizeScale: isRigidBlade ? 1.0 : clumpSizeScale,
-      snapRot: didSnapAngle
+      snapRot: didSnapAngle || isDab
     });
     const viscSpreadPad = (modeInt === 0) ? ((1.0 - viscosity) * pressureCrush * Math.pow(effPressure, 1.1) * 0.36) : 0.0;
     sweepR = isRigidBlade ? (radius * 1.38) : (radius * (1.28 + _bristleModel.splayMemory * 0.48 + viscSpreadPad));
@@ -1361,8 +1378,10 @@ function runOilSegmentSubdivided(engine, ob, from, to, radius, opacity, baseColo
   const targetV = ob.vFactor || 0.0;
   const startV = ob.curVFactor ?? targetV;
   const avgR = (startR + radius) * 0.5;
-  const maxSubLen = Math.max(0.95, Math.min(2.0, avgR * 0.075));
-  const nSub = dist > maxSubLen ? Math.min(20, Math.ceil(dist / maxSubLen)) : 1;
+  const spacingRatio = Math.max(0.002, Math.min(0.08, engine?.brush?.spacing ?? 0.05));
+  const spScale = Math.max(0.35, spacingRatio / 0.05);
+  const maxSubLen = Math.max(1.25, Math.min(2.4, avgR * 0.085) * spScale);
+  const nSub = dist > maxSubLen ? Math.min(28, Math.ceil(dist / maxSubLen)) : 1;
   if (nSub <= 1) {
     runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, targetV);
     ob.curRadius = radius;
@@ -1398,8 +1417,8 @@ function runSmoothedBezier(engine, ob, a, ctrl, b, radius, opacity, baseColor, p
     const dot = (dx1 * dx2 + dy1 * dy2) / (len1 * len2);
     const clampedDot = dot < -1 ? -1 : (dot > 1 ? 1 : dot);
     const angle = Math.acos(clampedDot);
-    if (angle > 0.12) {
-      subSteps = Math.min(5, Math.max(2, Math.ceil(angle / 0.14)));
+    if (angle > 0.06) {
+      subSteps = Math.min(8, Math.max(2, Math.ceil(angle / 0.10)));
     }
   }
 
@@ -1428,6 +1447,7 @@ export function paintOilOnChunks(engine, from, to, size, opacity, color, pressur
     startOilPaintStroke(engine, from);
   }
   const ob = engine.activeOilBrush;
+  const isFirstMove = !ob.hasPainted;
   ob.hasPainted = true;
   ob.vFactor = vFactor || 0.0;
 
@@ -1465,16 +1485,52 @@ export function paintOilOnChunks(engine, from, to, size, opacity, color, pressur
     return;
   }
 
-  if (!ob.p1) {
-    const mid = { x: (ob.p0.x + targetToX) * 0.5, y: (ob.p0.y + targetToY) * 0.5 };
-    runOilSegmentSubdivided(engine, ob, ob.p0, mid, radius, opacity, baseColor, pressure);
-    ob.p1 = { x: targetToX, y: targetToY };
-    ob.midPrev = mid;
-  } else {
-    const midNext = { x: (ob.p1.x + targetToX) * 0.5, y: (ob.p1.y + targetToY) * 0.5 };
-    runSmoothedBezier(engine, ob, ob.midPrev, ob.p1, midNext, radius, opacity, baseColor, pressure);
-    ob.p1 = { x: targetToX, y: targetToY };
-    ob.midPrev = midNext;
+  const spacingRatio = engine?.brush?.spacing !== undefined ? engine.brush.spacing : 0.05;
+  const solver = ob.useGpu ? getGpuOilSolver(engine) : null;
+  if (solver && solver.active) solver.beginMoveBatch();
+  try {
+    if (spacingRatio > 0.08) {
+      const stepSp = Math.max(2.0, radius * 2.0 * spacingRatio);
+      const prevPt = ob.lastPos || ob.p0;
+      const segDx = targetToX - prevPt.x;
+      const segDy = targetToY - prevPt.y;
+      const segLen = Math.hypot(segDx, segDy);
+      const dirX = segLen > 0.0001 ? segDx / segLen : (ob.prevDir?.x ?? 1.0);
+      const dirY = segLen > 0.0001 ? segDy / segLen : (ob.prevDir?.y ?? 0.0);
+      const nDabs = segLen >= stepSp ? Math.min(24, Math.floor(segLen / stepSp)) : 1;
+      const dabDist = Math.max(0.6, Math.min(2.0, radius * 0.05));
+      if (isFirstMove) {
+        const startFrom = { x: prevPt.x - dirX * dabDist, y: prevPt.y - dirY * dabDist };
+        runOilStep(engine, ob, startFrom, prevPt, radius, opacity, baseColor, pressure, vFactor, true);
+      }
+      for (let i = 1; i <= nDabs; i++) {
+        const t = i / nDabs;
+        const pt = i === nDabs ? { x: targetToX, y: targetToY } : {
+          x: prevPt.x + segDx * t,
+          y: prevPt.y + segDy * t
+        };
+        const dabFrom = { x: pt.x - dirX * dabDist, y: pt.y - dirY * dabDist };
+        runOilStep(engine, ob, dabFrom, pt, radius, opacity, baseColor, pressure, vFactor, true);
+      }
+      ob.curRadius = radius;
+      ob.curPressure = pressure;
+      ob.curVFactor = vFactor || 0.0;
+      ob.p0 = { x: targetToX, y: targetToY };
+      ob.midPrev = { x: targetToX, y: targetToY };
+      ob.p1 = null;
+    } else if (!ob.p1) {
+      const mid = { x: (ob.p0.x + targetToX) * 0.5, y: (ob.p0.y + targetToY) * 0.5 };
+      runOilSegmentSubdivided(engine, ob, ob.p0, mid, radius, opacity, baseColor, pressure);
+      ob.p1 = { x: targetToX, y: targetToY };
+      ob.midPrev = mid;
+    } else {
+      const midNext = { x: (ob.p1.x + targetToX) * 0.5, y: (ob.p1.y + targetToY) * 0.5 };
+      runSmoothedBezier(engine, ob, ob.midPrev, ob.p1, midNext, radius, opacity, baseColor, pressure);
+      ob.p1 = { x: targetToX, y: targetToY };
+      ob.midPrev = midNext;
+    }
+  } finally {
+    if (solver && solver.active) solver.endMoveBatch(engine);
   }
 
   ob.lastPos = { x: targetToX, y: targetToY };
@@ -1482,7 +1538,7 @@ export function paintOilOnChunks(engine, from, to, size, opacity, color, pressur
   ob.lastPressure = pressure;
 
   const nowTs = performance.now();
-  if (!ob._lastPreviewTime || (nowTs - ob._lastPreviewTime) >= 45) {
+  if (!ob._lastPreviewTime || (nowTs - ob._lastPreviewTime) >= 90) {
     ob._lastPreviewTime = nowTs;
     renderOilBristlePreview(engine, !!ob.useGpu, false);
   }

@@ -1,4 +1,5 @@
 import { wasmCore } from './wasm/wasmBridge.js';
+import { mixboxLerp255, mixboxLerpHex, GLSL_MIXBOX_MIX } from './mixbox.js';
 
 export function clamp(v, min, max) {
     return v < min ? min : (v > max ? max : v);
@@ -631,30 +632,8 @@ export function mixColorsSpace(hex1, hex2, ratio = 0.5, space = 'ryb') {
         return rgbToHex(out.r, out.g, out.b);
     }
 
-    // Default: 'ryb' painterly mixing (Yellow + Blue = vivid Green!)
-    const p1 = rgbToRyb(c1.r, c1.g, c1.b);
-    const p2 = rgbToRyb(c2.r, c2.g, c2.b);
-    let r = p1.r * (1 - t) + p2.r * t;
-    let y = p1.y * (1 - t) + p2.y * t;
-    let b = p1.b * (1 - t) + p2.b * t;
-
-    // Pigment saturation compensation for pure 2-primary mixes (Y+B, R+Y, R+B)
-    // without distorting neutral/black/complement mixes where min(r,y,b) > 0
-    const max1 = Math.max(p1.r, p1.y, p1.b);
-    const max2 = Math.max(p2.r, p2.y, p2.b);
-    const targetMax = max1 * (1 - t) + max2 * t;
-    const rawMax = Math.max(r, y, b);
-    const rawMin = Math.min(r, y, b);
-    if (rawMax > 1 && targetMax > rawMax) {
-        const chromaWeight = clamp(1 - (rawMin / 35), 0, 1);
-        const scale = 1 + ((targetMax / rawMax) - 1) * chromaWeight;
-        r = clamp(r * scale, 0, 100);
-        y = clamp(y * scale, 0, 100);
-        b = clamp(b * scale, 0, 100);
-    }
-
-    const out = rybToRgb(r, y, b);
-    return rgbToHex(out.r, out.g, out.b);
+    // Default: 'ryb' painterly spectral pigment mixing (Mixbox Kubelka-Munk)
+    return mixboxLerpHex(hex1, hex2, t).toUpperCase();
 }
 
 export function shiftColorSpace(hex, hDelta = 0, sDelta = 0, lDelta = 0, space = 'hsl') {
@@ -929,128 +908,10 @@ export function ryb01ToRgb255(rn, yn, bn, out, off = 0) {
 }
 
 export function mixRgb255Ryb(r1, g1, b1, r2, g2, b2, t, out = _rybTmp, off = 0) {
-    if (t <= 0) {
-        out[off] = r1; out[off + 1] = g1; out[off + 2] = b1;
-        return out;
-    }
-    if (t >= 1) {
-        out[off] = r2; out[off + 1] = g2; out[off + 2] = b2;
-        return out;
-    }
-    rgb255ToRyb01(r1, g1, b1, _rybTmp, 0);
-    rgb255ToRyb01(r2, g2, b2, _rybTmp, 3);
-    const inv = 1.0 - t;
-    ryb01ToRgb255(
-        _rybTmp[0] * inv + _rybTmp[3] * t,
-        _rybTmp[1] * inv + _rybTmp[4] * t,
-        _rybTmp[2] * inv + _rybTmp[5] * t,
-        out,
-        off
-    );
-    const l1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
-    const l2 = 0.299 * r2 + 0.587 * g2 + 0.114 * b2;
-    const targetL = l1 * inv + l2 * t;
-    const curL = 0.299 * out[off] + 0.587 * out[off + 1] + 0.114 * out[off + 2];
-    if (curL > 0.05 && curL < targetL) {
-        const sc = Math.min(2.4, targetL / curL);
-        let nr = out[off] * sc;
-        let ng = out[off + 1] * sc;
-        let nb = out[off + 2] * sc;
-        const mx = nr > ng ? (nr > nb ? nr : nb) : (ng > nb ? ng : nb);
-        if (mx > 255.0) {
-            const k = 255.0 / mx;
-            nr *= k;
-            ng *= k;
-            nb *= k;
-        }
-        out[off] = nr;
-        out[off + 1] = ng;
-        out[off + 2] = nb;
-    }
-    return out;
+    return mixboxLerp255(r1, g1, b1, r2, g2, b2, t, out, off);
 }
 
-export const GLSL_RYB_MIX = `
-float rgbLuma(vec3 c) {
-  return dot(c, vec3(0.299, 0.587, 0.114));
-}
+export const GLSL_RYB_MIX = GLSL_MIXBOX_MIX;
+export { GLSL_MIXBOX_MIX };
 
-vec3 rgbToRyb01(vec3 c) {
-  float w = min(c.r, min(c.g, c.b));
-  vec3 d = max(c - w, vec3(0.0));
-  float maxRGB = max(d.r, max(d.g, d.b));
-  float y = min(d.r, d.g);
-  float r = d.r - y;
-  float g = d.g - y;
-  float b = d.b;
-  if (b > 0.0 && g > 0.0) {
-    b *= 0.5;
-    g *= 0.5;
-  }
-  y += g;
-  b += g;
-  float maxRYB = max(r, max(y, b));
-  if (maxRYB > 0.00001) {
-    float n = maxRGB / maxRYB;
-    r *= n; y *= n; b *= n;
-  }
-  return clamp(vec3(r, y, b) + w, 0.0, 1.0);
-}
-
-vec3 rybToRgb01(vec3 c) {
-  float w = min(c.x, min(c.y, c.z));
-  float rn = max(c.x - w, 0.0);
-  float yn = max(c.y - w, 0.0);
-  float bn = max(c.z - w, 0.0);
-  float maxRYB = max(rn, max(yn, bn));
-  float gn = min(yn, bn);
-  yn -= gn;
-  bn -= gn;
-  if (bn > 0.0 && gn > 0.0) {
-    bn *= 2.0;
-    gn *= 2.0;
-  }
-  rn += yn;
-  gn += yn;
-  float maxRGB = max(rn, max(gn, bn));
-  if (maxRGB > 0.00001) {
-    float n = maxRYB / maxRGB;
-    rn *= n; gn *= n; bn *= n;
-  }
-  return clamp(vec3(rn, gn, bn) + w, 0.0, 1.0);
-}
-
-vec3 rybToRgb01Match(vec3 ryb, float targetL) {
-  vec3 rgb = rybToRgb01(ryb);
-  float curL = rgbLuma(rgb);
-  if (curL > 0.0001 && curL < targetL) {
-    rgb *= min(2.4, targetL / curL);
-    float mx = max(rgb.r, max(rgb.g, rgb.b));
-    if (mx > 1.0) rgb /= mx;
-  }
-  return clamp(rgb, 0.0, 1.0);
-}
-
-vec3 mixPaintCol(vec3 colA, vec3 colB, float t, int phys) {
-  if (phys == 0) return mix(colA, colB, t);
-  vec3 mixedRyb = mix(rgbToRyb01(colA), rgbToRyb01(colB), t);
-  float targetL = mix(rgbLuma(colA), rgbLuma(colB), t);
-  return rybToRgb01Match(mixedRyb, targetL);
-}
-
-vec4 mixPremulPaint(vec4 pA, vec4 pB, float t, int phys) {
-  if (phys == 0) return mix(pA, pB, t);
-  float outA = mix(pA.a, pB.a, t);
-  if (outA <= 0.0035) return vec4(0.0);
-  if (pA.a <= 0.0035) return pB * t;
-  if (pB.a <= 0.0035) return pA * (1.0 - t);
-  float wB = clamp((pB.a * t) / outA, 0.0, 1.0);
-  vec3 rawA = clamp(pA.rgb / pA.a, 0.0, 1.0);
-  vec3 rawB = clamp(pB.rgb / pB.a, 0.0, 1.0);
-  vec3 cA = mix(rawB, rawA, smoothstep(0.008, 0.035, pA.a));
-  vec3 cB = mix(rawA, rawB, smoothstep(0.008, 0.035, pB.a));
-  vec3 cMix = mixPaintCol(cA, cB, wB, 1);
-  return vec4(clamp(cMix * outA, 0.0, outA), outA);
-}
-`;
 

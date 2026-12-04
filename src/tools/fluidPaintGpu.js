@@ -101,7 +101,8 @@ void main() {
 
   if (u_pickupRatio > 0.005) {
     float pStep = max(4.0, u_radius * 0.40);
-    vec3 pickPR = vec3(0.0);
+    vec4 pickWAccum = vec4(0.0);
+    vec3 pickRAccum = vec3(0.0);
     float pickW = 0.0;
 
     for (int iy = -1; iy <= 1; iy++) {
@@ -116,9 +117,11 @@ void main() {
           if (p.a > 0.06) {
             if (u_physicalMix == 1) {
               vec3 straightCol = clamp(p.rgb / p.a, 0.0, 1.0);
-              pickPR += rgbToRyb01(straightCol) * p.a;
+              MixboxLatent lat = mixboxToLatent(straightCol);
+              pickWAccum += lat.w * p.a;
+              pickRAccum += lat.r * p.a;
             } else {
-              pickPR += p.rgb;
+              pickRAccum += p.rgb;
             }
             pickW += p.a;
           }
@@ -129,10 +132,10 @@ void main() {
     float mixPickup = u_pickupRatio * (1.0 - u_retentionRatio * 0.72) * 0.42;
     if (pickW > 0.05 && mixPickup > 0.004) {
       float sampleRate = min(0.65, mixPickup);
-      vec3 pickedCol = clamp(pickPR / pickW, 0.0, 1.0);
-      if (u_physicalMix == 1) {
-        pickedCol = rybToRgb01(pickedCol);
-      }
+      float invPickW = 1.0 / pickW;
+      vec3 pickedCol = (u_physicalMix == 1)
+        ? mixboxFromAccum(pickWAccum, pickRAccum, invPickW)
+        : clamp(pickRAccum * invPickW, 0.0, 1.0);
       carried = mixPaintCol(carried, pickedCol, sampleRate, u_physicalMix);
     }
 
@@ -277,7 +280,7 @@ void main() {
   float maxTipA = 0.0;
   float maxTipBump = 0.0;
   vec2 curUv = uv0;
-  for (int k = 0; k <= 14; k++) {
+  for (int k = 0; k <= 24; k++) {
     if (k > nSteps) break;
     if (curUv.x >= 0.0 && curUv.x <= 1.0 && curUv.y >= 0.0 && curUv.y <= 1.0) {
       vec2 tipSample = texture(u_tip, curUv).rg;
@@ -1704,7 +1707,7 @@ export class GpuFluidSolver {
     if (!params.isTailFlush) {
       const nSteps = params.safeDist <= 0.001
         ? 1
-        : Math.min(14, Math.max(1, Math.ceil((params.radius * 2.08) / Math.max(1.5, params.radius * 0.09))));
+        : Math.min(24, Math.max(1, Math.ceil((params.radius * 2.08) / Math.max(1.0, params.radius * 0.06))));
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, this._dstMrt());
       gl.useProgram(this.progInject);

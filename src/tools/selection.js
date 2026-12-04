@@ -1414,12 +1414,14 @@ export function drawLasso(engine, from, to) {
     if (!engine.lassoPath) {
         engine.lassoPath = [];
     }
+    const rect = engine.getContainerRect ? engine.getContainerRect() : engine.container.getBoundingClientRect();
     const m = engine._getMousePos({
-        clientX: to.x + engine.container.getBoundingClientRect().left,
-        clientY: to.y + engine.container.getBoundingClientRect().top
+        clientX: to.x + rect.left,
+        clientY: to.y + rect.top
     });
     engine.lassoPath.push({ x: m.wx, y: m.wy });
-    engine._ensureSelectionLoop?.();
+    if (engine._requestSelectionViz) engine._requestSelectionViz();
+    else if (engine._drawSelectionViz) engine._drawSelectionViz();
     engine._status('LASSOING...');
 }
 
@@ -1883,11 +1885,13 @@ export function updateSelectionPreview(engine) {
                         _syncDeformPinPositions(engine);
                         if (engine.gpuRenderer && engine.gpuRenderer.supported) {
                             engine.gpuRenderer.requestRender();
-                            if (engine._drawSelectionViz) engine._drawSelectionViz();
+                            if (engine._requestSelectionViz) engine._requestSelectionViz();
+                            else if (engine._drawSelectionViz) engine._drawSelectionViz();
                         } else {
                             warpSelectionImage(engine);
                             engine._updateSelectionPreview();
-                            if (engine._drawSelectionViz) engine._drawSelectionViz();
+                            if (engine._requestSelectionViz) engine._requestSelectionViz();
+                            else if (engine._drawSelectionViz) engine._drawSelectionViz();
                         }
                     };
 

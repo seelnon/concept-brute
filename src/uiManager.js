@@ -1,6 +1,6 @@
 import { TOOLS, LAYERS_COUNT } from './constants.js';
 import { syncFluidSettingsFromTip } from './tools/fluidPaint.js';
-import { oilSettings, syncOilSettingsFromTip, updateOilSubtoolUI, renderOilBristlePreview, reloadOilBrush } from './tools/oilPaint.js';
+import { oilSettings, syncOilSettingsFromTip, updateOilSubtoolUI, renderOilBristlePreview, reloadOilBrush, clearOilHeightMap } from './tools/oilPaint.js';
 import { syncAirSettingsFromTip } from './tools/airPaint.js';
 import { sumiSettings, syncSumiSettingsFromTip, updateSumiSubtoolUI, syncSumiTip, reDipSumi, flushSumiToChunks, stopSumiSimulation, clearSumiPores } from './tools/sumiPaint.js';
 import { drySettings, syncDrySettingsFromTip, syncDryTip, sharpenDryTool, applyDryMediaPreset, updateDryMediaUI } from './tools/dryBrush.js';
@@ -2815,6 +2815,15 @@ export function setupUI(app) {
                     ? 'SPONGE CLEANED & WRUNG OUT'
                     : (oilSettings.mode === 'spatula' ? 'SPATULA BLADE CLEANED' : 'OIL BRUSH CLEANED & RELOADED')
             );
+        };
+    }
+
+    const btnOilClearHeight = document.getElementById('btn-oil-clear-height');
+    if (btnOilClearHeight) {
+        btnOilClearHeight.onclick = () => {
+            if (app.engine && clearOilHeightMap(app.engine)) {
+                app._status('OIL HEIGHT MAP CLEARED');
+            }
         };
     }
 

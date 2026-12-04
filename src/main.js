@@ -4692,7 +4692,9 @@ class App {
           modal.style.display = '';
       }
       this.engine.isExportMode = false;
+      this.engine.exportRect = null;
       this.engine.container.classList.remove('export-mode');
+      this.engine._drawSelectionViz?.();
       if (this.prevTool) this.setTool(this.prevTool);
       else this.setTool(TOOLS.BRUSH);
   }

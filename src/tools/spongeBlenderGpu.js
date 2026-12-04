@@ -175,8 +175,8 @@ void main() {
     : clamp(u_safeDist / max(1.6, u_radius * 0.18), 0.10, 1.0);
   float wickRate = clamp((0.06 + dampness * 0.24) * stepMove, 0.02, 0.34);
 
-  vec3 wickCol = vec3(0.0);
-  float wickLuma = 0.0;
+  vec4 wickWAccum = vec4(0.0);
+  vec3 wickRAccum = vec3(0.0);
   float wickW = 0.0;
   float wickVolSum = 0.0;
   float wickHSum = 0.0;
@@ -200,21 +200,25 @@ void main() {
     wickWetSum += clamp(nz.g, 0.0, 1.0) * cw;
     loadedW += cw;
 
+    float cColW = np.a * nw;
     if (u_physicalMix == 1) {
-      wickCol += rgbToRyb01(np.rgb) * (np.a * nw);
-      wickLuma += rgbLuma(np.rgb) * (np.a * nw);
+      MixboxLatent lat = mixboxToLatent(np.rgb);
+      wickWAccum += lat.w * cColW;
+      wickRAccum += lat.r * cColW;
     } else {
-      wickCol += np.rgb * (np.a * nw);
+      wickRAccum += np.rgb * cColW;
     }
-    wickW += np.a * nw;
+    wickW += cColW;
   }
 
   if (loadedW > 0.004 && wickW > 0.002) {
     float avgNVol = wickVolSum / loadedW;
     float avgNH = wickHSum / loadedW;
     float avgNWet = wickWetSum / loadedW;
-    vec3 avgNCol = clamp(wickCol / wickW, 0.0, 1.0);
-    if (u_physicalMix == 1) avgNCol = rybToRgb01Match(avgNCol, wickLuma / wickW);
+    float invWickW = 1.0 / wickW;
+    vec3 avgNCol = (u_physicalMix == 1)
+      ? mixboxFromAccum(wickWAccum, wickRAccum, invWickW)
+      : clamp(wickRAccum * invWickW, 0.0, 1.0);
 
     if (resVol <= 0.006) {
       float inVol = avgNVol * wickRate * 0.85;
@@ -234,8 +238,8 @@ void main() {
   }
 
   // Sample 3x3 patch under this sponge cell (ignoring current-stroke blank-canvas trail so sponge depletes smoothly)
-  vec3 pickAccum = vec3(0.0);
-  float pickLuma = 0.0;
+  vec4 pickWAccum = vec4(0.0);
+  vec3 pickRAccum = vec3(0.0);
   float pickW = 0.0;
   float pickA = 0.0;
   float pickH = 0.0;
@@ -261,10 +265,11 @@ void main() {
           float alphaTrust = smoothstep(0.012, 0.09, p.a);
           float w = p.a * alphaTrust * (0.45 + 0.55 * clamp(st.g + 0.35, 0.0, 1.0));
           if (u_physicalMix == 1) {
-            pickAccum += rgbToRyb01(sampleCol) * w;
-            pickLuma += rgbLuma(sampleCol) * w;
+            MixboxLatent lat = mixboxToLatent(sampleCol);
+            pickWAccum += lat.w * w;
+            pickRAccum += lat.r * w;
           } else {
-            pickAccum += sampleCol * w;
+            pickRAccum += sampleCol * w;
           }
           pickW += w;
           pickA += p.a;
@@ -288,8 +293,10 @@ void main() {
   );
 
   if (pickW > 0.008 && meanA > 0.015 && u_pickupRatio > 0.005) {
-    vec3 pickedCol = clamp(pickAccum / pickW, 0.0, 1.0);
-    if (u_physicalMix == 1) pickedCol = rybToRgb01Match(pickedCol, pickLuma / pickW);
+    float invPickW = 1.0 / pickW;
+    vec3 pickedCol = (u_physicalMix == 1)
+      ? mixboxFromAccum(pickWAccum, pickRAccum, invPickW)
+      : clamp(pickRAccum * invPickW, 0.0, 1.0);
     float avgCanvasH = pickA > 0.01 ? (pickH / pickA) : 0.0;
     float avgCanvasWet = pickA > 0.01 ? (pickWet / pickA) : 0.0;
     float thickGain = (u_stackHeight == 1) ? clamp(avgCanvasH * 0.16, 0.0, 0.28) : 0.0;
@@ -564,8 +571,8 @@ void main() {
     fx * fy
   );
 
-  vec3 localBellyCol = vec3(0.0);
-  float localBellyLuma = 0.0;
+  vec4 localBellyWAccum = vec4(0.0);
+  vec3 localBellyRAccum = vec3(0.0);
   float localBellyW = 0.0;
   float bellyVol = 0.0;
   float bellyH = 0.0;
@@ -583,10 +590,11 @@ void main() {
     if (br.a > 0.004) {
       float colW = cw * br.a;
       if (u_physicalMix == 1) {
-        localBellyCol += rgbToRyb01(br.rgb) * colW;
-        localBellyLuma += rgbLuma(br.rgb) * colW;
+        MixboxLatent lat = mixboxToLatent(br.rgb);
+        localBellyWAccum += lat.w * colW;
+        localBellyRAccum += lat.r * colW;
       } else {
-        localBellyCol += br.rgb * colW;
+        localBellyRAccum += br.rgb * colW;
       }
       localBellyW += colW;
     }
@@ -598,8 +606,8 @@ void main() {
   }
 
   // Global sponge mean across loaded zones (capillary sharing across the soft foam face)
-  vec3 meanBellyCol = vec3(0.0);
-  float meanBellyLuma = 0.0;
+  vec4 meanBellyWAccum = vec4(0.0);
+  vec3 meanBellyRAccum = vec3(0.0);
   float meanBellyW = 0.0;
   float meanBellyVolSum = 0.0;
   float meanBellyHSum = 0.0;
@@ -619,10 +627,11 @@ void main() {
     if (zr.a > 0.004) {
       float cw = zr.a * max(0.2, zw);
       if (u_physicalMix == 1) {
-        meanBellyCol += rgbToRyb01(zr.rgb) * cw;
-        meanBellyLuma += rgbLuma(zr.rgb) * cw;
+        MixboxLatent lat = mixboxToLatent(zr.rgb);
+        meanBellyWAccum += lat.w * cw;
+        meanBellyRAccum += lat.r * cw;
       } else {
-        meanBellyCol += zr.rgb * cw;
+        meanBellyRAccum += zr.rgb * cw;
       }
       meanBellyW += cw;
       meanBellyHSum += max(0.0, zz.r) * cw;
@@ -637,12 +646,16 @@ void main() {
   vec3 bellyCol = vec3(0.0);
   bool hasBellyPaint = (localBellyW > 0.001) || (meanBellyW > 0.004);
   if (localBellyW > 0.001) {
-    bellyCol = clamp(localBellyCol / localBellyW, 0.0, 1.0);
-    if (u_physicalMix == 1) bellyCol = rybToRgb01Match(bellyCol, localBellyLuma / localBellyW);
+    float invLB = 1.0 / localBellyW;
+    bellyCol = (u_physicalMix == 1)
+      ? mixboxFromAccum(localBellyWAccum, localBellyRAccum, invLB)
+      : clamp(localBellyRAccum * invLB, 0.0, 1.0);
   }
   if (meanBellyW > 0.004) {
-    vec3 gCol = clamp(meanBellyCol / meanBellyW, 0.0, 1.0);
-    if (u_physicalMix == 1) gCol = rybToRgb01Match(gCol, meanBellyLuma / meanBellyW);
+    float invMB = 1.0 / meanBellyW;
+    vec3 gCol = (u_physicalMix == 1)
+      ? mixboxFromAccum(meanBellyWAccum, meanBellyRAccum, invMB)
+      : clamp(meanBellyRAccum * invMB, 0.0, 1.0);
     if (localBellyW <= 0.001) {
       bellyCol = gCol;
     } else {
@@ -739,8 +752,8 @@ void main() {
     vec2(0.7071, 0.7071), vec2(-0.7071, 0.7071), vec2(0.7071, -0.7071), vec2(-0.7071, -0.7071)
   );
 
-  vec3 nbColAccum = vec3(0.0);
-  float nbLumaAccum = 0.0;
+  vec4 nbWAccum = vec4(0.0);
+  vec3 nbRAccum = vec3(0.0);
   float nbColW = 0.0;
   float nbAlphaSum = 0.0;
   float nbHSum = 0.0;
@@ -751,10 +764,11 @@ void main() {
     vec3 sc = clamp(srcP.rgb / srcP.a, 0.0, 1.0);
     float cw = srcP.a * smoothstep(0.010, 0.08, srcP.a) * 0.80;
     if (u_physicalMix == 1) {
-      nbColAccum += rgbToRyb01(sc) * cw;
-      nbLumaAccum += rgbLuma(sc) * cw;
+      MixboxLatent lat = mixboxToLatent(sc);
+      nbWAccum += lat.w * cw;
+      nbRAccum += lat.r * cw;
     } else {
-      nbColAccum += sc * cw;
+      nbRAccum += sc * cw;
     }
     nbColW += cw;
     nbAlphaSum += srcP.a * 0.80;
@@ -780,10 +794,11 @@ void main() {
       vec3 nc = clamp(np.rgb / np.a, 0.0, 1.0);
       float cw = np.a * smoothstep(0.010, 0.08, np.a) * rwTap;
       if (u_physicalMix == 1) {
-        nbColAccum += rgbToRyb01(nc) * cw;
-        nbLumaAccum += rgbLuma(nc) * cw;
+        MixboxLatent lat = mixboxToLatent(nc);
+        nbWAccum += lat.w * cw;
+        nbRAccum += lat.r * cw;
       } else {
-        nbColAccum += nc * cw;
+        nbRAccum += nc * cw;
       }
       nbColW += cw;
     }
@@ -825,8 +840,10 @@ void main() {
   bool hasNbCol = (nbColW > 0.002) || (srcP.a > 0.012);
   vec3 nbCol = bellyCol;
   if (nbColW > 0.002) {
-    nbCol = clamp(nbColAccum / nbColW, 0.0, 1.0);
-    if (u_physicalMix == 1) nbCol = rybToRgb01Match(nbCol, nbLumaAccum / nbColW);
+    float invNbW = 1.0 / nbColW;
+    nbCol = (u_physicalMix == 1)
+      ? mixboxFromAccum(nbWAccum, nbRAccum, invNbW)
+      : clamp(nbRAccum * invNbW, 0.0, 1.0);
   } else if (srcP.a > 0.012) {
     nbCol = clamp(srcP.rgb / srcP.a, 0.0, 1.0);
   }

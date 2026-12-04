@@ -1,11 +1,15 @@
 import { TOOLS } from '../constants.js';
-import { hexToRgb, rgbToHsl, hslToRgb, rgb255ToRyb01, ryb01ToRgb255, mixRgb255Ryb } from '../colorUtils.js';
+import { hexToRgb, rgbToHsl, hslToRgb, mixRgb255Ryb } from '../colorUtils.js';
+import { srgb01ToLatent, latentToSrgb01 } from '../mixbox.js';
 import { GpuFluidSolver } from './fluidPaintGpu.js';
 import { backupChunkLayer } from '../engine/backupPool.js';
 import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx } from './selection.js';
 import { FollowStrokeAngleTracker } from './followAngle.js';
 
 const _rybPatchTmp = new Float32Array(6);
+const _mixboxLatTmp = new Float64Array(7);
+const _mixboxLatAccum = new Float64Array(7);
+const _mixboxRgbOut = new Float64Array(3);
 
 /**
  * Physical Fluid & Tip-Guided Self-Feeding Paint Engine
@@ -1276,6 +1280,7 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
     const cxLocal = Math.round(to.x) - boxX;
     const cyLocal = Math.round(to.y) - boxY;
     let pickR = 0, pickG = 0, pickB = 0, pickWeight = 0;
+    _mixboxLatAccum.fill(0);
 
     const pStep = Math.max(3, (radius * 0.35) | 0);
     for (let oy = -pStep; oy <= pStep; oy += pStep) {
@@ -1292,10 +1297,10 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
         const a = _patchPixels[p4 + 3] / 255.0;
         if (a > 0.06) {
           if (physMix) {
-            rgb255ToRyb01(_patchPixels[p4], _patchPixels[p4 + 1], _patchPixels[p4 + 2], _rybPatchTmp, 0);
-            pickR += _rybPatchTmp[0] * a;
-            pickG += _rybPatchTmp[1] * a;
-            pickB += _rybPatchTmp[2] * a;
+            srgb01ToLatent(_patchPixels[p4] / 255.0, _patchPixels[p4 + 1] / 255.0, _patchPixels[p4 + 2] / 255.0, _mixboxLatTmp);
+            for (let li = 0; li < 7; li++) {
+              _mixboxLatAccum[li] += _mixboxLatTmp[li] * a;
+            }
           } else {
             pickR += _patchPixels[p4] * a;
             pickG += _patchPixels[p4 + 1] * a;
@@ -1311,8 +1316,11 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
       const invW = 1.0 / pickWeight;
       const sampleRate = Math.min(0.65, mixPickup);
       if (physMix) {
-        ryb01ToRgb255(pickR * invW, pickG * invW, pickB * invW, _rybPatchTmp, 0);
-        mixRgb255Ryb(fb.carriedR, fb.carriedG, fb.carriedB, _rybPatchTmp[0], _rybPatchTmp[1], _rybPatchTmp[2], sampleRate, _rybPatchTmp, 0);
+        for (let li = 0; li < 7; li++) {
+          _mixboxLatTmp[li] = _mixboxLatAccum[li] * invW;
+        }
+        latentToSrgb01(_mixboxLatTmp, 0, _mixboxRgbOut, 0);
+        mixRgb255Ryb(fb.carriedR, fb.carriedG, fb.carriedB, _mixboxRgbOut[0] * 255.0, _mixboxRgbOut[1] * 255.0, _mixboxRgbOut[2] * 255.0, sampleRate, _rybPatchTmp, 0);
         fb.carriedR = _rybPatchTmp[0];
         fb.carriedG = _rybPatchTmp[1];
         fb.carriedB = _rybPatchTmp[2];
@@ -1866,6 +1874,25 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
   engine.strokeMaxY = Math.max(engine.strokeMaxY ?? -Infinity, boxY + boxH - commitPad);
 }
 
+function runFluidSegmentSubdivided(engine, fb, from, to, radius, opacity, baseColor, pressure) {
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  const spacingRatio = Math.max(0.002, Math.min(0.08, engine?.brush?.spacing ?? 0.05));
+  const spScale = Math.max(0.35, spacingRatio / 0.05);
+  const maxSubLen = Math.max(3.5, Math.min(8.5, radius * 0.24) * spScale);
+  const nSub = dist > maxSubLen ? Math.min(10, Math.ceil(dist / maxSubLen)) : 1;
+  if (nSub <= 1) {
+    runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure, false);
+    return;
+  }
+  let prev = from;
+  for (let i = 1; i <= nSub; i++) {
+    const t = i / nSub;
+    const pt = i === nSub ? to : { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+    runFluidStep(engine, fb, prev, pt, radius, opacity, baseColor, pressure, false);
+    prev = pt;
+  }
+}
+
 /**
  * Evaluates smooth quadratic Bezier arc subdivision between stroke points so sharp corners
  * turn gradually without pie-slice wedges or angular polygon stitches.
@@ -1883,8 +1910,8 @@ function runSmoothedBezier(engine, fb, a, ctrl, b, radius, opacity, baseColor, p
     const dot = (dx1 * dx2 + dy1 * dy2) / (len1 * len2);
     const clampedDot = dot < -1 ? -1 : (dot > 1 ? 1 : dot);
     const angle = Math.acos(clampedDot);
-    if (angle > 0.14) {
-      subSteps = Math.min(4, Math.max(2, Math.ceil(angle / 0.16)));
+    if (angle > 0.06) {
+      subSteps = Math.min(8, Math.max(2, Math.ceil(angle / 0.10)));
     }
   }
 
@@ -1895,7 +1922,7 @@ function runSmoothedBezier(engine, fb, a, ctrl, b, radius, opacity, baseColor, p
     const qx = invT * invT * a.x + 2.0 * invT * t * ctrl.x + t * t * b.x;
     const qy = invT * invT * a.y + 2.0 * invT * t * ctrl.y + t * t * b.y;
     const nextPt = i === subSteps ? b : { x: qx, y: qy };
-    runFluidStep(engine, fb, prevPt, nextPt, radius, opacity, baseColor, pressure, false);
+    runFluidSegmentSubdivided(engine, fb, prevPt, nextPt, radius, opacity, baseColor, pressure);
     prevPt = nextPt;
   }
 }
@@ -1910,6 +1937,7 @@ export function paintFluidOnChunks(engine, from, to, size, opacity, color, press
   }
 
   const fb = engine.activeFluidBrush;
+  const isFirstMove = !fb.hasPainted;
   fb.hasPainted = true;
   fb.vFactor = vFactor || 0.0;
 
@@ -1948,9 +1976,36 @@ export function paintFluidOnChunks(engine, from, to, size, opacity, color, press
     return;
   }
 
-  if (!fb.p1) {
+  const spacingRatio = engine?.brush?.spacing !== undefined ? engine.brush.spacing : 0.05;
+  if (spacingRatio > 0.08) {
+    const stepSp = Math.max(2.0, radius * 2.0 * spacingRatio);
+    const prevPt = fb.lastPos || fb.p0;
+    const segDx = targetToX - prevPt.x;
+    const segDy = targetToY - prevPt.y;
+    const segLen = Math.hypot(segDx, segDy);
+    const dirX = segLen > 0.0001 ? segDx / segLen : (fb.prevDir?.x ?? 1.0);
+    const dirY = segLen > 0.0001 ? segDy / segLen : (fb.prevDir?.y ?? 0.0);
+    const nDabs = segLen >= stepSp ? Math.min(24, Math.floor(segLen / stepSp)) : 1;
+    const dabDist = Math.max(0.6, Math.min(2.0, radius * 0.05));
+    if (isFirstMove) {
+      const startFrom = { x: prevPt.x - dirX * dabDist, y: prevPt.y - dirY * dabDist };
+      runFluidStep(engine, fb, startFrom, prevPt, radius, opacity, baseColor, pressure, false, true);
+    }
+    for (let i = 1; i <= nDabs; i++) {
+      const t = i / nDabs;
+      const pt = i === nDabs ? { x: targetToX, y: targetToY } : {
+        x: prevPt.x + segDx * t,
+        y: prevPt.y + segDy * t
+      };
+      const dabFrom = { x: pt.x - dirX * dabDist, y: pt.y - dirY * dabDist };
+      runFluidStep(engine, fb, dabFrom, pt, radius, opacity, baseColor, pressure, false, true);
+    }
+    fb.p0 = { x: targetToX, y: targetToY };
+    fb.midPrev = { x: targetToX, y: targetToY };
+    fb.p1 = null;
+  } else if (!fb.p1) {
     const mid = { x: (fb.p0.x + targetToX) * 0.5, y: (fb.p0.y + targetToY) * 0.5 };
-    runFluidStep(engine, fb, fb.p0, mid, radius, opacity, baseColor, pressure, false);
+    runFluidSegmentSubdivided(engine, fb, fb.p0, mid, radius, opacity, baseColor, pressure);
     fb.p1 = { x: targetToX, y: targetToY };
     fb.midPrev = mid;
   } else {
