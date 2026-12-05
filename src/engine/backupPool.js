@@ -92,6 +92,33 @@ export function clearBackupPool(engine) {
     engine._backupPoolBytes = 0;
 }
 
+export function trimBackupPool(engine, maxBytes = 48 * 1024 * 1024) {
+    if (!engine || !engine._backupCanvasPool) return;
+    let totalBytes = engine._backupPoolBytes || 0;
+    if (totalBytes <= maxBytes) return;
+
+    for (const [key, bucket] of engine._backupCanvasPool) {
+        if (!bucket || bucket.length === 0) {
+            engine._backupCanvasPool.delete(key);
+            continue;
+        }
+        while (bucket.length > 0 && totalBytes > maxBytes) {
+            const c = bucket.pop();
+            if (c) {
+                totalBytes = Math.max(0, totalBytes - estimateBytes(c.width, c.height));
+                c._cached2dCtx = null;
+                c.width = 1;
+                c.height = 1;
+            }
+        }
+        if (bucket.length === 0) {
+            engine._backupCanvasPool.delete(key);
+        }
+        if (totalBytes <= maxBytes) break;
+    }
+    engine._backupPoolBytes = totalBytes;
+}
+
 export function captureLayerSnapshot(engine, chunk, layer, options = {}) {
     const srcCanvas = chunk.canvases[layer];
     const willReadFrequently = !!options.willReadFrequently;
@@ -205,6 +232,7 @@ export function restoreBackupToLayer(engine, chunk, id, data, options = {}) {
     const ctx = chunk.ctxs[layer];
     if (!dstCanvas || !ctx) return;
 
+    const fromSumi = !!options.fromSumi;
     const fromOil = !!options.fromOil;
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -220,16 +248,16 @@ export function restoreBackupToLayer(engine, chunk, id, data, options = {}) {
             }
         });
         ctx.restore();
-        engine._markDirty(id, layer, false, false, fromOil);
+        engine._markDirty(id, layer, false, fromSumi, fromOil);
     } else if (data.wasEmpty || !data.canvas) {
         ctx.clearRect(0, 0, dstCanvas.width, dstCanvas.height);
         ctx.restore();
-        engine._markDirty(id, layer, true, false, fromOil);
+        engine._markDirty(id, layer, true, fromSumi, fromOil);
     } else {
         ctx.globalAlpha = 1.0;
         ctx.globalCompositeOperation = 'copy';
         ctx.drawImage(data.canvas, 0, 0);
         ctx.restore();
-        engine._markDirty(id, layer, false, false, fromOil);
+        engine._markDirty(id, layer, false, fromSumi, fromOil);
     }
 }

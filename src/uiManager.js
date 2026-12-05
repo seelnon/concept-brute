@@ -1583,6 +1583,7 @@ export function setupUI(app) {
       layerStack.appendChild(container);
     }
     app.engine.activeLayer = 2; // Default to second paint layer as requested
+    app.layerVersions?.ensureQuickStripMounted?.();
 
     const sizeSlider = document.getElementById('brush-size');
     const sizeVal = document.getElementById('size-val');
@@ -1810,6 +1811,11 @@ export function setupUI(app) {
     const handleLayerColor = document.getElementById('handle-layer-color');
     if (modalLayerColor && handleLayerColor) {
         app._makeDraggable(modalLayerColor, handleLayerColor);
+    }
+    const modalLayerBranches = document.getElementById('modal-layer-branches');
+    const handleLayerBranches = document.getElementById('handle-layer-branches');
+    if (modalLayerBranches && handleLayerBranches) {
+        app._makeDraggable(modalLayerBranches, handleLayerBranches);
     }
 
     // Draggable Perf Monitor

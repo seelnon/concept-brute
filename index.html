@@ -2647,6 +2647,91 @@
         </div>
     </div>
 
+    <!-- LAYER VERSION CONTROL & BRANCHES MODAL -->
+    <div id="modal-layer-branches" class="ui-panel hidden" style="width: 88vw; max-width: 980px; height: 86vh; max-height: 670px; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 10008; box-shadow: 12px 12px 0 0 #000; overflow: hidden; display: flex; flex-direction: column;">
+        <div id="handle-layer-branches" class="panel-handle" style="display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: black; color: white;">
+            <span id="lb-modal-title" class="panel-title" style="font-weight: 950; letter-spacing: 1px; font-size: 11px;">LAYER BRANCHES // PAINT 2</span>
+            <button id="btn-close-layer-branches" type="button" class="mini-btn" style="background: white; color: black; border: 1px solid black; font-weight: 950; font-size: 10px; padding: 2px 6px; cursor: pointer;">X</button>
+        </div>
+        <div class="panel-content lb-modal-body">
+
+            <!-- Left half: Interactive Branch Tree Workspace -->
+            <div class="lb-workspace-col">
+                <div class="lb-stage-topbar">
+                    <div class="lb-stage-controls-left">
+                        <button id="btn-lb-snapshot-branch" type="button" class="lb-top-btn is-primary">+ SNAPSHOT BRANCH</button>
+                        <button id="btn-lb-fit" type="button" class="lb-top-btn">FIT</button>
+                        <button id="btn-lb-zoom-out" type="button" class="lb-top-btn">-</button>
+                        <span id="lb-zoom-val" class="lb-zoom-readout">100%</span>
+                        <button id="btn-lb-zoom-in" type="button" class="lb-top-btn">+</button>
+                    </div>
+                    <div id="lb-top-quickbar" class="lb-top-quickbar" title="Quick Access Slots (1–8) · Click to select · Right-click to unpin"></div>
+                </div>
+
+                <div id="lb-graph-stage" class="lb-graph-stage">
+                    <div id="lb-graph-world" class="lb-graph-world">
+                        <svg id="lb-graph-edges" class="lb-graph-edges" xmlns="http://www.w3.org/2000/svg">
+                            <defs>
+                                <marker id="lb-arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+                                    <path d="M 1 1 L 7 4 L 1 7" fill="none" stroke="#c0c0c0" stroke-width="1.6" stroke-linecap="square" />
+                                </marker>
+                                <marker id="lb-arrow-active" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+                                    <path d="M 1 1 L 7 4 L 1 7" fill="none" stroke="#ffff00" stroke-width="1.8" stroke-linecap="square" />
+                                </marker>
+                            </defs>
+                        </svg>
+                        <div id="lb-graph-nodes" class="lb-graph-nodes"></div>
+                    </div>
+                    <div id="lb-graph-empty" class="lb-graph-empty hidden">
+                        NO VERSION BRANCHES YET FOR THIS LAYER.<br>
+                        CLICK <strong>+ SNAPSHOT BRANCH</strong> ABOVE OR AN EMPTY SQUARE BELOW THE LAYER.
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right half: Inspector & Quick-Access Slot Settings -->
+            <div class="lb-sidebar-col">
+                <div class="lb-sidebar-topbar">
+                    <span class="lb-section-heading">VERSION INSPECTOR</span>
+                    <div style="display: flex; gap: 4px;">
+                        <button id="btn-lb-undo" type="button" class="mini-btn lb-hist-btn" title="Undo Modal Edit (Ctrl+Z)">UNDO</button>
+                        <button id="btn-lb-redo" type="button" class="mini-btn lb-hist-btn" title="Redo Modal Edit (Ctrl+Y)">REDO</button>
+                    </div>
+                </div>
+
+                <div class="lb-preview-box">
+                    <img id="lb-selected-preview" class="hidden" alt="Selected Version Preview" draggable="false" />
+                    <div id="lb-selected-empty" class="lb-preview-empty">NO SELECTION</div>
+                </div>
+
+                <div id="lb-selected-label" class="lb-selected-label">NO VERSION SELECTED</div>
+                <div id="lb-selected-meta" class="lb-selected-meta"></div>
+
+                <div class="lb-node-actions">
+                    <button id="btn-lb-load-version" type="button" class="brutal-btn full-width lb-action-btn">RESTORE VERSION TO CANVAS</button>
+                    <div style="display: flex; gap: 6px;">
+                        <button id="btn-lb-unpin-node" type="button" class="brutal-btn lb-action-btn" style="flex: 1;">UNPIN SLOTS</button>
+                        <button id="btn-lb-delete-node" type="button" class="brutal-btn lb-action-btn lb-danger-btn" style="flex: 1;">DELETE VERSION</button>
+                    </div>
+                </div>
+
+                <div class="lb-slots-section">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                        <span class="lb-section-heading">QUICK ACCESS BAR (1–8)</span>
+                        <button id="btn-lb-clear-dups" type="button" class="mini-btn lb-dup-btn" title="Remove duplicate version entries from Quick Access Slots 1–8">CLEAR DUPS</button>
+                    </div>
+                    <div id="lb-slots-grid" class="lb-slots-grid"></div>
+                </div>
+
+                <div style="flex: 1; min-height: 8px;"></div>
+                <div class="lb-footer-actions">
+                    <button id="btn-lb-apply" type="button" class="brutal-btn full-width" style="background: black; color: white; padding: 10px; font-weight: 900; letter-spacing: 0.5px; font-size: 10px;">APPLY CHANGES</button>
+                    <button id="btn-lb-cancel" type="button" class="brutal-btn full-width" style="background: white; color: black; padding: 8px; font-size: 9px;">CANCEL</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div id="capture-reticle">
       <div style="position:absolute; top: -4px; left: -4px; width: 8px; height: 8px; background: #3b82f6;"></div>
     </div>

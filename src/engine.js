@@ -2,6 +2,7 @@ import { CHUNK_SIZE as DEFAULT_CHUNK_SIZE, LAYERS_COUNT, TOOLS } from './constan
 import * as liquify from './tools/liquify.js';
 import { paintWireframeIncrementally, endWireframeStroke, cancelWireframeStroke } from './tools/wireframe.js';
 import { GPURenderer } from './engine/gpuRenderer.js';
+import { BrushCursorOverlay } from './engine/cursorOverlay.js';
 import { CanvasSurfaceManager } from './engine/canvasSurfaceGpu.js';
 import { wasmCore } from './wasm/wasmBridge.js';
 import {
@@ -13,12 +14,15 @@ import {
   drawSelectionMask,
   updateGizmoHoverUI,
   clearGizmoHoverUI,
-  transformSelectionPath,
   cloneSelectionPath,
   getSelectionBounds,
   bumpSelectionVersion,
   selectionSettings,
-  hasSelectionPerspective
+  hasSelectionPerspective,
+  computeFloatingSelectionWorldBounds,
+  getFloatingSelectionVizKey,
+  buildSelectionOutlinePath2DFromCache,
+  buildFloatingSelectionOutlinePath2D
 } from './tools/selection.js';
 import { paintSmudgeOnChunks, flushSmudgeCaches } from './tools/smudge.js';
 import { airSettings, flushAirCaches } from './tools/airPaint.js';
@@ -26,15 +30,16 @@ import { flushFluidCaches, fluidSettings } from './tools/fluidPaint.js';
 import { endOilPaintStroke, cancelOilPaintStroke, flushOilCaches, clearOilPassiveArchive, oilSettings } from './tools/oilPaint.js';
 import { sumiSettings, flushSumiToChunks, cancelSumiStroke, flushSumiCaches, clearSumiPassiveArchive } from './tools/sumiPaint.js';
 import { drySettings } from './tools/dryBrush.js';
-import { endEraserStroke, cancelEraserStroke, flushEraserCaches, beginEraserBatch, flushEraserBatch } from './tools/eraser.js';
-import { endMainBrushStroke, cancelMainBrushStroke, flushMainBrushCaches, beginMainBrushBatch, flushMainBrushBatch } from './tools/mainBrushGpu.js';
+import { endEraserStroke, cancelEraserStroke, flushEraserCaches } from './tools/eraser.js';
+import { endMainBrushStroke, cancelMainBrushStroke, flushMainBrushCaches } from './tools/mainBrushGpu.js';
 import { isMobileDevice, hexToRgb } from './colorUtils.js';
 import {
   backupChunkLayer,
   captureLayerSnapshot,
   restoreBackupToLayer,
   releaseBackupCanvas,
-  clearBackupPool
+  clearBackupPool,
+  trimBackupPool
 } from './engine/backupPool.js';
 
 import {
@@ -58,6 +63,7 @@ import {
   _moveStroke,
   _endStroke,
   _cancelStroke,
+  flushStrokeMoveBatch,
   _paintCurveOnChunks,
   _paintWireframeIncrementally,
   _paintOnChunks
@@ -182,6 +188,11 @@ export class Engine {
     this._activeStrokePointerId = null;
     this._activeStrokePointerType = null;
     this._gestureLockedUntilRelease = false;
+    this._activeMoveQueue = [];
+    this._activeMoveFlushRafId = 0;
+    this._latestActiveMoveEvt = null;
+    this._inActiveMoveRaf = false;
+    this._strokeCleanupCounter = 0;
     this._gridTexture = null;
     this._lastGridParams = null;
     this.worldCenter = 200000;
@@ -224,6 +235,7 @@ export class Engine {
     if (this.gpuRenderer && this.gpuRenderer.supported) {
         this.canvasWrapper.style.display = 'none';
     }
+    this.cursorOverlay = new BrushCursorOverlay(this);
 
     if (!this.scratchCanvas) {
         this.scratchCanvas = document.createElement('canvas');
@@ -424,6 +436,12 @@ export class Engine {
           cancelWireframeStroke(this);
       }
       this._cancelPendingHoverUpdate();
+      this._clearActiveMoveQueue();
+      if (this._pinDragRafId) {
+          cancelAnimationFrame(this._pinDragRafId);
+          this._pinDragRafId = null;
+      }
+      this.isDraggingPin = null;
       this._hideGpuBrushCursor();
       if (this.activePointers) this.activePointers.clear();
       if (this._pointerTimes) this._pointerTimes.clear();
@@ -488,12 +506,95 @@ export class Engine {
               this._gpuBrushCursor.tipKey = '';
           }
       }
+      if (this.cursorOverlay) {
+          this.cursorOverlay.releaseCaches();
+      }
       if (!this.activeSelectionPath && !(this.floatingSelection && this.floatingSelection.sourcePath)) {
           if (this._tempMaskCanvas) { clearCanvasRef(this._tempMaskCanvas); this._tempMaskCanvas = null; }
           this._cachedSelectionPath2D = null;
           this._outlineCacheKey = null;
           this._outlineBBox = null;
       }
+  }
+
+  _postStrokeLightweightCleanup() {
+      if (this.isDrawing) return;
+      if (this.gpuRenderer && typeof this.gpuRenderer.pollCompletedFrames === 'function') {
+          this.gpuRenderer.pollCompletedFrames();
+      }
+      const bType = this.brush?.type;
+      const usesStrokeOverlay = (
+          (bType === TOOLS.BRUSH && !this.useGpuMainBrush) ||
+          (bType === TOOLS.WIREFRAME && !this.useGpuWireframe) ||
+          bType === TOOLS.LASSO
+      );
+      if (!usesStrokeOverlay && this.gpuRenderer?.gl && !this.gpuRenderer.gl.isContextLost()) {
+          const gl = this.gpuRenderer.gl;
+          this.chunks.forEach(chunk => {
+              if (!chunk.gpuStrokeActive && chunk.gpuStrokeTexture) {
+                  try { gl.deleteTexture(chunk.gpuStrokeTexture); } catch (_) {}
+                  chunk.gpuStrokeTexture = null;
+                  chunk.gpuStrokeDirty = false;
+                  chunk.gpuStrokeNeedsClear = false;
+              }
+          });
+      }
+      this._strokeCleanupCounter = (this._strokeCleanupCounter || 0) + 1;
+      if (this._strokeCleanupCounter >= 6) {
+          this._strokeCleanupCounter = 0;
+          try { trimBackupPool(this, 48 * 1024 * 1024); } catch (_) {}
+          if (this.gpuRenderer) {
+              if (!this.activeSelectionPath && !(this.floatingSelection && this.floatingSelection.sourcePath)) {
+                  this.gpuRenderer.clearSelectionMaskCache?.();
+              }
+              const opts = { aggressive: false };
+              this.gpuRenderer.airSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.fluidSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.oilSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.smudgeSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.liquifySolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.sumiSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.eraserSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.mainBrushSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.wireframeSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.dryBrushSolver?.trimPooledResources?.(opts);
+          }
+      }
+  }
+
+  flushTransientToolResources() {
+      if (this.isDrawing) return false;
+      this._clearActiveMoveQueue();
+      this._strokeCleanupCounter = 0;
+      if (this.gpuRenderer && typeof this.gpuRenderer.pollCompletedFrames === 'function') {
+          this.gpuRenderer.pollCompletedFrames();
+      }
+      if (this.clearAllOffscreenCanvases) {
+          this.clearAllOffscreenCanvases();
+      }
+      try { trimBackupPool(this, 24 * 1024 * 1024); } catch (_) {}
+
+      const gl = this.gpuRenderer?.gl && !this.gpuRenderer.gl.isContextLost() ? this.gpuRenderer.gl : null;
+      this.chunks.forEach(chunk => {
+          if (chunk.strokeCanvas && !chunk.gpuStrokeActive) {
+              chunk.strokeCanvas.width = 0;
+              chunk.strokeCanvas.height = 0;
+              chunk.strokeCanvas = null;
+              chunk.strokeCtx = null;
+          }
+          if (chunk.gpuStrokeTexture && !chunk.gpuStrokeActive && gl) {
+              try { gl.deleteTexture(chunk.gpuStrokeTexture); } catch (_) {}
+              chunk.gpuStrokeTexture = null;
+              chunk.gpuStrokeDirty = false;
+              chunk.gpuStrokeNeedsClear = false;
+          }
+      });
+
+      this._releaseCachedCanvases();
+      if (this.gpuRenderer && typeof this.gpuRenderer.flushTransientResources === 'function') {
+          this.gpuRenderer.flushTransientResources({ aggressive: false });
+      }
+      return true;
   }
 
   flushRuntimeResources(options = {}) {
@@ -726,7 +827,7 @@ export class Engine {
   _initEvents() {
     const isUiElement = (el) => {
         if (!(el instanceof Element)) return false;
-        return Boolean(el.closest('.ui-panel, .tool-btn, .brutal-btn, .dots-btn, #top-bar, #top-bar-ref, #selection-mode-toolbar, .brutal-range, button, input, select, textarea, #recording-selection-box, .rec-handle, #modal-new-project, #modal-export, #modal-ref-editor, #modal-surface-creator, #modal-color-studio, #modal-layer-color'));
+        return Boolean(el.closest('.ui-panel, .tool-btn, .brutal-btn, .dots-btn, #top-bar, #top-bar-ref, #selection-mode-toolbar, .brutal-range, button, input, select, textarea, #recording-selection-box, .rec-handle, #modal-new-project, #modal-export, #modal-ref-editor, #modal-surface-creator, #modal-color-studio, #modal-layer-color, #modal-layer-branches'));
     };
 
     const countTouchPointers = () => {
@@ -843,6 +944,7 @@ export class Engine {
             recovered = true;
         }
         if (this.isPanning || this.isZooming) {
+            this._clearActiveMoveQueue();
             this.isPanning = false;
             this.isZooming = false;
             this.isMouseDown = false;
@@ -856,6 +958,7 @@ export class Engine {
             this._endStroke(e);
             recovered = true;
         } else if (this.isMouseDown) {
+            this._clearActiveMoveQueue();
             this.isMouseDown = false;
             this._activeStrokePointerId = null;
             this._activeStrokePointerType = null;
@@ -892,6 +995,9 @@ export class Engine {
 
     this.container.addEventListener('pointerdown', (e) => {
         this._cancelPendingHoverUpdate();
+        if (!this.isDrawing && !this.isPanning && !this.isZooming && !this.isGesture) {
+            this._clearActiveMoveQueue();
+        }
         if (this.perfMonitor) this.perfMonitor.markInteraction();
         if (e.pointerType === 'pen' || e.pointerType === 'touch') {
             this.lastPenTouchTime = performance.now();
@@ -994,6 +1100,7 @@ export class Engine {
             if (this.isDrawing) {
                 this._endStroke(e);
             } else {
+                this._clearActiveMoveQueue();
                 this.isPanning = false;
                 this.isZooming = false;
                 this._activeStrokePointerId = null;
@@ -1179,6 +1286,7 @@ export class Engine {
                   if (this.isDrawing) {
                       this._endStroke(e);
                   } else {
+                      this._clearActiveMoveQueue();
                       this.isPanning = false;
                       this.isZooming = false;
                       this._activeStrokePointerId = null;
@@ -1188,7 +1296,7 @@ export class Engine {
               }
           } else {
               if (e.pointerType !== 'touch') {
-                  this._scheduleHoverUpdate(e);
+                  this._handleHoverPointerMove(e);
               }
               return;
           }
@@ -1218,44 +1326,16 @@ export class Engine {
           return;
       }
 
-      // Passive hover: coalesce high-Hz pointermove events (120-240Hz mice/tablets) to 1 update per vsync frame
+      // Enqueue high-Hz active pointermove samples into a rAF-drained buffer (never submit WebGL draw commands synchronously on pointermove)
       const isActiveInteraction = this.isDrawing || this.isPanning || this.isZooming || (this.keys['r'] && this.isMouseDown);
       if (!isActiveInteraction) {
-          this._scheduleHoverUpdate(e);
+          this._handleHoverPointerMove(e);
           return;
       }
 
-      // Use coalesced events for smoother line input, but dispatch single frame for simulation brushes (Liquify, Fluid, Air, Sumi, Dry)
-      const isSimulationBrush = this.brush.type === TOOLS.LIQUIFY || this.brush.type === TOOLS.FLUID || this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI || this.brush.type === TOOLS.DRY;
       const rawEvents = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
       const events = (rawEvents && rawEvents.length > 0) ? rawEvents : [e];
-      
-      if (isSimulationBrush) {
-          this._moveStroke(events[events.length - 1]);
-      } else {
-          const maxEvents = 24; 
-          const step = Math.max(1, Math.ceil(events.length / maxEvents));
-          const batchMain = (this.isDrawing && this.brush.type === TOOLS.BRUSH && this.useGpuMainBrush);
-          const batchEraser = (this.isDrawing && this.brush.type === TOOLS.ERASER && this.useGpuEraser);
-          if (batchMain) beginMainBrushBatch(this);
-          if (batchEraser) beginEraserBatch(this);
-          try {
-              for (let i = 0; i < events.length; i += step) {
-                  this._moveStroke(events[i]);
-              }
-              
-              // Always process the final event to ensure accuracy
-              if ((events.length - 1) % step !== 0) {
-                  this._moveStroke(events[events.length - 1]);
-              }
-          } finally {
-              if (batchEraser) flushEraserBatch(this);
-              if (batchMain) flushMainBrushBatch(this);
-          }
-      }
-
-      this._handlePickerMove(e);
-      this._updateBrushCursor(e);
+      this._enqueueActiveMoveEvents(events, e);
     });
 
     // Hover fallback: if Windows Ink / Chromium pauses pointermove right after returning from Settings
@@ -1276,7 +1356,7 @@ export class Engine {
         if (this.isDrawing || this.isPanning || this.isZooming || this.isGesture) return;
         if (now - (this._lastPointerMoveTime || 0) <= 25) return;
         if (this.lastPenTouchTime && (now - this.lastPenTouchTime < 75)) return;
-        this._scheduleHoverUpdate(e);
+        this._handleHoverPointerMove(e);
     });
 
     // Mouseup fallback: if Chromium swallows pointerup when releasing off-window or during background flush
@@ -1342,6 +1422,9 @@ export class Engine {
             this._drawSelectionViz();
             return;
         }
+        if (this.isPanning || this.isZooming || this.isDrawing || (this.keys['r'] && this.isMouseDown)) {
+            this._flushActiveMoveQueueSync();
+        }
         this.isMouseDown = false;
         if (e.button === 1) {
             this.isPanning = false;
@@ -1397,6 +1480,8 @@ export class Engine {
     const handleReset = () => {
         if (this.isDrawing) {
             this._endStroke();
+        } else {
+            this._clearActiveMoveQueue();
         }
         this.activePointers.clear();
         this._pointerTimes.clear();
@@ -1409,6 +1494,8 @@ export class Engine {
         this._gestureLockedUntilRelease = false;
         this.isMouseDown = false;
         this.keys = {};
+        this._hideLiquifyCursor();
+        this._hideGpuBrushCursor();
         this._updateCursor();
     };
 
@@ -1458,7 +1545,7 @@ export class Engine {
             const now = performance.now();
             if (now - this.lastRKeyTime < 300) {
                 this.setRotation(0);
-                if (this._gpuBrushCursor && this._gpuBrushCursor.visible) {
+                if ((this.cursorOverlay && this.cursorOverlay.visible) || (this._gpuBrushCursor && this._gpuBrushCursor.visible)) {
                     this._updateBrushCursor();
                 }
                 this._status('ROTATION RESET');
@@ -1540,14 +1627,8 @@ export class Engine {
     const cx = Math.floor(rect.width / 2);
     const cy = Math.floor(rect.height / 2);
     
-    let worldCenter;
-    if (this.isStatic) {
-        // For static canvas, the mirroring anchor position is always the middle of the image (0, 0)
-        worldCenter = { wx: 0, wy: 0 };
-    } else {
-        // Infinite canvas keeps the current viewport screen center aligned
-        worldCenter = this._screenToWorld(cx, cy);
-    }
+    // Keep the current viewport screen center aligned for both static and infinite canvases
+    const worldCenter = this._screenToWorld(cx, cy);
     
     // Find where the anchor point is on screen before toggling
     const screenCenterBefore = this._worldToScreen(worldCenter.wx, worldCenter.wy);
@@ -1566,7 +1647,7 @@ export class Engine {
 
     this.refresh();
     this.saveViewport();
-    if (this._gpuBrushCursor && this._gpuBrushCursor.visible) {
+    if ((this.cursorOverlay && this.cursorOverlay.visible) || (this._gpuBrushCursor && this._gpuBrushCursor.visible)) {
         this._updateBrushCursor();
     }
     this._status(this.isMirrored ? 'MIRRORED' : 'NORMAL');
@@ -1627,6 +1708,7 @@ export class Engine {
       }
       this.offscreenDirty.add(`${id}|${layer}`);
       if (this.gpuRenderer) {
+          this.gpuRenderer.invalidateFloatingBgCache?.();
           this.gpuRenderer.requestRender();
       }
   }
@@ -1963,22 +2045,11 @@ export class Engine {
         let isVisible = dist <= cullingRadius;
         
         if (this.floatingSelection) {
-            const sel = this.floatingSelection;
-            const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
-            const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
-            const rot = sel.rotation || 0;
-            const cos = Math.abs(Math.cos(rot));
-            const sin = Math.abs(Math.sin(rot));
-            const bbW = (sel.canvas.width * scX * cos + sel.canvas.height * scY * sin);
-            const bbH = (sel.canvas.width * scX * sin + sel.canvas.height * scY * cos);
-
-            const selW = sel.width || sel.canvas.width;
-            const selH = sel.height || sel.canvas.height;
-
-            const startCX = this.isStatic ? 0 : Math.floor((sel.x + selW / 2 - bbW / 2) / this.chunkSize);
-            const startCY = this.isStatic ? 0 : Math.floor((sel.y + selH / 2 - bbH / 2) / this.chunkSize);
-            const endCX = this.isStatic ? 0 : Math.floor((sel.x + selW / 2 + bbW / 2) / this.chunkSize);
-            const endCY = this.isStatic ? 0 : Math.floor((sel.y + selH / 2 + bbH / 2) / this.chunkSize);
+            const wb = computeFloatingSelectionWorldBounds(this.floatingSelection);
+            const startCX = this.isStatic ? 0 : Math.floor(wb.minX / this.chunkSize);
+            const startCY = this.isStatic ? 0 : Math.floor(wb.minY / this.chunkSize);
+            const endCX = this.isStatic ? 0 : Math.floor(wb.maxX / this.chunkSize);
+            const endCY = this.isStatic ? 0 : Math.floor(wb.maxY / this.chunkSize);
 
             if (chunk.cx >= startCX && chunk.cx <= endCX && chunk.cy >= startCY && chunk.cy <= endCY) {
                 isVisible = true;
@@ -2087,9 +2158,14 @@ export class Engine {
     return getContainerRect.call(this);
   }
 
-  refreshTransforms() {
+  refreshTransforms(options = {}) {
     if (this.gpuRenderer && this.gpuRenderer.supported) {
-        this.gpuRenderer.render();
+        const allowImmediate = !!(options && options.immediate);
+        if ((allowImmediate || this._inActiveMoveRaf) && !this.gpuRenderer.isGpuBackpressured(2)) {
+            this.gpuRenderer.render();
+        } else {
+            this.gpuRenderer.requestRender();
+        }
         return;
     }
     this.updateCulling();
@@ -2260,7 +2336,8 @@ export class Engine {
                   (py.x - p0.x) / ch, (py.y - p0.y) / ch,
                   p0.x - bx0, p0.y - by0
               );
-              mCtx.imageSmoothingEnabled = false;
+              mCtx.imageSmoothingEnabled = true;
+              mCtx.imageSmoothingQuality = 'high';
               mCtx.drawImage(sub.canvas, 0, 0);
               mCtx.restore();
           } else if (item.sp.length >= 3) {
@@ -2380,11 +2457,10 @@ export class Engine {
 
       const isExport = this.isExportMode;
       const hasLasso = !!(this.lassoPath && this.lassoPath.length > 0);
-      const floatingOutlinePath = (this.floatingSelection && this.floatingSelection.sourcePath)
-          ? transformSelectionPath(this.floatingSelection.sourcePath, this.floatingSelection)
-          : null;
-      const displayPath = this.activeSelectionPath || floatingOutlinePath;
-      const hasSelection = !!(displayPath);
+      const hasStaticSel = !!this.activeSelectionPath;
+      const fs = this.floatingSelection;
+      const hasFloatingSel = !!(fs && fs.sourcePath);
+      const hasSelection = hasStaticSel || hasFloatingSel;
 
       if (!hasLasso && !hasSelection && !isExport) {
           this._cachedSelectionPath2D = null;
@@ -2440,14 +2516,13 @@ export class Engine {
           }
       } else {
           if (hasSelection) {
-              const fs = this.floatingSelection;
-              const floatingSelKey = (fs && fs.sourcePath)
-                  ? `${fs.x},${fs.y},${fs.scaleX ?? fs.scale ?? 1},${fs.scaleY ?? fs.scale ?? 1},${fs.rotation || 0},${fs.mirrorX ? 1 : 0},${fs.mirrorY ? 1 : 0},${fs.width},${fs.height}`
-                  : '';
-              const outlineKey = `${rect.width},${rect.height}|${this.zoom}|${this.pan.x},${this.pan.y}|${this.rotation || 0}|${this.isMirrored ? 1 : 0}|${this._selectionVersion || 0}|${this.activeSelectionPath ? 1 : 0}|${floatingSelKey}`;
+              const floatingSelKey = (!hasStaticSel && hasFloatingSel) ? getFloatingSelectionVizKey(fs) : '';
+              const outlineKey = `${rect.width},${rect.height}|${this.zoom}|${this.pan.x},${this.pan.y}|${this.rotation || 0}|${this.isMirrored ? 1 : 0}|${this._selectionVersion || 0}|${hasStaticSel ? 1 : 0}|${floatingSelKey}`;
 
               if (this._outlineCacheKey !== outlineKey) {
-                  this._cachedSelectionPath2D = this._buildSelectionOutlinePath2D(displayPath, rect);
+                  this._cachedSelectionPath2D = hasStaticSel
+                      ? buildSelectionOutlinePath2DFromCache(this, this.activeSelectionPath, rect)
+                      : buildFloatingSelectionOutlinePath2D(this, fs, rect);
                   this._outlineCacheKey = outlineKey;
               }
 
@@ -2531,7 +2606,8 @@ export class Engine {
       selectionCanvas.width = width;
       selectionCanvas.height = height;
       const sCtx = selectionCanvas.getContext('2d');
-      sCtx.imageSmoothingEnabled = false;
+      sCtx.imageSmoothingEnabled = true;
+      sCtx.imageSmoothingQuality = 'high';
 
       const startCX = this.isStatic ? 0 : Math.floor(fMinX / this.chunkSize);
       const startCY = this.isStatic ? 0 : Math.floor(fMinY / this.chunkSize);
@@ -2553,26 +2629,16 @@ export class Engine {
           }
       }
 
-      // Build binary hard-alpha mask so cutout and floating piece share zero 0.5-alpha overlap seam
+      // Build smooth anti-aliased selection mask
       const maskCanvas = document.createElement('canvas');
       maskCanvas.width = width;
       maskCanvas.height = height;
       const maskCtx = maskCanvas.getContext('2d');
       this.drawSelectionMask(maskCtx, this.activeSelectionPath, fMinX, fMinY);
 
-      const maskImg = maskCtx.getImageData(0, 0, width, height);
-      const mData = maskImg.data;
-      for (let i = 3; i < mData.length; i += 4) {
-          const on = mData[i] >= 128 ? 255 : 0;
-          mData[i - 3] = on;
-          mData[i - 2] = on;
-          mData[i - 1] = on;
-          mData[i] = on;
-      }
-      maskCtx.putImageData(maskImg, 0, 0);
-
       sCtx.save();
-      sCtx.imageSmoothingEnabled = false;
+      sCtx.imageSmoothingEnabled = true;
+      sCtx.imageSmoothingQuality = 'high';
       sCtx.globalCompositeOperation = 'destination-in';
       sCtx.drawImage(maskCanvas, 0, 0);
       sCtx.restore();
@@ -2582,7 +2648,7 @@ export class Engine {
           ? sumiSolver.extractSelectionPores(this, this.activeLayer, fMinX, fMinY, width, height, maskCanvas, clearSource)
           : null;
 
-      // Clear the exact binarized mask from source chunks when requested
+      // Clear the exact mask from source chunks when requested
       if (clearSource) {
           for (let cx = startCX; cx <= endCX; cx++) {
               for (let cy = startCY; cy <= endCY; cy++) {
@@ -2596,7 +2662,8 @@ export class Engine {
 
                   const ctx = chunk.ctxs[this.activeLayer];
                   ctx.save();
-                  ctx.imageSmoothingEnabled = false;
+                  ctx.imageSmoothingEnabled = true;
+                  ctx.imageSmoothingQuality = 'high';
                   ctx.globalCompositeOperation = 'destination-out';
                   ctx.drawImage(maskCanvas, fMinX - lx, fMinY - ly);
                   ctx.restore();
@@ -2646,10 +2713,11 @@ export class Engine {
           const hasWarp = !!(sel.pins && sel.pins.length > 0);
           const hasSkew = Math.abs(sel.skewX || 0) > 1e-4 || Math.abs(sel.skewY || 0) > 1e-4;
           const hasPersp = hasSelectionPerspective(sel);
+          const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
           const selGpu = this.gpuRenderer && this.gpuRenderer.selectionGpu;
 
           let clip;
-          if ((hasWarp || hasSkew || hasPersp) && selGpu) {
+          if ((hasWarp || hasSkew || hasPersp || hasBaseOps) && selGpu) {
               const baked = selGpu.bakeSelectionWorldCanvas(this, sel);
               if (baked && baked.canvas) {
                   clip = baked.canvas;
@@ -2665,7 +2733,7 @@ export class Engine {
 
           if (sel.sumiPoreData) {
               const sumiSolver = this.gpuRenderer && this.gpuRenderer.sumiSolver;
-              if ((hasWarp || hasSkew || hasPersp) && sumiSolver && typeof sumiSolver.bakeSelectionPores === 'function') {
+              if ((hasWarp || hasSkew || hasPersp || hasBaseOps) && sumiSolver && typeof sumiSolver.bakeSelectionPores === 'function') {
                   clip._sumiPoreData = sumiSolver.bakeSelectionPores(this, sel);
               } else {
                   clip._sumiPoreData = { ...sel.sumiPoreData };
@@ -2732,6 +2800,8 @@ export class Engine {
           y: y0,
           _origX: x0,
           _origY: y0,
+          refX: x0,
+          refY: y0,
           width: clip.width,
           height: clip.height,
           opacity: 1,
@@ -2745,6 +2815,9 @@ export class Engine {
           mirrorX: false,
           mirrorY: false,
           deformMargin: 0,
+          baseOps: null,
+          _transformRev: 0,
+          _geomMode: 'move',
           sourcePath: [{
               type: 'add',
               points: [
@@ -2794,6 +2867,8 @@ export class Engine {
           y: data.y,
           _origX: data.x,
           _origY: data.y,
+          refX: data.x,
+          refY: data.y,
           width: data.width,
           height: data.height,
           opacity: 1,
@@ -2807,6 +2882,9 @@ export class Engine {
           mirrorX: false,
           mirrorY: false,
           deformMargin: 0,
+          baseOps: null,
+          _transformRev: 0,
+          _geomMode: 'move',
           sourcePath: sourcePathSnapshot,
           sumiPoreData: data.sumiPoreData ? { ...data.sumiPoreData } : null
       };
@@ -3171,6 +3249,119 @@ export class Engine {
     this._pendingHoverEvt = null;
   }
 
+  _cloneActivePointerEvent(evt, fallbackEvt = null) {
+    const src = evt || fallbackEvt;
+    if (!src) return null;
+    return {
+        clientX: src.clientX,
+        clientY: src.clientY,
+        target: src.target || (fallbackEvt ? fallbackEvt.target : null),
+        pointerId: src.pointerId !== undefined ? src.pointerId : (fallbackEvt ? fallbackEvt.pointerId : 0),
+        pointerType: src.pointerType || (fallbackEvt ? fallbackEvt.pointerType : 'mouse'),
+        pressure: src.pressure,
+        tiltX: src.tiltX,
+        tiltY: src.tiltY,
+        twist: src.twist,
+        buttons: src.buttons !== undefined ? src.buttons : (fallbackEvt ? fallbackEvt.buttons : 1),
+        altKey: !!(src.altKey || (fallbackEvt && fallbackEvt.altKey)),
+        ctrlKey: !!(src.ctrlKey || (fallbackEvt && fallbackEvt.ctrlKey)),
+        metaKey: !!(src.metaKey || (fallbackEvt && fallbackEvt.metaKey)),
+        shiftKey: !!(src.shiftKey || (fallbackEvt && fallbackEvt.shiftKey)),
+        timeStamp: src.timeStamp || (fallbackEvt && fallbackEvt.timeStamp) || performance.now()
+    };
+  }
+
+  _enqueueActiveMoveEvents(rawList, fallbackEvt) {
+    if (!this._activeMoveQueue) this._activeMoveQueue = [];
+    for (let i = 0; i < rawList.length; i++) {
+        const snap = this._cloneActivePointerEvent(rawList[i], fallbackEvt);
+        if (!snap || snap.clientX === undefined || snap.clientY === undefined) continue;
+        this._activeMoveQueue.push(snap);
+        this._latestActiveMoveEvt = snap;
+    }
+    if (this._activeMoveQueue.length > 96) {
+        const excess = this._activeMoveQueue.length - 96;
+        this._activeMoveQueue.splice(1, excess);
+    }
+    const latestSnap = this._cloneActivePointerEvent(fallbackEvt, null);
+    if (latestSnap && latestSnap.clientX !== undefined && latestSnap.clientY !== undefined) {
+        this._latestActiveMoveEvt = latestSnap;
+    }
+    this._scheduleActiveMoveFlush();
+  }
+
+  _scheduleActiveMoveFlush() {
+    if (this._activeMoveFlushRafId) return;
+    this._activeMoveFlushRafId = requestAnimationFrame(() => {
+        this._activeMoveFlushRafId = 0;
+        this._flushActiveMoveQueue(false);
+    });
+  }
+
+  _flushActiveMoveQueue(isFromEnd = false) {
+    if (!this._activeMoveQueue || this._activeMoveQueue.length === 0) {
+        if (!isFromEnd && this._latestActiveMoveEvt) {
+            const latestOnly = this._latestActiveMoveEvt;
+            this._latestActiveMoveEvt = null;
+            this._handlePickerMove(latestOnly);
+            this._updateBrushCursor(latestOnly);
+        }
+        return;
+    }
+    const isActiveInteraction = this.isDrawing || this.isPanning || this.isZooming || (this.keys['r'] && this.isMouseDown);
+    if (!isActiveInteraction) {
+        this._activeMoveQueue.length = 0;
+        this._latestActiveMoveEvt = null;
+        return;
+    }
+    const drained = this._activeMoveQueue;
+    this._activeMoveQueue = [];
+    const latest = this._latestActiveMoveEvt || drained[drained.length - 1];
+    this._latestActiveMoveEvt = null;
+
+    const prevInRaf = this._inActiveMoveRaf;
+    this._inActiveMoveRaf = !isFromEnd;
+    try {
+        flushStrokeMoveBatch(this, drained);
+    } finally {
+        this._inActiveMoveRaf = prevInRaf;
+    }
+
+    if (!isFromEnd && latest) {
+        this._handlePickerMove(latest);
+        this._updateBrushCursor(latest);
+    }
+  }
+
+  _flushActiveMoveQueueSync() {
+    if (this._activeMoveFlushRafId) {
+        cancelAnimationFrame(this._activeMoveFlushRafId);
+        this._activeMoveFlushRafId = 0;
+    }
+    this._flushActiveMoveQueue(true);
+  }
+
+  _clearActiveMoveQueue() {
+    if (this._activeMoveFlushRafId) {
+        cancelAnimationFrame(this._activeMoveFlushRafId);
+        this._activeMoveFlushRafId = 0;
+    }
+    if (this._activeMoveQueue) {
+        this._activeMoveQueue.length = 0;
+    }
+    this._latestActiveMoveEvt = null;
+  }
+
+  _handleHoverPointerMove(e) {
+    if (e && e.clientX !== undefined && e.clientY !== undefined) {
+        this.lastMousePos = { x: e.clientX, y: e.clientY };
+    }
+    this._updateBrushCursor(e);
+    if ((e && e.altKey) || this._pickerIndicatorHidden === false) {
+        this._scheduleHoverUpdate(e);
+    }
+  }
+
   _scheduleHoverUpdate(e) {
     if (e && e.clientX !== undefined && e.clientY !== undefined) {
         this.lastMousePos = { x: e.clientX, y: e.clientY };
@@ -3193,7 +3384,6 @@ export class Engine {
             this._pendingHoverEvt = null;
             if (!snap || this.isDrawing || this.isPanning || this.isZooming) return;
             this._handlePickerMove(snap);
-            this._updateBrushCursor(snap);
         });
     }
   }
@@ -3201,8 +3391,8 @@ export class Engine {
   _hideLiquifyCursor() {
     if (this._liquifyCursor && this._liquifyCursor.visible) {
         this._liquifyCursor.visible = false;
-        if (this.gpuRenderer && this.gpuRenderer.supported) {
-            this.gpuRenderer.requestRender();
+        if (this.cursorOverlay) {
+            this.cursorOverlay.hide();
         }
     }
   }
@@ -3210,8 +3400,8 @@ export class Engine {
   _hideGpuBrushCursor() {
     if (this._gpuBrushCursor && this._gpuBrushCursor.visible) {
         this._gpuBrushCursor.visible = false;
-        if (this.gpuRenderer && this.gpuRenderer.supported) {
-            this.gpuRenderer.requestRender();
+        if (this.cursorOverlay) {
+            this.cursorOverlay.hide();
         }
     }
   }
@@ -3349,7 +3539,7 @@ export class Engine {
   }
 
   _updateBrushCursor(e) {
-    if (!this.brushCursor) return;
+    if (!this.brushCursor && !this.cursorOverlay) return;
 
     this._updateCursor();
 
@@ -3367,7 +3557,7 @@ export class Engine {
 
     // Clear cursor on pure touch if no pointers are touching (touch devices do not have hovering cursors)
     if (this.activePointers.size === 0 && e && e.pointerType === 'touch') {
-        if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
@@ -3382,13 +3572,14 @@ export class Engine {
     if (
         targetEl &&
         targetEl !== this.container &&
-        targetEl !== this.gpuCanvas &&
+        targetEl !== this.gpuRenderer?.canvas &&
+        targetEl !== this.cursorOverlay?.canvas &&
         targetEl !== this.uiLayer &&
         targetEl !== this.selectionViz &&
         targetEl !== this.canvasWrapper &&
         targetEl.closest('.ui-panel, #selection-mode-toolbar, button, input, select, textarea, #top-bar, #top-bar-ref')
     ) {
-        if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
@@ -3402,7 +3593,7 @@ export class Engine {
     const mY = mouseY - rect.top;
 
     if (!this.isDrawing && (mX < 0 || mY < 0 || mX > rect.width || mY > rect.height)) {
-        if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
@@ -3412,7 +3603,7 @@ export class Engine {
 
     // Unified Transform Gizmo cursor & prompt when floating selection is active
     if (this.floatingSelection && !this.isExportMode) {
-        if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
@@ -3429,15 +3620,13 @@ export class Engine {
         clearGizmoHoverUI(this);
     }
 
-    // Zero-DOM WebGL2 MOKO-style dual-ring dotted cursor for Liquify (eliminates large DOM border/box-shadow lag)
+    // Dedicated 2D canvas overlay dual-ring dotted cursor for Liquify (zero DOM lag & zero WebGL scene re-render)
     if (
         !this.isExportMode &&
         this.brush.type === TOOLS.LIQUIFY &&
-        this.gpuRenderer &&
-        this.gpuRenderer.supported &&
-        this.gpuRenderer.liquifyCursorProgram
+        this.cursorOverlay
     ) {
-        if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideGpuBrushCursor();
         if (!this._liquifyCursor) {
@@ -3450,7 +3639,7 @@ export class Engine {
         this._liquifyCursor.my = mY;
         this._liquifyCursor.radiusCss = radiusCss;
         this._liquifyCursor.falloff = falloffVal;
-        this.gpuRenderer.requestRender();
+        this.cursorOverlay.renderLiquify(this._liquifyCursor);
         return;
     }
     this._hideLiquifyCursor();
@@ -3468,7 +3657,7 @@ export class Engine {
 
     // Hide bulky stamp cursor during active strokes (except Liquify to show deformation radius)
     if (this.isDrawing && this.brush.type !== TOOLS.LIQUIFY) {
-        if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         this._hideGpuBrushCursor();
         return;
     }
@@ -3488,7 +3677,7 @@ export class Engine {
                         : (!fluidSettings.followStroke ? ((fluidSettings.tipAngle || 0) * Math.PI / 180) : 0))
                     : 0)));
 
-    // Zero-DOM WebGL2 cursor rendering for painting/sculpting/erasing/picking tools
+    // Dedicated 2D canvas overlay cursor rendering for painting/sculpting/erasing/picking tools (zero WebGL swapchain lag)
     const bType = this.brush.type;
     const isGpuCursorTool = (
         bType === TOOLS.WIREFRAME ||
@@ -3503,14 +3692,12 @@ export class Engine {
     );
     const hasValidTip = !!(this.brush.tip && this.brush.tip.width > 0 && this.brush.tip.height > 0);
     if (
-        this.gpuRenderer &&
-        this.gpuRenderer.supported &&
-        this.gpuRenderer.brushCursorProgram &&
+        this.cursorOverlay &&
         !this.isExportMode &&
         !isLassoCtrlMove &&
         isGpuCursorTool
     ) {
-        if (this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (!this._gpuBrushCursor) {
             this._gpuBrushCursor = {
                 visible: false, mode: 1, mx: 0, my: 0, w: 0, h: 0, angle: 0, mirrored: false,
@@ -3621,11 +3808,12 @@ export class Engine {
             bc.borderRgba = [0, 0, 0, 0.4];
             bc.borderWidth = 1.0;
         }
-        this.gpuRenderer.requestRender();
+        this.cursorOverlay.renderBrushCursor(bc);
         return;
     }
 
     this._hideGpuBrushCursor();
+    if (!this.brushCursor) return;
     if (this.brushCursor.style.display !== 'block') {
         this.brushCursor.style.display = 'block';
     }
@@ -4342,6 +4530,11 @@ export class Engine {
 
   clearSelection() {
       this.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(this);
+      if (this._pinDragRafId) {
+          cancelAnimationFrame(this._pinDragRafId);
+          this._pinDragRafId = null;
+      }
+      this.isDraggingPin = null;
       this.activeSelectionPath = null;
       bumpSelectionVersion(this);
       this.floatingSelection = null;
@@ -5335,6 +5528,7 @@ export class Engine {
           this.layerSettings[index].visible = visible;
           
           if (this.gpuRenderer && this.gpuRenderer.supported) {
+              this.gpuRenderer.invalidateFloatingBgCache?.();
               this.gpuRenderer.requestRender();
               return;
           }

@@ -713,17 +713,24 @@ let _lastPreviewTime = 0;
 let _lastKnownTip = null;
 let _lastDisplayedSolvers = -1;
 
+let _cachedSolversEl = null;
+let _lastSolversUiTime = 0;
+
 export function updateSumiActiveSolversUI(engine = null) {
-  const el = document.getElementById('val-sumi-active-solvers');
-  if (!el) return;
   const solver = engine?.gpuRenderer?.sumiSolver;
   const count = (solver && typeof solver.getActiveSolverCount === 'function')
     ? solver.getActiveSolverCount()
     : 0;
-  if (count !== _lastDisplayedSolvers) {
-    _lastDisplayedSolvers = count;
-    el.innerText = String(count);
+  if (count === _lastDisplayedSolvers) return;
+  const now = performance.now();
+  if (count > 0 && now - _lastSolversUiTime < 90) return;
+  if (!_cachedSolversEl || !_cachedSolversEl.isConnected) {
+    _cachedSolversEl = document.getElementById('val-sumi-active-solvers');
   }
+  if (!_cachedSolversEl) return;
+  _lastDisplayedSolvers = count;
+  _lastSolversUiTime = now;
+  _cachedSolversEl.innerText = String(count);
 }
 
 function hexToPigmentK(hex) {
@@ -1024,12 +1031,13 @@ function ensureLiveSimLoop(engine) {
       solver.pumpAsyncWork(engine, isSaving);
     }
 
+    const gpuBackpressured = !!(gr.isGpuBackpressured && gr.isGpuBackpressured(2));
     const pausePaint = !!(
       sumiSettings.pauseWhilePainting &&
       engine.isDrawing &&
       (sumiSettings.mode === 'draw' || sumiSettings.mode === 'water')
     );
-    if (pausePaint) {
+    if (pausePaint || gpuBackpressured) {
       _simRafId = requestAnimationFrame(stepTick);
       return;
     }
@@ -1271,7 +1279,7 @@ export function startSumiPaintStroke(engine, worldPos, e = null) {
   };
   _lastMidPt = null;
   _isFirstMove = true;
-  _lastStrokeTime = performance.now();
+  _lastStrokeTime = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
 
   if (_sumiPerf) _t0 = performance.now();
   const minTuftR = Math.max(0.58, 0.62 * (solver.texelWorld || 1.0));
@@ -1444,8 +1452,9 @@ export function paintSumiMove(engine, worldTo, dynamicSize, _opacMod, color, pre
   const dist = Math.hypot(dx, dy);
   if (dist < 0.6) return;
 
+  const evNow = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
   const now = performance.now();
-  const dt = Math.max(0.004, Math.min(0.05, (now - _lastStrokeTime) / 1000));
+  const dt = Math.max(0.004, Math.min(0.05, (evNow - _lastStrokeTime) / 1000));
   const velMag = Math.min(28, (dist / dt) * 0.04);
   const tiltX = (e && Number.isFinite(e.tiltX)) ? e.tiltX / 90 : 0;
   const tiltY = (e && Number.isFinite(e.tiltY)) ? e.tiltY / 90 : 0;
@@ -1512,7 +1521,7 @@ export function paintSumiMove(engine, worldTo, dynamicSize, _opacMod, color, pre
 
   _lastRawPt = pNew;
   _lastStrokeWorld = { x: worldTo.x, y: worldTo.y, size: effectiveSize };
-  _lastStrokeTime = now;
+  _lastStrokeTime = evNow;
 
   if (now - _lastPreviewTime > 48) {
     _lastPreviewTime = now;
@@ -1523,7 +1532,7 @@ export function paintSumiMove(engine, worldTo, dynamicSize, _opacMod, color, pre
   }
 }
 
-export function endSumiPaintStroke(engine) {
+export function endSumiPaintStroke(engine, e = null) {
   const solver = engine?.gpuRenderer?.sumiSolver;
   const _sumiPerf = engine?.perfMonitor ? engine.perfMonitor.sumiFrameStats : null;
   if (solver && solver.active && solver.ready && _lastMidPt && _lastRawPt) {
@@ -1532,7 +1541,8 @@ export function endSumiPaintStroke(engine) {
       const _tTail0 = _sumiPerf ? performance.now() : 0;
       const modeInt = getModeInt(sumiSettings.mode);
       const sw = engine?.brush?.speedWater ?? 0;
-      const dt = Math.max(0.004, Math.min(0.05, (performance.now() - _lastStrokeTime) / 1000));
+      const endTs = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
+      const dt = Math.max(0.004, Math.min(0.05, (endTs - _lastStrokeTime) / 1000));
       const velMag = Math.min(28, (remDist / dt) * 0.04);
       const ctrlEnd = {
         x: (_lastMidPt.x + _lastRawPt.x) * 0.5,

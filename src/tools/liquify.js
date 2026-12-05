@@ -506,7 +506,7 @@ export function paintLiquifyStroke(engine, from, to, dynamicSize, pressure) {
 
     stroke.lastPos = { x: to.x, y: to.y };
     if (engine.gpuRenderer && engine.gpuRenderer.supported) {
-        engine.gpuRenderer.render();
+        engine.gpuRenderer.requestRender();
     } else {
         engine.refreshTransforms();
     }
@@ -575,7 +575,7 @@ export function displaceLiquifyCoords(engine, p0, p1, affectedThisFrame) {
 
 export function renderLiquifyChunks(engine, affectedThisFrame, forceBilinear = false) {
     if (engine.gpuRenderer && engine.gpuRenderer.supported) {
-        engine.gpuRenderer.render();
+        engine.gpuRenderer.requestRender();
     } else {
         engine.refreshTransforms();
     }

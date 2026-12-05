@@ -810,7 +810,8 @@ export function _moveStroke(e) {
 
       this.lastMousePos = { x: e.clientX, y: e.clientY };
       this._updateSelectionPreview();
-      if (this._requestSelectionViz) this._requestSelectionViz();
+      if (this._inActiveMoveRaf && this._drawSelectionViz) this._drawSelectionViz();
+      else if (this._requestSelectionViz) this._requestSelectionViz();
       else if (this._drawSelectionViz) this._drawSelectionViz();
       if (drag) {
           updateGizmoHoverUI(this, e.clientX, e.clientY, isAltDown, {
@@ -1188,7 +1189,99 @@ export function _moveStroke(e) {
   }
 }
 
+export function flushStrokeMoveBatch(engine, queue) {
+  if (!engine || !queue || queue.length === 0) return;
+
+  if (
+      !engine.isDrawing ||
+      engine.floatingSelection ||
+      engine._isMovingSelection ||
+      engine.isPanning ||
+      engine.isZooming
+  ) {
+      engine._moveStroke(queue[queue.length - 1]);
+      return;
+  }
+
+  const bType = engine.brush.type;
+
+  if (bType === TOOLS.LIQUIFY) {
+      if (queue.length >= 3) {
+          const midIdx = Math.floor((queue.length - 1) * 0.5);
+          if (midIdx > 0 && midIdx < queue.length - 1) {
+              engine._moveStroke(queue[midIdx]);
+          }
+      }
+      engine._moveStroke(queue[queue.length - 1]);
+      return;
+  }
+
+  if (
+      bType === TOOLS.FLUID ||
+      bType === TOOLS.SUMI ||
+      bType === TOOLS.DRY ||
+      bType === TOOLS.AIR ||
+      bType === TOOLS.SMUDGE
+  ) {
+      const maxSimSamples = 6;
+      const isOilBatch = (
+          bType === TOOLS.FLUID &&
+          !!(oilSettings.mode && oilSettings.mode !== 'fluid') &&
+          engine.gpuRenderer?.oilSolver &&
+          typeof engine.gpuRenderer.oilSolver.beginMoveBatch === 'function'
+      );
+      if (isOilBatch) {
+          engine.gpuRenderer.oilSolver.beginMoveBatch();
+      }
+      try {
+          if (queue.length <= maxSimSamples) {
+              for (let i = 0; i < queue.length; i++) {
+                  engine._moveStroke(queue[i]);
+              }
+          } else {
+              const lastIdx = queue.length - 1;
+              const step = lastIdx / (maxSimSamples - 1);
+              let prevIdx = -1;
+              for (let k = 0; k < maxSimSamples - 1; k++) {
+                  const idx = Math.round(k * step);
+                  if (idx > prevIdx && idx < lastIdx) {
+                      engine._moveStroke(queue[idx]);
+                      prevIdx = idx;
+                  }
+              }
+              engine._moveStroke(queue[lastIdx]);
+          }
+      } finally {
+          if (isOilBatch) {
+              engine.gpuRenderer.oilSolver.endMoveBatch(engine);
+          }
+      }
+      return;
+  }
+
+  const maxEvents = 24;
+  const step = Math.max(1, Math.ceil(queue.length / maxEvents));
+  const batchMain = (bType === TOOLS.BRUSH && engine.useGpuMainBrush);
+  const batchEraser = (bType === TOOLS.ERASER && engine.useGpuEraser);
+  if (batchMain) beginMainBrushBatch(engine);
+  if (batchEraser) beginEraserBatch(engine);
+  try {
+      for (let i = 0; i < queue.length; i += step) {
+          engine._moveStroke(queue[i]);
+      }
+      if ((queue.length - 1) % step !== 0) {
+          engine._moveStroke(queue[queue.length - 1]);
+      }
+  } finally {
+      if (batchEraser) flushEraserBatch(engine);
+      if (batchMain) flushMainBrushBatch(engine);
+  }
+}
+
 export function _endStroke(e = null) {
+  if (typeof this._flushActiveMoveQueueSync === 'function') {
+      this._flushActiveMoveQueueSync();
+  }
   if (this._isMovingSelection) {
       const movedDist = (this._moveSelectionStartWorld && this._moveSelectionPrevWorld)
           ? Math.hypot(
@@ -1221,6 +1314,47 @@ export function _endStroke(e = null) {
           }
       } else {
           this._updateBrushCursor();
+      }
+      return;
+  }
+
+  if (this.floatingSelection && (this._gizmoDrag || this._transformStateBeforeDrag)) {
+      if (this._transformStateBeforeDrag && this.isDrawing) {
+          const currentState = this.captureFloatingSelectionState ? this.captureFloatingSelectionState() : null;
+          const serializeMeta = (s) => JSON.stringify({ ...s, _refs: undefined });
+          if (currentState && serializeMeta(this._transformStateBeforeDrag) !== serializeMeta(currentState)) {
+              if (!this.transformHistory) this.transformHistory = [];
+              this.transformHistory.push({
+                  before: this._transformStateBeforeDrag,
+                  after: currentState
+              });
+              this.transformRedoHistory = [];
+          }
+      }
+      this._transformStateBeforeDrag = null;
+      this._gizmoDrag = null;
+      if (this.onDrawEnd && this.isDrawing) this.onDrawEnd();
+      this.isDrawing = false;
+      if (this._syncSelectionAnim) this._syncSelectionAnim();
+      this._activeStrokePointerId = null;
+      this._activeStrokePointerType = null;
+      this.isPanning = false;
+      this.isZooming = false;
+      this.lastPos = null;
+      this._status('READY');
+      this._updateCursor();
+      if (e) {
+          if (e.pointerType === 'touch') {
+              if (this.brushCursor) this.brushCursor.style.display = 'none';
+              if (this.brushCrosshair) this.brushCrosshair.style.display = 'none';
+          } else {
+              this._updateBrushCursor(e);
+          }
+      } else {
+          this._updateBrushCursor();
+      }
+      if (this.gpuRenderer?.supported) {
+          this.gpuRenderer.requestRender();
       }
       return;
   }
@@ -1350,15 +1484,15 @@ export function _endStroke(e = null) {
   }
   if (this.brush.type === TOOLS.DRY) {
       if (this.perfMonitor) this.perfMonitor.markPhase('dry_end', { tool: this.brush.type });
-      endDryBrushStroke(this);
+      endDryBrushStroke(this, e);
   }
   if (this.brush.type === TOOLS.SUMI) {
       if (drySettings.enabled) {
           if (this.perfMonitor) this.perfMonitor.markPhase('dry_end', { tool: this.brush.type });
-          endDryBrushStroke(this);
+          endDryBrushStroke(this, e);
       } else {
           if (this.perfMonitor) this.perfMonitor.markPhase('sumi_end', { tool: this.brush.type });
-          endSumiPaintStroke(this);
+          endSumiPaintStroke(this, e);
       }
   }
   if (this.brush.type === TOOLS.ERASER) {
@@ -1626,9 +1760,15 @@ export function _endStroke(e = null) {
   } else {
       this._updateBrushCursor();
   }
+  if (typeof this._postStrokeLightweightCleanup === 'function') {
+      this._postStrokeLightweightCleanup();
+  }
 }
 
 export function _cancelStroke() {
+  if (typeof this._clearActiveMoveQueue === 'function') {
+      this._clearActiveMoveQueue();
+  }
   cancelWireframeStroke(this);
   cancelSmudgeStroke(this);
   cancelFluidAfterEffect(this);
@@ -1667,11 +1807,13 @@ export function _cancelStroke() {
   this._gizmoDrag = null;
 
   if (this.currentStrokeDirtyChunks && this.currentStrokeDirtyChunks.size > 0) {
+      const cancelFromSumi = this.brush.type === TOOLS.SUMI && !drySettings.enabled;
+      const cancelFromOil = this.brush.type === TOOLS.FLUID && Boolean(this.activeOilBrush || (oilSettings.mode && oilSettings.mode !== 'fluid'));
       this.currentStrokeDirtyChunks.forEach((data, id) => {
           const chunk = this.chunks.get(id);
           if (chunk) {
-              if ((data.canvas || data.wasEmpty) && chunk.ctxs && chunk.ctxs[data.layer]) {
-                  restoreBackupToLayer(this, chunk, id, data);
+              if ((data.canvas || data.wasEmpty || data.isPatchList) && chunk.ctxs && chunk.ctxs[data.layer]) {
+                  restoreBackupToLayer(this, chunk, id, data, { fromSumi: cancelFromSumi, fromOil: cancelFromOil });
                   if (this.gpuRenderer) {
                       this.gpuRenderer.markChunkLayerDirty(chunk, data.layer);
                   }
@@ -1688,6 +1830,19 @@ export function _cancelStroke() {
           }
           if (typeof data._cancelSync === 'function') {
               data._cancelSync();
+          }
+          if (data.isPatchList && data.patches) {
+              data.patches.forEach((p) => {
+                  if (p) {
+                      if (typeof p._cancelSync === 'function') p._cancelSync();
+                      if (p.canvas) {
+                          releaseBackupCanvas(this, p);
+                          p.canvas = null;
+                          p.ctx = null;
+                      }
+                  }
+              });
+              data.patches.clear();
           }
           if (data.canvas) {
               releaseBackupCanvas(this, data);

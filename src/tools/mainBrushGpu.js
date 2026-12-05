@@ -1285,6 +1285,13 @@ export class GpuMainBrushSolver {
 
           gl.bindVertexArray(this.stampVao);
           gl.useProgram(this.progStamp);
+          if (runStart > 0) {
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, (selInfo.mode === 'mask' && selInfo.tex) ? selInfo.tex : this.tipTex);
+            gl.activeTexture(gl.TEXTURE0);
+          }
           if (runStart > 0 || dirtyOffsets) {
             const byteOff = runStart * stride;
             gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);

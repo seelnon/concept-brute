@@ -34,6 +34,7 @@ import { wasmCore } from './wasm/wasmBridge.js';
 import { PerfMonitor } from './perfMonitor.js';
 import { runPhantomToolsPrewarm } from './tools/prewarm.js';
 import { LayerColorController } from './colorCorrection.js';
+import { LayerVersionManager } from './layerVersions.js';
 import { initSelectionPanel, activateSelectionPanel, deactivateSelectionPanel, cloneSelectionPath } from './tools/selection.js';
 
 const FLUID_SUBTOOLS = ['fluid', 'oil', 'spatula', 'blender', 'scraper'];
@@ -106,6 +107,7 @@ class App {
         this._triggerAutoSave();
     });
     this.layerColorController = new LayerColorController(this);
+    this.layerVersions = new LayerVersionManager(this);
 
     this.activeTool = TOOLS.BRUSH;
     this.lastBrush = TOOLS.BRUSH; // Track for smart switching back to painting
@@ -1672,7 +1674,7 @@ class App {
       e.preventDefault();
       e.stopPropagation();
       
-      if (el.id === 'modal-ref-editor' || el.id === 'modal-surface-creator' || el.id === 'modal-color-studio' || el.id === 'modal-layer-color' || el.id === 'modal-new-project' || el.id === 'modal-export') {
+      if (el.id === 'modal-ref-editor' || el.id === 'modal-surface-creator' || el.id === 'modal-color-studio' || el.id === 'modal-layer-color' || el.id === 'modal-layer-branches' || el.id === 'modal-new-project' || el.id === 'modal-export') {
         const rect = el.getBoundingClientRect();
         el.style.transform = 'none';
         el.style.left = rect.left + 'px';
@@ -1715,7 +1717,7 @@ class App {
         }
       } catch (_) {}
       
-      if (el.id !== 'modal-ref-editor' && el.id !== 'modal-surface-creator' && el.id !== 'modal-color-studio' && el.id !== 'modal-new-project' && el.id !== 'modal-export') {
+      if (el.id !== 'modal-ref-editor' && el.id !== 'modal-surface-creator' && el.id !== 'modal-color-studio' && el.id !== 'modal-layer-branches' && el.id !== 'modal-new-project' && el.id !== 'modal-export') {
         self.windowPositions[el.id] = {
             top: el.offsetTop,
             left: el.offsetLeft
@@ -2399,7 +2401,7 @@ class App {
 
   _restoreWindowPositions() {
       Object.keys(this.windowPositions).forEach(id => {
-          if (id === 'modal-ref-editor' || id === 'modal-surface-creator' || id === 'modal-color-studio' || id === 'modal-layer-color' || id === 'modal-new-project' || id === 'modal-export') return;
+          if (id === 'modal-ref-editor' || id === 'modal-surface-creator' || id === 'modal-color-studio' || id === 'modal-layer-color' || id === 'modal-layer-branches' || id === 'modal-new-project' || id === 'modal-export') return;
           const el = document.getElementById(id);
           if (!el) return;
 
@@ -2551,6 +2553,30 @@ class App {
         if (e.key === 'Escape') {
           e.preventDefault();
           this.layerColorController.cancel();
+        }
+        return;
+      }
+      if (this.layerVersions && this.layerVersions.isOpen) {
+        const key = e.key.toLowerCase();
+        const hasCtrl = e.ctrlKey || e.metaKey;
+        if (key === 'z' && hasCtrl) {
+          e.preventDefault();
+          if (e.shiftKey) this.layerVersions.redoInModal();
+          else this.layerVersions.undoInModal();
+        } else if (key === 'y' && hasCtrl) {
+          e.preventDefault();
+          this.layerVersions.redoInModal();
+        } else if (key === 'delete' || key === 'backspace') {
+          if (
+            document.activeElement?.tagName !== 'INPUT' &&
+            document.activeElement?.tagName !== 'TEXTAREA'
+          ) {
+            e.preventDefault();
+            this.layerVersions._deleteSelectedNodeInModal?.();
+          }
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.layerVersions.cancelModal();
         }
         return;
       }
@@ -4085,6 +4111,18 @@ class App {
         !this.engine.isDrawing
     ) {
         this.flushRuntimeResources({ reason: 'tool_change', compactRedo: false });
+    } else if (
+        !force &&
+        prevTool &&
+        prevTool !== tool &&
+        this.engine &&
+        !this.engine._isLoadingProject &&
+        !this._isSwitchingProject &&
+        !this._isPrewarming &&
+        !this.engine.isDrawing &&
+        typeof this.engine.flushTransientToolResources === 'function'
+    ) {
+        this.engine.flushTransientToolResources();
     }
 
     this.prevTool = prevTool;
@@ -4329,6 +4367,8 @@ class App {
         if (refToolbar) refToolbar.classList.add('hidden');
         if (mainToolbar) mainToolbar.classList.remove('hidden');
     }
+
+    this.layerVersions?.ensureQuickStripMounted?.();
   }
 
   async load(targetProjectId = null) {

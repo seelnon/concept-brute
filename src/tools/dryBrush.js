@@ -1366,7 +1366,7 @@ export function startDryBrushStroke(engine, worldPos, e = null) {
     tiltY
   };
   _lastMidPt = null;
-  _lastStrokeTime = performance.now();
+  _lastStrokeTime = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
 
   const segs = _dryBundle.buildSegments({
     fromX: worldPos.x,
@@ -1544,8 +1544,9 @@ export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color,
   const minStep = Math.max(0.85, Math.min(2.2, (engine.brush?.size || 10) * 0.10));
   if (dist < minStep) return;
 
+  const evNow = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
   const now = performance.now();
-  const dt = Math.max(0.004, Math.min(0.05, (now - _lastStrokeTime) / 1000));
+  const dt = Math.max(0.004, Math.min(0.05, (evNow - _lastStrokeTime) / 1000));
   const velMag = Math.min(28, (dist / dt) * 0.04);
   const tiltX = (e && Number.isFinite(e.tiltX)) ? e.tiltX / 90 : 0;
   const tiltY = (e && Number.isFinite(e.tiltY)) ? e.tiltY / 90 : 0;
@@ -1595,7 +1596,7 @@ export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color,
   }
 
   _lastRawPt = pNew;
-  _lastStrokeTime = now;
+  _lastStrokeTime = evNow;
 
   if (now - _lastPreviewTime > 48) {
     _lastPreviewTime = now;
@@ -1603,12 +1604,13 @@ export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color,
   }
 }
 
-export function endDryBrushStroke(engine) {
+export function endDryBrushStroke(engine, e = null) {
   const solver = !_cpuActiveStroke ? engine?.gpuRenderer?.dryBrushSolver : null;
   if (_lastMidPt && _lastRawPt) {
     const remDist = Math.hypot(_lastRawPt.x - _lastMidPt.x, _lastRawPt.y - _lastMidPt.y);
     if (remDist > 0.35) {
-      const dt = Math.max(0.004, Math.min(0.05, (performance.now() - _lastStrokeTime) / 1000));
+      const endTs = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
+      const dt = Math.max(0.004, Math.min(0.05, (endTs - _lastStrokeTime) / 1000));
       const velMag = Math.min(28, (remDist / dt) * 0.04);
       const ctrlEnd = {
         x: (_lastMidPt.x + _lastRawPt.x) * 0.5,

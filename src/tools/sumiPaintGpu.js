@@ -34,7 +34,9 @@ import {
   hasSelectionPerspective,
   computeUnitToNormQuadHomography,
   computeNormQuadToUnitInvHomography,
-  evalNormQuadPoint
+  evalNormQuadPoint,
+  computeSelectionMeshGrid,
+  computeFloatingSelectionWorldBounds
 } from './selection.js';
 
 const TILE_SIZE = 256;
@@ -1918,6 +1920,10 @@ export class GpuSumiSolver {
     this._currentSumiBefore = null;
     this._recordedBeforeKeys = null;
     this._activeHistoryAction = null;
+    this._strokeRecordBySeq = new Map();
+    this._historyRecordingDisabled = false;
+    this._blockedHistorySeq = 0;
+    this._blockedHistoryAction = null;
     this._tileTick = 0;
     this._passiveTick = 0;
     this._probeTick = 0;
@@ -2997,6 +3003,7 @@ export class GpuSumiSolver {
       _preStrokeSeq: 0,
       _preStrokeSnapshot: null,
       _preStrokeBaseBytes: null,
+      _ownerSeq: 0,
       _syncGen: 0
     };
   }
@@ -3043,6 +3050,7 @@ export class GpuSumiSolver {
       tile._preStrokeSeq = 0;
       tile._preStrokeSnapshot = null;
       tile._preStrokeBaseBytes = null;
+      tile._ownerSeq = 0;
       this.tilePool.push(tile);
     } else {
       this._destroyTileGpu(tile);
@@ -3103,6 +3111,7 @@ export class GpuSumiSolver {
         tile._preStrokeSeq = 0;
         tile._preStrokeSnapshot = null;
         tile._preStrokeBaseBytes = null;
+        tile._ownerSeq = 0;
         tile._syncGen = (tile._syncGen || 0) + 1;
         this.tilePool.push(tile);
       } else {
@@ -3799,21 +3808,134 @@ export class GpuSumiSolver {
     };
   }
 
-  _recordSumiBeforeForTiles(engine, tiles) {
-    if (!this._currentSumiBefore || !this._recordedBeforeKeys || !tiles || !engine) return;
+  _getStrokeRecord(seq = 0) {
+    if (!this._strokeRecordBySeq) return null;
+    const s = seq || this._strokeSeq;
+    return s ? (this._strokeRecordBySeq.get(s) || null) : null;
+  }
+
+  _backupChunksForTiles(engine, tiles, layer, backupMap) {
+    if (!engine || !tiles || tiles.length === 0 || !backupMap || this._historyRecordingDisabled) return;
+    const gl = this.gl;
+    this._deferBackupFlush = true;
+    this._queuedBackupFlush = false;
+    try {
+      for (let ti = 0; ti < tiles.length; ti++) {
+        const tile = tiles[ti];
+        if (!tile) continue;
+        const sCX = engine.isStatic ? 0 : Math.floor(tile.wx / engine.chunkSize);
+        const eCX = engine.isStatic ? 0 : Math.floor((tile.wx + TILE_SIZE - 1) / engine.chunkSize);
+        const sCY = engine.isStatic ? 0 : Math.floor(tile.wy / engine.chunkSize);
+        const eCY = engine.isStatic ? 0 : Math.floor((tile.wy + TILE_SIZE - 1) / engine.chunkSize);
+        for (let cx = sCX; cx <= eCX; cx++) {
+          for (let cy = sCY; cy <= eCY; cy++) {
+            const chunk = engine.isStatic ? engine._getChunk(0, 0) : engine._getChunk(cx, cy);
+            if (!chunk) continue;
+            const id = engine.isStatic ? '0,0' : `${cx},${cy}`;
+            this._ensureSumiTilePatchBackup(engine, chunk, id, layer, backupMap, tile);
+          }
+        }
+      }
+    } finally {
+      this._deferBackupFlush = false;
+      if (this._queuedBackupFlush) {
+        this._queuedBackupFlush = false;
+        if (gl && !gl.isContextLost()) gl.flush();
+      }
+    }
+  }
+
+  _promoteWetClustersForTiles(engine, seedTiles, targetSeq = 0) {
+    if (!engine || !seedTiles || seedTiles.length === 0 || this._historyRecordingDisabled) return;
+    const curSeq = targetSeq || this._strokeSeq;
+    if (this._blockedHistorySeq && curSeq === this._blockedHistorySeq) return;
+    const queue = [];
+    const visited = new Set();
+    for (let i = 0; i < seedTiles.length; i++) {
+      const t = seedTiles[i];
+      if (!t) continue;
+      if (t.wetTicks > 0 && t._ownerSeq > 0 && t._ownerSeq < curSeq) {
+        const key = `${t.tx},${t.ty}`;
+        if (!visited.has(key)) {
+          visited.add(key);
+          queue.push(t);
+        }
+      } else if (!t._ownerSeq || t._ownerSeq < curSeq) {
+        t._ownerSeq = curSeq;
+      }
+    }
+    if (queue.length === 0) return;
+
+    const promoted = [];
+    let qi = 0;
+    while (qi < queue.length) {
+      const cur = queue[qi++];
+      if (cur._ownerSeq < curSeq) {
+        cur._ownerSeq = curSeq;
+        promoted.push(cur);
+      }
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          if (dx === 0 && dy === 0) continue;
+          const nk = `${cur.tx + dx},${cur.ty + dy}`;
+          if (visited.has(nk)) continue;
+          const nt = this.activeTiles.get(nk);
+          if (nt && nt.wetTicks > 0) {
+            visited.add(nk);
+            queue.push(nt);
+          }
+        }
+      }
+    }
+
+    if (promoted.length > 0) {
+      const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
+      this._recordSumiBeforeForTiles(engine, promoted, curSeq);
+      const backupMap = this._getChunkBackupMap(engine, layer, null, curSeq);
+      if (backupMap) {
+        this._backupChunksForTiles(engine, promoted, layer, backupMap);
+      }
+    }
+  }
+
+  _recordSumiBeforeForTiles(engine, tiles, ownerSeq = 0) {
+    if (this._historyRecordingDisabled || !tiles || !engine) return;
+    const seq = ownerSeq || this._strokeSeq;
+    if (this._blockedHistorySeq && seq === this._blockedHistorySeq) return;
+    const rec = this._getStrokeRecord(seq);
+    let targetBefore = this._currentSumiBefore;
+    let targetKeys = this._recordedBeforeKeys;
+    if (rec) {
+      if (this._blockedHistoryAction && rec.action === this._blockedHistoryAction) {
+        return;
+      }
+      if (rec.action && (!engine.history || !engine.history.includes(rec.action))) {
+        return;
+      }
+      targetBefore = rec.beforeMap;
+      targetKeys = rec.recordedKeys;
+    } else if ((ownerSeq && ownerSeq !== this._strokeSeq) || (this._blockedHistoryAction && this._activeHistoryAction === this._blockedHistoryAction)) {
+      return;
+    }
+    if (!targetBefore || !targetKeys) return;
+
     const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
     const projId = this.projectId || engine.currentProjectId || 'default';
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
       if (!t) continue;
       const key = this._getPassiveKey(projId, layer, t.tx, t.ty);
-      if (this._recordedBeforeKeys.has(key)) continue;
-      this._recordedBeforeKeys.add(key);
-      if (t._preStrokeSeq === this._strokeSeq) {
-        this._currentSumiBefore.set(key, t._preStrokeSnapshot || null);
+      if (targetKeys.has(key)) continue;
+      targetKeys.add(key);
+      if (t._preStrokeSeq === seq) {
+        targetBefore.set(key, t._preStrokeSnapshot || null);
       } else {
         const snap = this._queueAsyncTilePack(engine, t, this.lastParams || {}, true);
-        this._currentSumiBefore.set(key, snap || null);
+        targetBefore.set(key, snap || null);
+        if (seq === this._strokeSeq) {
+          t._preStrokeSeq = seq;
+          t._preStrokeSnapshot = snap || null;
+        }
       }
     }
   }
@@ -3825,6 +3947,15 @@ export class GpuSumiSolver {
     action.isSumiStroke = true;
     action.sumiLayer = layer;
     action.sumiProjId = projId;
+    action.sumiStrokeSeq = this._strokeSeq;
+    const rec = this._getStrokeRecord(this._strokeSeq);
+    if (rec) {
+      rec.action = action;
+      rec.chunksMap = action.chunks || null;
+      if (rec.beforeMap && !this._currentSumiBefore) {
+        this._currentSumiBefore = rec.beforeMap;
+      }
+    }
     if (!this._currentSumiBefore) {
       this._currentSumiBefore = new Map();
     }
@@ -3832,8 +3963,35 @@ export class GpuSumiSolver {
     this._activeHistoryAction = action;
   }
 
-  _getChunkBackupMap(engine, layer, targetMapOverride = null) {
+  _getChunkBackupMap(engine, layer, targetMapOverride = null, ownerSeq = 0) {
     if (targetMapOverride) return targetMapOverride;
+    if (this._historyRecordingDisabled) return null;
+    const seq = ownerSeq || this._strokeSeq;
+    if (this._blockedHistorySeq && seq === this._blockedHistorySeq) return null;
+    const rec = this._getStrokeRecord(seq);
+    if (rec) {
+      if (rec.layer !== layer) return null;
+      if (this._blockedHistoryAction && rec.action === this._blockedHistoryAction) return null;
+      if (rec.action) {
+        if (
+          rec.action.chunks &&
+          rec.action.sumiLayer === layer &&
+          engine.history &&
+          engine.history.includes(rec.action)
+        ) {
+          return rec.action.chunks;
+        }
+        return null;
+      }
+      if (engine.isDrawing && seq === this._strokeSeq) {
+        if (!engine.currentStrokeDirtyChunks) {
+          engine.currentStrokeDirtyChunks = new Map();
+        }
+        return engine.currentStrokeDirtyChunks;
+      }
+      return null;
+    }
+    if (ownerSeq && ownerSeq !== this._strokeSeq) return null;
     if (engine.isDrawing) {
       if (!engine.currentStrokeDirtyChunks) {
         engine.currentStrokeDirtyChunks = new Map();
@@ -3842,6 +4000,7 @@ export class GpuSumiSolver {
     }
     if (
       this._activeHistoryAction &&
+      this._activeHistoryAction !== this._blockedHistoryAction &&
       this._activeHistoryAction.chunks &&
       this._activeHistoryAction.sumiLayer === layer &&
       engine.history &&
@@ -4225,6 +4384,7 @@ export class GpuSumiSolver {
     oldest._preStrokeSeq = 0;
     oldest._preStrokeSnapshot = null;
     oldest._preStrokeBaseBytes = null;
+    oldest._ownerSeq = 0;
     oldest._syncGen = (oldest._syncGen || 0) + 1;
     return oldest;
   }
@@ -4291,6 +4451,7 @@ export class GpuSumiSolver {
     tile._preStrokeSeq = this._strokeSeq;
     tile._preStrokeSnapshot = passive ? { entry: passive, wasExact: exactPassiveHit } : null;
     tile._preStrokeBaseBytes = null;
+    tile._ownerSeq = this._strokeSeq;
     tile._syncGen = (tile._syncGen || 0) + 1;
 
     gl.disable(gl.BLEND);
@@ -4478,7 +4639,17 @@ export class GpuSumiSolver {
     const gl = this.gl;
     const defaultTr = this.tileRes;
 
-    this._recordSumiBeforeForTiles(engine, tiles);
+    const affectedTiles = [];
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      if (!t) continue;
+      if (Math.min(workX + boxW, t.wx + TILE_SIZE) > Math.max(workX, t.wx) &&
+          Math.min(workY + boxH, t.wy + TILE_SIZE) > Math.max(workY, t.wy)) {
+        affectedTiles.push(t);
+      }
+    }
+    this._promoteWetClustersForTiles(engine, affectedTiles);
+    this._recordSumiBeforeForTiles(engine, affectedTiles, this._strokeSeq);
 
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.gpuRenderer.vao);
@@ -4549,7 +4720,7 @@ export class GpuSumiSolver {
     }
   }
 
-  _storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, skipTileWrite = false) {
+  _storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, skipTileWrite = false, ownerSeq = 0) {
     const _sPerf = this._getPerfStats(engine);
     const _tStore0 = _sPerf ? performance.now() : 0;
     const _prevBak = _sPerf ? _sPerf.backupMs : 0;
@@ -4560,8 +4731,26 @@ export class GpuSumiSolver {
     const innerH = Math.max(1, boxH - apron * 2);
     const tw = this.texelWorld;
     const defaultTr = this.tileRes;
+    const seq = ownerSeq > 0 ? ownerSeq : this._strokeSeq;
 
-    this._recordSumiBeforeForTiles(engine, tiles);
+    const writeTiles = [];
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      if (!t) continue;
+      if (Math.min(innerX + innerW, t.wx + TILE_SIZE) > Math.max(innerX, t.wx) &&
+          Math.min(innerY + innerH, t.wy + TILE_SIZE) > Math.max(innerY, t.wy)) {
+        writeTiles.push(t);
+      }
+    }
+
+    if (ownerSeq < 0) {
+      for (let i = 0; i < writeTiles.length; i++) {
+        const wt = writeTiles[i];
+        this._recordSumiBeforeForTiles(engine, [wt], wt._ownerSeq || seq);
+      }
+    } else {
+      this._recordSumiBeforeForTiles(engine, writeTiles, seq);
+    }
 
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.gpuRenderer.vao);
@@ -4641,8 +4830,8 @@ export class GpuSumiSolver {
     const eCX = engine.isStatic ? 0 : Math.floor((innerX + innerW - 1) / engine.chunkSize);
     const sCY = engine.isStatic ? 0 : Math.floor(innerY / engine.chunkSize);
     const eCY = engine.isStatic ? 0 : Math.floor((innerY + innerH - 1) / engine.chunkSize);
-    const backupMap = this._getChunkBackupMap(engine, layer);
-    if (backupMap) {
+    const backupMap = ownerSeq >= 0 ? this._getChunkBackupMap(engine, layer, null, seq) : null;
+    if ((backupMap || ownerSeq < 0) && writeTiles.length > 0) {
       this._deferBackupFlush = true;
       this._queuedBackupFlush = false;
       try {
@@ -4653,12 +4842,15 @@ export class GpuSumiSolver {
             const id = `${cx},${cy}`;
             const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
             const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
-            for (let ti = 0; ti < tiles.length; ti++) {
-              const tile = tiles[ti];
+            for (let ti = 0; ti < writeTiles.length; ti++) {
+              const tile = writeTiles[ti];
               if (tile.wx >= lx + chunk.width || tile.wx + TILE_SIZE <= lx || tile.wy >= ly + chunk.height || tile.wy + TILE_SIZE <= ly) {
                 continue;
               }
-              this._ensureSumiTilePatchBackup(engine, chunk, id, layer, backupMap, tile);
+              const tMap = ownerSeq < 0 ? this._getChunkBackupMap(engine, layer, null, tile._ownerSeq || seq) : backupMap;
+              if (tMap) {
+                this._ensureSumiTilePatchBackup(engine, chunk, id, layer, tMap, tile);
+              }
             }
           }
         }
@@ -5217,9 +5409,11 @@ export class GpuSumiSolver {
         engine.history[engine.history.length - 1] === this._activeHistoryAction
       ) ? this._activeHistoryAction.chunks : null;
       if (prevMap && this._inFlightSyncs.length > 0) {
+        const prevSeq = this._strokeSeq;
         for (let i = 0; i < this._inFlightSyncs.length; i++) {
-          if (!this._inFlightSyncs[i].targetMapOverride) {
-            this._inFlightSyncs[i].targetMapOverride = prevMap;
+          const job = this._inFlightSyncs[i];
+          if (!job.targetMapOverride && (!job.ownerSeq || job.ownerSeq === prevSeq)) {
+            job.targetMapOverride = prevMap;
           }
         }
       }
@@ -5229,9 +5423,31 @@ export class GpuSumiSolver {
       this.lastParams = { ...params };
     }
 
+    if (!isSameSession && this._strokeRecordBySeq) {
+      this._strokeRecordBySeq.clear();
+    }
     this._strokeSeq++;
-    this._currentSumiBefore = new Map();
-    this._recordedBeforeKeys = new Set();
+    const beforeMap = new Map();
+    const recordedKeys = new Set();
+    this._strokeRecordBySeq.set(this._strokeSeq, {
+      seq: this._strokeSeq,
+      layer,
+      projId,
+      beforeMap,
+      recordedKeys,
+      chunksMap: null,
+      action: null
+    });
+    if (this._strokeRecordBySeq.size > 40) {
+      for (const [k, rec] of this._strokeRecordBySeq) {
+        if (k !== this._strokeSeq && (!rec.action || !engine.history || !engine.history.includes(rec.action))) {
+          this._strokeRecordBySeq.delete(k);
+        }
+        if (this._strokeRecordBySeq.size <= 36) break;
+      }
+    }
+    this._currentSumiBefore = beforeMap;
+    this._recordedBeforeKeys = recordedKeys;
     this._activeHistoryAction = null;
 
     this.layer = layer;
@@ -5366,7 +5582,7 @@ export class GpuSumiSolver {
     this._retireExcessWetTiles();
   }
 
-  _expandWetBounds(engine, minX, minY, maxX, maxY, parentTicks, parentGenDepth = 0) {
+  _expandWetBounds(engine, minX, minY, maxX, maxY, parentTicks, parentGenDepth = 0, ownerSeq = 0) {
     const maxWet = this.maxActiveWet || 145;
     if (this._activeWetCount >= maxWet + 8 && parentGenDepth >= 4) return;
     this.dirtyMinX = Math.min(this.dirtyMinX, minX);
@@ -5378,6 +5594,7 @@ export class GpuSumiSolver {
     this.wetMaxX = Math.max(this.wetMaxX, maxX);
     this.wetMaxY = Math.max(this.wetMaxY, maxY);
 
+    const effectiveSeq = ownerSeq || this._strokeSeq;
     const tx0 = Math.floor(minX / TILE_SIZE);
     const tx1 = Math.floor((maxX - 1e-4) / TILE_SIZE);
     const ty0 = Math.floor(minY / TILE_SIZE);
@@ -5405,10 +5622,13 @@ export class GpuSumiSolver {
         }
         t.dryProbes = 0;
         if (!wasWet) {
+          t._ownerSeq = effectiveSeq;
           t.genDepth = Math.min(8, parentGenDepth + 1);
           const progressiveCap = Math.max(40, Math.min(parentTicks, 240 - t.genDepth * 16));
           t.wetTicks = Math.max(t.wetTicks || 0, progressiveCap);
           this._activeWetCount++;
+        } else if (effectiveSeq > (t._ownerSeq || 0)) {
+          t._ownerSeq = effectiveSeq;
         }
       }
     }
@@ -5585,6 +5805,21 @@ export class GpuSumiSolver {
     const _sPerf = this._getPerfStats(engine);
     if (_sPerf) _sPerf.stampBoxes++;
 
+    const innerX = workX + apron;
+    const innerY = workY + apron;
+    const innerW = Math.max(1, boxW - apron * 2);
+    const innerH = Math.max(1, boxH - apron * 2);
+    const affectedTiles = [];
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      if (!t) continue;
+      if (Math.min(innerX + innerW, t.wx + TILE_SIZE) > Math.max(innerX, t.wx) &&
+          Math.min(innerY + innerH, t.wy + TILE_SIZE) > Math.max(innerY, t.wy)) {
+        affectedTiles.push(t);
+      }
+    }
+    this._promoteWetClustersForTiles(engine, affectedTiles);
+
     this._executeStampPasses(engine, segments, count, workX, workY, workTexW, workTexH, modeInt, brushVelWorld, pressure, pigmentK, params);
 
     // PASS 3..7: Physics (optional when paused during stroke) + Optical Composite + Direct Chunk Blit
@@ -5592,7 +5827,7 @@ export class GpuSumiSolver {
       this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, false, params);
     }
     this._compositeWorkBox(engine, workX, workY, boxW, boxH, params);
-    this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron);
+    this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, this._strokeSeq);
   }
 
   _runSynchronizedBoxes(engine, boxes, dt, forceDry, activeParams, apron, options = {}) {
@@ -5600,6 +5835,7 @@ export class GpuSumiSolver {
     const subKey = this._getSubCacheKey(engine, activeParams);
     const skipPhysics = !!options.skipPhysics;
     const skipTileWrite = !!options.skipTileWrite;
+    const boxOwnerSeq = options.ownerSeq || 0;
 
     let unionMinX = Infinity, unionMinY = Infinity, unionMaxX = -Infinity, unionMaxY = -Infinity;
     for (let i = 0; i < boxes.length; i++) {
@@ -5689,12 +5925,12 @@ export class GpuSumiSolver {
           }
         }
 
-        this._storeTilesAndBlitChunks(engine, writeTiles, b.workX, b.workY, b.boxW, b.boxH, apron, skipTileWrite);
+        this._storeTilesAndBlitChunks(engine, writeTiles, b.workX, b.workY, b.boxW, b.boxH, apron, skipTileWrite, boxOwnerSeq);
         if (_sPerf && !skipPhysics) _sPerf.simBoxes++;
         if (shouldProbe) {
           this._probeWorkBoxFrontier(
             engine, b.workX, b.workY, b.x, b.y, b.x + b.innerW, b.y + b.innerH,
-            maxTicks, minGen, false, null
+            maxTicks, minGen, false, null, boxOwnerSeq
           );
         }
 
@@ -5884,7 +6120,7 @@ export class GpuSumiSolver {
       const nMaxX = expE ? (job.innerMaxX + STEP_OUT) : job.innerMaxX;
       const nMinY = expS ? (job.innerMinY - STEP_OUT) : job.innerMinY;
       const nMaxY = expN ? (job.innerMaxY + STEP_OUT) : job.innerMaxY;
-      this._expandWetBounds(engine, nMinX, nMinY, nMaxX, nMaxY, job.parentTicks, job.parentGenDepth);
+      this._expandWetBounds(engine, nMinX, nMinY, nMaxX, nMaxY, job.parentTicks, job.parentGenDepth, job.ownerSeq || 0);
       if (job.clusterTiles) {
         for (let i = 0; i < job.clusterTiles.length; i++) {
           const ct = job.clusterTiles[i];
@@ -5969,7 +6205,7 @@ export class GpuSumiSolver {
     }
   }
 
-  _probeWorkBoxFrontier(engine, workX, workY, innerMinX, innerMinY, innerMaxX, innerMaxY, parentTicks, parentGenDepth, allowRetireDry = false, clusterTiles = null) {
+  _probeWorkBoxFrontier(engine, workX, workY, innerMinX, innerMinY, innerMaxX, innerMaxY, parentTicks, parentGenDepth, allowRetireDry = false, clusterTiles = null, ownerSeq = 0) {
     const gl = this.gl;
     if (!gl || gl.isContextLost()) return;
     const _sPerf = this._getPerfStats(engine);
@@ -6044,6 +6280,7 @@ export class GpuSumiSolver {
         slot,
         layer: this.layer,
         projectId: this.projectId,
+        ownerSeq: ownerSeq || this._strokeSeq,
         innerMinX,
         innerMinY,
         innerMaxX,
@@ -6098,6 +6335,7 @@ export class GpuSumiSolver {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this._applyProbeResultBytes(engine, this._probeBuf, wb, {
+      ownerSeq: ownerSeq || this._strokeSeq,
       innerMinX,
       innerMinY,
       innerMaxX,
@@ -6124,6 +6362,31 @@ export class GpuSumiSolver {
     this.dirtyMaxX = Math.max(this.dirtyMaxX, maxX);
     this.dirtyMaxY = Math.max(this.dirtyMaxY, maxY);
 
+    let clusterOwnerSeq = 0;
+    let minClusterSeq = Infinity;
+    if (clusterTiles && clusterTiles.length > 0) {
+      for (let i = 0; i < clusterTiles.length; i++) {
+        const s = clusterTiles[i]?._ownerSeq || 0;
+        if (s > clusterOwnerSeq) clusterOwnerSeq = s;
+        if (s > 0 && s < minClusterSeq) minClusterSeq = s;
+      }
+      if (clusterOwnerSeq > 0 && minClusterSeq < clusterOwnerSeq) {
+        this._promoteWetClustersForTiles(engine, clusterTiles, clusterOwnerSeq);
+      }
+    } else {
+      const tx0 = Math.floor(minX / TILE_SIZE);
+      const tx1 = Math.floor((maxX - 1) / TILE_SIZE);
+      const ty0 = Math.floor(minY / TILE_SIZE);
+      const ty1 = Math.floor((maxY - 1) / TILE_SIZE);
+      for (let tx = tx0; tx <= tx1; tx++) {
+        for (let ty = ty0; ty <= ty1; ty++) {
+          const ct = this.activeTiles.get(`${tx},${ty}`);
+          if (ct && ct._ownerSeq > clusterOwnerSeq) clusterOwnerSeq = ct._ownerSeq;
+        }
+      }
+    }
+    if (!clusterOwnerSeq) clusterOwnerSeq = this._strokeSeq;
+
     const apron = 20;
     const spanX = maxX - minX;
     const spanY = maxY - minY;
@@ -6139,10 +6402,10 @@ export class GpuSumiSolver {
       if (tiles.length > 0) {
         this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, dt, forceDry, activeParams);
         this._compositeWorkBox(engine, workX, workY, boxW, boxH, activeParams);
-        this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron);
+        this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, clusterOwnerSeq);
         if (_sPerf) _sPerf.simBoxes++;
         if (shouldProbe) {
-          this._probeWorkBoxFrontier(engine, workX, workY, minX, minY, maxX, maxY, maxTicks, minGen, true, clusterTiles);
+          this._probeWorkBoxFrontier(engine, workX, workY, minX, minY, maxX, maxY, maxTicks, minGen, true, clusterTiles, clusterOwnerSeq);
         }
       }
       return null;
@@ -6188,7 +6451,8 @@ export class GpuSumiSolver {
     return this._runSynchronizedBoxes(engine, boxes, dt, forceDry, activeParams, apron, {
       shouldProbe,
       maxTicks,
-      minGen
+      minGen,
+      ownerSeq: clusterOwnerSeq
     });
   }
 
@@ -6243,7 +6507,7 @@ export class GpuSumiSolver {
         this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, true, activeParams);
       }
       this._compositeWorkBox(engine, workX, workY, boxW, boxH, activeParams);
-      this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron);
+      this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, t._ownerSeq || this._strokeSeq);
     }
     const _sPerf = this._getPerfStats(engine);
     if (_sPerf && batch.length > 0) {
@@ -6960,7 +7224,9 @@ export class GpuSumiSolver {
 
     // Small chunks or completely blank layers keep the existing full-chunk / zero-alloc empty backup
     const hasGpuTex = !!(chunk.gpuTextures && chunk.gpuTextures[layer]);
-    if (texW * texH <= 512 * 512 || (chunk.isEmpty && chunk.isEmpty[layer] && !hasGpuTex)) {
+    const isEmptyChunk = !!(chunk.isEmpty && chunk.isEmpty[layer] && !hasGpuTex);
+    const multiStrokeActive = !!(this.active && this._strokeSeq > 1);
+    if (isEmptyChunk || texW * texH <= TILE_SIZE * TILE_SIZE || (texW * texH <= 512 * 512 && !multiStrokeActive)) {
       if (!backupMap.has(id)) {
         this._ensureSumiChunkBackup(engine, chunk, id, layer, backupMap);
       }
@@ -7467,7 +7733,7 @@ export class GpuSumiSolver {
       }
       return;
     }
-    const { layer, tr, rw, rh, worldMinX, worldMinY, worldW, worldH, alphaLock, targetMapOverride } = job;
+    const { layer, tr, rw, rh, worldMinX, worldMinY, worldW, worldH, alphaLock, targetMapOverride, ownerSeq } = job;
     const pw = rw + 2;
     const ph = rh + 2;
     const dst = this._paddedCommitBuf;
@@ -7510,7 +7776,7 @@ export class GpuSumiSolver {
         if (!chunk) continue;
 
         const id = `${cx},${cy}`;
-        const backupMap = this._getChunkBackupMap(engine, layer, targetMapOverride);
+        const backupMap = this._getChunkBackupMap(engine, layer, targetMapOverride, ownerSeq || this._strokeSeq);
         if (backupMap) {
           const existing = backupMap.get(id);
           if (job.tile && (!existing || (existing.isPatchList && !existing.patches?.has(`${job.tile.tx},${job.tile.ty}`)))) {
@@ -7711,7 +7977,8 @@ export class GpuSumiSolver {
 
     this._bakeTileSubIfNeeded(engine, t, params);
 
-    const backupMapForTile = this._getChunkBackupMap(engine, layer, targetMapOverride);
+    const tileSeq = t._ownerSeq || this._strokeSeq;
+    const backupMapForTile = this._getChunkBackupMap(engine, layer, targetMapOverride, tileSeq);
     if (backupMapForTile) {
       const sCXb = engine.isStatic ? 0 : Math.floor(worldMinX / engine.chunkSize);
       const eCXb = engine.isStatic ? 0 : Math.floor((worldMinX + worldW - 1) / engine.chunkSize);
@@ -7776,6 +8043,7 @@ export class GpuSumiSolver {
       worldH,
       alphaLock,
       targetMapOverride,
+      ownerSeq: tileSeq,
       tile: t,
       tileGen: t._blitGen || 0,
       tileSyncInstance: t._syncGen || 0,
@@ -7999,7 +8267,7 @@ export class GpuSumiSolver {
             this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, true, activeParams);
           }
           this._compositeWorkBox(engine, workX, workY, boxW, boxH, activeParams);
-          this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron);
+          this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, -1);
         }
       }
     }
@@ -8363,6 +8631,10 @@ export class GpuSumiSolver {
       this._currentSumiBefore = null;
       this._recordedBeforeKeys = null;
       this._activeHistoryAction = null;
+      if (this._strokeRecordBySeq) this._strokeRecordBySeq.clear();
+      this._historyRecordingDisabled = false;
+      this._blockedHistorySeq = 0;
+      this._blockedHistoryAction = null;
       this.dirtyMinX = Infinity;
       this.dirtyMinY = Infinity;
       this.dirtyMaxX = -Infinity;
@@ -9658,8 +9930,10 @@ export class GpuSumiSolver {
     }
 
     const pins = sel && Array.isArray(sel.pins) && sel.pins.length > 0 ? sel.pins : null;
-    if (!pins) {
+    const hasBaseOps = !!(sel && Array.isArray(sel.baseOps) && sel.baseOps.length > 0);
+    if (!pins && !hasBaseOps) {
       return {
+        isWorldSpace: false,
         dstW: sw,
         dstH: sh,
         worldW: poreData.width,
@@ -9674,47 +9948,92 @@ export class GpuSumiSolver {
       return null;
     }
 
-    const origW = poreData.width;
-    const origH = poreData.height;
-    const margin = sel.deformMargin || 0;
-    const w = origW + 2 * margin;
-    const h = origH + 2 * margin;
-    const bakeScale = Math.min(1.0, 2048.0 / Math.max(w, h));
-    const dstW = Math.max(1, Math.round(w * bakeScale));
-    const dstH = Math.max(1, Math.round(h * bakeScale));
-
     const GRID_SIZE = 28;
-    const verts = computePinWarpVertices(w, h, pins, GRID_SIZE);
     const neededFloats = GRID_SIZE * GRID_SIZE * 6 * 4;
     if (!this._selWarpVerts || this._selWarpVerts.length !== neededFloats) {
       this._selWarpVerts = new Float32Array(neededFloats);
     }
     const arr = this._selWarpVerts;
     let ptr = 0;
-    const pushV = (vx, vy, ox, oy) => {
-      arr[ptr++] = vx / Math.max(1, w);
-      arr[ptr++] = vy / Math.max(1, h);
-      arr[ptr++] = (ox - margin) / Math.max(1, origW);
-      arr[ptr++] = (oy - margin) / Math.max(1, origH);
-    };
-    const stepX = w / GRID_SIZE;
-    const stepY = h / GRID_SIZE;
-    for (let i = 0; i < GRID_SIZE; i++) {
-      const ox0 = i * stepX;
-      const ox1 = (i + 1) * stepX;
-      for (let j = 0; j < GRID_SIZE; j++) {
-        const oy0 = j * stepY;
-        const oy1 = (j + 1) * stepY;
-        const v00 = verts[i][j];
-        const v10 = verts[i + 1][j];
-        const v01 = verts[i][j + 1];
-        const v11 = verts[i + 1][j + 1];
-        pushV(v00.x, v00.y, ox0, oy0);
-        pushV(v10.x, v10.y, ox1, oy0);
-        pushV(v01.x, v01.y, ox0, oy1);
-        pushV(v10.x, v10.y, ox1, oy0);
-        pushV(v11.x, v11.y, ox1, oy1);
-        pushV(v01.x, v01.y, ox0, oy1);
+
+    let outWorldX = 0;
+    let outWorldY = 0;
+    let outWorldW;
+    let outWorldH;
+    let dstW;
+    let dstH;
+
+    if (hasBaseOps) {
+      const wb = computeFloatingSelectionWorldBounds(sel);
+      outWorldX = Math.floor(wb.minX) - 2;
+      outWorldY = Math.floor(wb.minY) - 2;
+      outWorldW = Math.max(1, Math.ceil(wb.maxX) + 2 - outWorldX);
+      outWorldH = Math.max(1, Math.ceil(wb.maxY) + 2 - outWorldY);
+      const bakeScale = Math.min(1.0, 2048.0 / Math.max(outWorldW, outWorldH));
+      dstW = Math.max(1, Math.round(outWorldW * bakeScale));
+      dstH = Math.max(1, Math.round(outWorldH * bakeScale));
+
+      const { verts } = computeSelectionMeshGrid(sel, GRID_SIZE);
+      const pushV = (vx, vy, u, v) => {
+        arr[ptr++] = (vx - outWorldX) / Math.max(1, outWorldW);
+        arr[ptr++] = (vy - outWorldY) / Math.max(1, outWorldH);
+        arr[ptr++] = u;
+        arr[ptr++] = v;
+      };
+      for (let i = 0; i < GRID_SIZE; i++) {
+        const u0 = i / GRID_SIZE;
+        const u1 = (i + 1) / GRID_SIZE;
+        for (let j = 0; j < GRID_SIZE; j++) {
+          const v0 = j / GRID_SIZE;
+          const v1 = (j + 1) / GRID_SIZE;
+          const p00 = verts[i][j];
+          const p10 = verts[i + 1][j];
+          const p01 = verts[i][j + 1];
+          const p11 = verts[i + 1][j + 1];
+          pushV(p00.x, p00.y, u0, v0);
+          pushV(p10.x, p10.y, u1, v0);
+          pushV(p01.x, p01.y, u0, v1);
+          pushV(p10.x, p10.y, u1, v0);
+          pushV(p11.x, p11.y, u1, v1);
+          pushV(p01.x, p01.y, u0, v1);
+        }
+      }
+    } else {
+      const origW = poreData.width;
+      const origH = poreData.height;
+      const margin = sel.deformMargin || 0;
+      outWorldW = origW + 2 * margin;
+      outWorldH = origH + 2 * margin;
+      const bakeScale = Math.min(1.0, 2048.0 / Math.max(outWorldW, outWorldH));
+      dstW = Math.max(1, Math.round(outWorldW * bakeScale));
+      dstH = Math.max(1, Math.round(outWorldH * bakeScale));
+
+      const verts = computePinWarpVertices(outWorldW, outWorldH, pins, GRID_SIZE);
+      const pushV = (vx, vy, ox, oy) => {
+        arr[ptr++] = vx / Math.max(1, outWorldW);
+        arr[ptr++] = vy / Math.max(1, outWorldH);
+        arr[ptr++] = (ox - margin) / Math.max(1, origW);
+        arr[ptr++] = (oy - margin) / Math.max(1, origH);
+      };
+      const stepX = outWorldW / GRID_SIZE;
+      const stepY = outWorldH / GRID_SIZE;
+      for (let i = 0; i < GRID_SIZE; i++) {
+        const ox0 = i * stepX;
+        const ox1 = (i + 1) * stepX;
+        for (let j = 0; j < GRID_SIZE; j++) {
+          const oy0 = j * stepY;
+          const oy1 = (j + 1) * stepY;
+          const v00 = verts[i][j];
+          const v10 = verts[i + 1][j];
+          const v01 = verts[i][j + 1];
+          const v11 = verts[i + 1][j + 1];
+          pushV(v00.x, v00.y, ox0, oy0);
+          pushV(v10.x, v10.y, ox1, oy0);
+          pushV(v01.x, v01.y, ox0, oy1);
+          pushV(v10.x, v10.y, ox1, oy0);
+          pushV(v11.x, v11.y, ox1, oy1);
+          pushV(v01.x, v01.y, ox0, oy1);
+        }
       }
     }
 
@@ -9764,10 +10083,13 @@ export class GpuSumiSolver {
     this._delTexFBO(srcDryFbo);
     this._delTexFBO(srcBaseFbo);
     return {
+      isWorldSpace: hasBaseOps,
+      worldX: outWorldX,
+      worldY: outWorldY,
       dstW,
       dstH,
-      worldW: w,
-      worldH: h,
+      worldW: outWorldW,
+      worldH: outWorldH,
       dryFbo: warpDry,
       baseFbo: warpBase
     };
@@ -9905,55 +10227,78 @@ export class GpuSumiSolver {
     if (!warped) return null;
 
     const pid = engine.currentProjectId || 'default';
-    const { dstW, dstH, worldW, worldH, dryFbo, baseFbo } = warped;
-    const origW = sel.width || worldW;
-    const origH = sel.height || worldH;
-    const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
-    const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
-    const mScX = scX * (sel.mirrorX ? -1 : 1);
-    const mScY = scY * (sel.mirrorY ? -1 : 1);
-    const invScX = 1.0 / (Math.abs(mScX) < 1e-4 ? (mScX < 0 ? -1e-4 : 1e-4) : mScX);
-    const invScY = 1.0 / (Math.abs(mScY) < 1e-4 ? (mScY < 0 ? -1e-4 : 1e-4) : mScY);
-    const rot = sel.rotation || 0;
-    const cosRot = Math.cos(rot);
-    const sinRot = Math.sin(rot);
-    const skewX = sel.skewX || 0;
-    const skewY = sel.skewY || 0;
+    const { isWorldSpace, worldX, worldY, dstW, dstH, worldW, worldH, dryFbo, baseFbo } = warped;
     const op = sel.opacity !== undefined ? sel.opacity : 1.0;
 
-    const hasPersp = hasSelectionPerspective(sel);
-    const homog = hasPersp ? computeUnitToNormQuadHomography(sel) : null;
-    const invHomog = hasPersp
-      ? computeNormQuadToUnitInvHomography(homog)
-      : new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
-    const marginX = Math.max(0, (worldW - origW) * 0.5);
-    const marginY = Math.max(0, (worldH - origH) * 0.5);
-    const u0 = -marginX / Math.max(1, origW);
-    const u1 = 1 + marginX / Math.max(1, origW);
-    const v0 = -marginY / Math.max(1, origH);
-    const v1 = 1 + marginY / Math.max(1, origH);
-    let maxExtentX = 0;
-    let maxExtentY = 0;
-    for (const u of [u0, u1]) {
-      for (const v of [v0, v1]) {
-        const np = hasPersp ? evalNormQuadPoint(homog, u, v) : { x: u * 2 - 1, y: v * 2 - 1 };
-        const cx0 = np.x * (origW * 0.5) * mScX;
-        const cy0 = np.y * (origH * 0.5) * mScY;
-        const kx = cx0 + skewX * cy0;
-        const ky = cy0 + skewY * cx0;
-        const rx = kx * cosRot - ky * sinRot;
-        const ry = kx * sinRot + ky * cosRot;
-        maxExtentX = Math.max(maxExtentX, Math.abs(rx));
-        maxExtentY = Math.max(maxExtentY, Math.abs(ry));
-      }
-    }
-    const pivotX = sel.x + origW * 0.5;
-    const pivotY = sel.y + origH * 0.5;
+    let origW, origH, invScX, invScY, cosRot, sinRot, skewX, skewY, hasPersp, invHomog, pivotX, pivotY;
+    let tx0, tx1, ty0, ty1;
 
-    const tx0 = Math.floor((pivotX - maxExtentX) / TILE_SIZE);
-    const tx1 = Math.floor((pivotX + maxExtentX) / TILE_SIZE);
-    const ty0 = Math.floor((pivotY - maxExtentY) / TILE_SIZE);
-    const ty1 = Math.floor((pivotY + maxExtentY) / TILE_SIZE);
+    if (isWorldSpace) {
+      origW = worldW;
+      origH = worldH;
+      invScX = 1.0;
+      invScY = 1.0;
+      cosRot = 1.0;
+      sinRot = 0.0;
+      skewX = 0.0;
+      skewY = 0.0;
+      hasPersp = false;
+      invHomog = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+      pivotX = worldX + worldW * 0.5;
+      pivotY = worldY + worldH * 0.5;
+      tx0 = Math.floor(worldX / TILE_SIZE);
+      tx1 = Math.floor((worldX + worldW) / TILE_SIZE);
+      ty0 = Math.floor(worldY / TILE_SIZE);
+      ty1 = Math.floor((worldY + worldH) / TILE_SIZE);
+    } else {
+      origW = sel.width || worldW;
+      origH = sel.height || worldH;
+      const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
+      const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
+      const mScX = scX * (sel.mirrorX ? -1 : 1);
+      const mScY = scY * (sel.mirrorY ? -1 : 1);
+      invScX = 1.0 / (Math.abs(mScX) < 1e-4 ? (mScX < 0 ? -1e-4 : 1e-4) : mScX);
+      invScY = 1.0 / (Math.abs(mScY) < 1e-4 ? (mScY < 0 ? -1e-4 : 1e-4) : mScY);
+      const rot = sel.rotation || 0;
+      cosRot = Math.cos(rot);
+      sinRot = Math.sin(rot);
+      skewX = sel.skewX || 0;
+      skewY = sel.skewY || 0;
+
+      hasPersp = hasSelectionPerspective(sel);
+      const homog = hasPersp ? computeUnitToNormQuadHomography(sel) : null;
+      invHomog = hasPersp
+        ? computeNormQuadToUnitInvHomography(homog)
+        : new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+      const marginX = Math.max(0, (worldW - origW) * 0.5);
+      const marginY = Math.max(0, (worldH - origH) * 0.5);
+      const u0 = -marginX / Math.max(1, origW);
+      const u1 = 1 + marginX / Math.max(1, origW);
+      const v0 = -marginY / Math.max(1, origH);
+      const v1 = 1 + marginY / Math.max(1, origH);
+      let maxExtentX = 0;
+      let maxExtentY = 0;
+      for (const u of [u0, u1]) {
+        for (const v of [v0, v1]) {
+          const np = hasPersp ? evalNormQuadPoint(homog, u, v) : { x: u * 2 - 1, y: v * 2 - 1 };
+          const cx0 = np.x * (origW * 0.5) * mScX;
+          const cy0 = np.y * (origH * 0.5) * mScY;
+          const kx = cx0 + skewX * cy0;
+          const ky = cy0 + skewY * cx0;
+          const rx = kx * cosRot - ky * sinRot;
+          const ry = kx * sinRot + ky * cosRot;
+          maxExtentX = Math.max(maxExtentX, Math.abs(rx));
+          maxExtentY = Math.max(maxExtentY, Math.abs(ry));
+        }
+      }
+      pivotX = sel.x + origW * 0.5;
+      pivotY = sel.y + origH * 0.5;
+
+      tx0 = Math.floor((pivotX - maxExtentX) / TILE_SIZE);
+      tx1 = Math.floor((pivotX + maxExtentX) / TILE_SIZE);
+      ty0 = Math.floor((pivotY - maxExtentY) / TILE_SIZE);
+      ty1 = Math.floor((pivotY + maxExtentY) / TILE_SIZE);
+    }
 
     const tr = this.tileRes;
     const byteLen = tr * tr * 4;
@@ -10177,6 +10522,10 @@ export class GpuSumiSolver {
     this.simActiveFrames = 0;
     this._activeSolverCount = 0;
     this._needsDryOnClose = false;
+    if (this._strokeRecordBySeq) this._strokeRecordBySeq.clear();
+    this._historyRecordingDisabled = false;
+    this._blockedHistorySeq = 0;
+    this._blockedHistoryAction = null;
     while (this.tilePool.length > 12) {
       this._destroyTileGpu(this.tilePool.pop());
     }
@@ -10185,6 +10534,215 @@ export class GpuSumiSolver {
       this.gpuRenderer.requestRender();
     }
     return true;
+  }
+
+  prepareStopAndDryForHistory(engine, targetAction = null, isUndo = true) {
+    if (!this.ready) return false;
+    if (this._smudgeActive) {
+      this.endPassiveSmudge(engine);
+    }
+    this.flushPendingChunkBackups();
+    if (engine) this.flushPendingSyncs(engine);
+    this.flushPendingPacks();
+    if (!this.active) return false;
+
+    const prevBlockedSeq = this._blockedHistorySeq;
+    const prevBlockedAction = this._blockedHistoryAction;
+    if (isUndo && targetAction) {
+      this._blockedHistoryAction = targetAction;
+      this._blockedHistorySeq = targetAction.sumiStrokeSeq || 0;
+      if (this._activeHistoryAction === targetAction) {
+        this._activeHistoryAction = null;
+        this._currentSumiBefore = null;
+        this._recordedBeforeKeys = null;
+      }
+    } else if (!targetAction) {
+      this._historyRecordingDisabled = true;
+    }
+
+    try {
+      this.stopAndFullDry(engine, this.lastParams || {});
+    } finally {
+      this._historyRecordingDisabled = false;
+      this._blockedHistorySeq = prevBlockedSeq || 0;
+      this._blockedHistoryAction = prevBlockedAction || null;
+      if (this._strokeRecordBySeq) this._strokeRecordBySeq.clear();
+    }
+    return true;
+  }
+
+  recompositeRestoredPassiveTiles(engine, snapshotMap, layerOverride = null, projOverride = null) {
+    const gl = this.gl;
+    if (!this.ready || !gl || gl.isContextLost() || !engine || !snapshotMap || snapshotMap.size === 0) {
+      return false;
+    }
+    if (!this._ensureAux('progUnpackDry')) return false;
+
+    const layer = (layerOverride !== null && layerOverride !== undefined && layerOverride >= 0)
+      ? layerOverride
+      : engine.activeLayer;
+    if (layer < 0) return false;
+    const projId = projOverride || engine.currentProjectId || this.projectId || 'default';
+    const layerSet = engine.layerSettings && engine.layerSettings[layer];
+    const alphaLock = !!(layerSet && layerSet.alphaLock);
+    const activeParams = this.lastParams || {};
+    const tr = this.tileRes;
+    const byteLen = tr * tr * 4;
+    const view = this._readBuf.subarray(0, byteLen);
+    const pw = tr + 2;
+    const ph = tr + 2;
+    const dst = this._paddedCommitBuf;
+    const rowBytes = tr * 4;
+    const dstStride = pw * 4;
+
+    if (!this._reconcileSubTile || this._reconcileSubTile.w !== tr || this._reconcileSubTile.h !== tr) {
+      this._delTexFBO(this._reconcileSubTile);
+      this._reconcileSubTile = this._makeTexFBO(tr, tr, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.LINEAR);
+    }
+
+    let updated = false;
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindVertexArray(this.gpuRenderer.vao);
+
+    snapshotMap.forEach((snap) => {
+      if (!snap || !snap.entry || !snap.wasExact) return;
+      const entry = snap.entry;
+      if (!entry.dryPigBytes || entry.layer !== layer || entry.projId !== projId) return;
+      if (!this._revsMatchPassive(engine, layer, entry)) return;
+
+      const pRes = this._getPassiveEntryRes(entry);
+      const upDryObj = this._uploadDryByRes?.[pRes] || this._uploadDryByRes?.[256];
+      const upBaseObj = this._uploadBaseByRes?.[pRes] || this._uploadBaseByRes?.[256];
+      if (!upDryObj || !upBaseObj) return;
+
+      const wx = entry.tx * TILE_SIZE;
+      const wy = entry.ty * TILE_SIZE;
+
+      gl.viewport(0, 0, tr, tr);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.bindTexture(gl.TEXTURE_2D, upDryObj.tex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pRes, pRes, gl.RGBA, gl.UNSIGNED_BYTE, entry.dryPigBytes);
+      if (entry.baseBgBytes) {
+        gl.bindTexture(gl.TEXTURE_2D, upBaseObj.tex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pRes, pRes, gl.RGBA, gl.UNSIGNED_BYTE, entry.baseBgBytes);
+      }
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.texTileDryTmp.fbo);
+      gl.useProgram(this.progUnpackDry);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, upDryObj.tex);
+      gl.uniform1i(this.locUnpackDry.u_packedDry, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this._reconcileSubTile.fbo);
+      gl.useProgram(this.progSubBake);
+      this._bindSurfaceUniforms(this.locSubBake, engine, activeParams);
+      gl.uniform2f(this.locSubBake.u_workOrigin, wx, wy);
+      gl.uniform1f(this.locSubBake.u_texelToWorld, TILE_SIZE / tr);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.texTileUnpremult.fbo);
+      gl.useProgram(this.progComp);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+      gl.uniform1i(this.locComp.u_surf, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+      gl.uniform1i(this.locComp.u_surfPig, 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+      gl.uniform1i(this.locComp.u_pore, 2);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+      gl.uniform1i(this.locComp.u_porePig, 3);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, this.texTileDryTmp.tex);
+      gl.uniform1i(this.locComp.u_dryPig, 4);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, entry.baseBgBytes ? upBaseObj.tex : this.dummyTex);
+      gl.uniform1i(this.locComp.u_baseBg, 5);
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_2D, this._reconcileSubTile.tex);
+      gl.uniform1i(this.locComp.u_sub, 6);
+      gl.uniform1f(this.locComp.u_inkWarmth, (entry.warmth ?? 12) / 100);
+      gl.uniform1i(this.locComp.u_alphaLock, alphaLock ? 1 : 0);
+      gl.uniform1i(this.locComp.u_unpremult, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      gl.readPixels(0, 0, tr, tr, gl.RGBA, gl.UNSIGNED_BYTE, view);
+
+      for (let y = 0; y < tr; y++) {
+        const srcOff = y * rowBytes;
+        const dstOff = (y + 1) * dstStride;
+        dst.set(view.subarray(srcOff, srcOff + rowBytes), dstOff + 4);
+        dst[dstOff] = view[srcOff];
+        dst[dstOff + 1] = view[srcOff + 1];
+        dst[dstOff + 2] = view[srcOff + 2];
+        dst[dstOff + 3] = view[srcOff + 3];
+        const srcLast = srcOff + rowBytes - 4;
+        const dstRight = dstOff + 4 + rowBytes;
+        dst[dstRight] = view[srcLast];
+        dst[dstRight + 1] = view[srcLast + 1];
+        dst[dstRight + 2] = view[srcLast + 2];
+        dst[dstRight + 3] = view[srcLast + 3];
+      }
+      dst.copyWithin(0, dstStride, dstStride * 2);
+      dst.copyWithin((tr + 1) * dstStride, tr * dstStride, (tr + 1) * dstStride);
+      this._commitCtx.putImageData(new ImageData(dst.subarray(0, pw * ph * 4), pw, ph), 0, 0);
+
+      const sCX = engine.isStatic ? 0 : Math.floor(wx / engine.chunkSize);
+      const eCX = engine.isStatic ? 0 : Math.floor((wx + TILE_SIZE - 1) / engine.chunkSize);
+      const sCY = engine.isStatic ? 0 : Math.floor(wy / engine.chunkSize);
+      const eCY = engine.isStatic ? 0 : Math.floor((wy + TILE_SIZE - 1) / engine.chunkSize);
+
+      for (let cx = sCX; cx <= eCX; cx++) {
+        for (let cy = sCY; cy <= eCY; cy++) {
+          const id = engine.isStatic ? '0,0' : `${cx},${cy}`;
+          const chunk = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(id);
+          if (!chunk || !chunk.ctxs || !chunk.ctxs[layer]) continue;
+
+          const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
+          const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
+          const ox = Math.max(wx, lx);
+          const oy = Math.max(wy, ly);
+          const ox2 = Math.min(wx + TILE_SIZE, lx + chunk.width);
+          const oy2 = Math.min(wy + TILE_SIZE, ly + chunk.height);
+          const ow = ox2 - ox;
+          const oh = oy2 - oy;
+          if (ow <= 0 || oh <= 0) continue;
+
+          const srcX = ((ox - wx) / TILE_SIZE) * tr;
+          const srcY = ((oy - wy) / TILE_SIZE) * tr;
+          const srcW = (ow / TILE_SIZE) * tr;
+          const srcH = (oh / TILE_SIZE) * tr;
+
+          const ctx = chunk.ctxs[layer];
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, chunk.width, chunk.height);
+          ctx.clip();
+          ctx.imageSmoothingEnabled = (tr !== TILE_SIZE);
+          if (alphaLock) {
+            ctx.globalCompositeOperation = 'source-atop';
+          } else {
+            ctx.clearRect(ox - lx, oy - ly, ow, oh);
+            ctx.globalCompositeOperation = 'source-over';
+          }
+          ctx.drawImage(this._commitCanvas, 1 + srcX, 1 + srcY, srcW, srcH, ox - lx, oy - ly, ow, oh);
+          ctx.restore();
+
+          engine._markDirty(id, layer, false, true);
+          updated = true;
+        }
+      }
+    });
+
+    this._resetGlStateForExternal();
+    return updated;
   }
 
   clearPoreAndFiberLayers(engine, params = {}) {
@@ -10286,6 +10844,10 @@ export class GpuSumiSolver {
     this._currentSumiBefore = null;
     this._recordedBeforeKeys = null;
     this._activeHistoryAction = null;
+    if (this._strokeRecordBySeq) this._strokeRecordBySeq.clear();
+    this._historyRecordingDisabled = false;
+    this._blockedHistorySeq = 0;
+    this._blockedHistoryAction = null;
     if (restoreDirty && engine && this.touchedChunks.size > 0) {
       const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
       this.touchedChunks.forEach(({ chunk }) => {

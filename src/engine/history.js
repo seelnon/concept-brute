@@ -4,8 +4,15 @@ import {
   releaseBackupCanvas,
   resolveBackupEntry
 } from './backupPool.js';
-import { stopSumiSimLoop } from '../tools/sumiPaint.js';
-import { cloneSelectionPath, bumpSelectionVersion } from '../tools/selection.js';
+import { stopSumiSimLoop, updateSumiActiveSolversUI } from '../tools/sumiPaint.js';
+import {
+  cloneSelectionPath,
+  bumpSelectionVersion,
+  cloneCornerOffsets,
+  cloneFloatingOp,
+  rebaseFloatingSelection,
+  hasSelectionPerspective
+} from '../tools/selection.js';
 
 export function _disposeAction(action) {
   if (!action) return;
@@ -101,16 +108,21 @@ export function undo() {
   const sumiSolver = this.gpuRenderer?.sumiSolver;
   const oilSolver = this.gpuRenderer?.oilSolver;
 
-  if (isSumiAction) {
-      stopSumiSimLoop();
+  if (isSumiAction || (sumiSolver && sumiSolver.active)) {
+      stopSumiSimLoop(this);
       if (this.flushPendingGpuCommits) this.flushPendingGpuCommits({ keepSumiSession: true });
       if (sumiSolver) {
-          if (sumiSolver.flushPendingChunkBackups) sumiSolver.flushPendingChunkBackups();
-          if (sumiSolver.flushPendingSyncs) sumiSolver.flushPendingSyncs(this);
-          if (sumiSolver.flushPendingPacks) sumiSolver.flushPendingPacks();
-          if (sumiSolver.active && sumiSolver.hasCpuDirtyTiles()) {
-              sumiSolver.syncTilesToCanvas2D(this, sumiSolver.lastParams || {}, peekAction.chunks || null);
+          if (sumiSolver.prepareStopAndDryForHistory) {
+              sumiSolver.prepareStopAndDryForHistory(this, peekAction, true);
+          } else {
+              if (sumiSolver.flushPendingChunkBackups) sumiSolver.flushPendingChunkBackups();
+              if (sumiSolver.flushPendingSyncs) sumiSolver.flushPendingSyncs(this);
+              if (sumiSolver.flushPendingPacks) sumiSolver.flushPendingPacks();
+              if (sumiSolver.active) {
+                  sumiSolver.stopAndFullDry?.(this, sumiSolver.lastParams || {});
+              }
           }
+          updateSumiActiveSolversUI(this);
       }
   } else {
       if (this.flushPendingGpuCommits) this.flushPendingGpuCommits();
@@ -141,14 +153,12 @@ export function undo() {
 
       if ((action.isSumiStroke || action.sumiPassive) && sumiSolver) {
           if (action.isSumiStroke) redoAction.isSumiStroke = true;
+          if (action.sumiStrokeSeq) redoAction.sumiStrokeSeq = action.sumiStrokeSeq;
           redoAction.sumiLayer = action.sumiLayer;
           redoAction.sumiProjId = action.sumiProjId;
           redoAction.sumiPassive = sumiSolver.capturePassiveAfterForAction
               ? sumiSolver.capturePassiveAfterForAction(this, action)
               : null;
-          if (action.isSumiStroke && sumiSolver.active) {
-              sumiSolver.cancel(this, false);
-          }
       }
       if ((action.isOilStroke || action.oilPassive) && oilSolver) {
           if (action.isOilStroke) redoAction.isOilStroke = true;
@@ -169,16 +179,25 @@ export function undo() {
               if (chunk) {
                   const redoBackup = captureLayerSnapshot(this, chunk, data.layer, { regionFrom: data });
                   redoAction.chunks.set(id, redoBackup);
-                  restoreBackupToLayer(this, chunk, id, data, { fromOil: !!action.isOilStroke });
+                  restoreBackupToLayer(this, chunk, id, data, { fromSumi: !!action.isSumiStroke, fromOil: !!action.isOilStroke });
               }
           });
       }
 
       if (action.sumiPassive && sumiSolver?.restorePassiveSnapshot) {
           sumiSolver.restorePassiveSnapshot(this, action.sumiPassive, action.sumiLayer);
+          if (action.isSumiStroke && sumiSolver.recompositeRestoredPassiveTiles) {
+              sumiSolver.recompositeRestoredPassiveTiles(this, action.sumiPassive, action.sumiLayer, action.sumiProjId);
+          }
       }
       if (action.oilPassive && oilSolver?.restorePassiveSnapshot) {
           oilSolver.restorePassiveSnapshot(this, action.oilPassive, action.oilLayer);
+      }
+
+      if (action.type === 'layer_version_change' && action.layerVersionSnapshot && this.app?.layerVersions) {
+          redoAction.layerIndex = action.layerIndex;
+          redoAction.layerVersionSnapshot = this.app.layerVersions.captureHistorySnapshot(action.layerIndex || action.layerVersionSnapshot.layerIndex);
+          this.app.layerVersions.applyHistorySnapshot(action.layerVersionSnapshot);
       }
 
       // Restore Selection/Transform state
@@ -234,17 +253,21 @@ export function redo() {
   const sumiSolver = this.gpuRenderer?.sumiSolver;
   const oilSolver = this.gpuRenderer?.oilSolver;
 
-  if (isSumiAction) {
-      stopSumiSimLoop();
+  if (isSumiAction || (sumiSolver && sumiSolver.active)) {
+      stopSumiSimLoop(this);
       if (this.flushPendingGpuCommits) this.flushPendingGpuCommits({ keepSumiSession: true });
       if (sumiSolver) {
-          if (sumiSolver.flushPendingChunkBackups) sumiSolver.flushPendingChunkBackups();
-          if (sumiSolver.flushPendingSyncs) sumiSolver.flushPendingSyncs(this);
-          if (sumiSolver.flushPendingPacks) sumiSolver.flushPendingPacks();
-          if (sumiSolver.active) {
-              // Commit any unrelated live Sumi work before restoring a future Sumi snapshot
-              sumiSolver.commitToChunks(this, sumiSolver.lastParams || {}, true);
+          if (sumiSolver.prepareStopAndDryForHistory) {
+              sumiSolver.prepareStopAndDryForHistory(this, peekAction, false);
+          } else {
+              if (sumiSolver.flushPendingChunkBackups) sumiSolver.flushPendingChunkBackups();
+              if (sumiSolver.flushPendingSyncs) sumiSolver.flushPendingSyncs(this);
+              if (sumiSolver.flushPendingPacks) sumiSolver.flushPendingPacks();
+              if (sumiSolver.active) {
+                  sumiSolver.stopAndFullDry?.(this, sumiSolver.lastParams || {});
+              }
           }
+          updateSumiActiveSolversUI(this);
       }
   } else {
       if (this.flushPendingGpuCommits) this.flushPendingGpuCommits();
@@ -275,6 +298,7 @@ export function redo() {
 
       if ((action.isSumiStroke || action.sumiPassive) && sumiSolver) {
           if (action.isSumiStroke) undoAction.isSumiStroke = true;
+          if (action.sumiStrokeSeq) undoAction.sumiStrokeSeq = action.sumiStrokeSeq;
           undoAction.sumiLayer = action.sumiLayer;
           undoAction.sumiProjId = action.sumiProjId;
           undoAction.sumiPassive = sumiSolver.capturePassiveAfterForAction
@@ -296,16 +320,25 @@ export function redo() {
               if (chunk) {
                   const undoBackup = captureLayerSnapshot(this, chunk, data.layer, { regionFrom: data });
                   undoAction.chunks.set(id, undoBackup);
-                  restoreBackupToLayer(this, chunk, id, data, { fromOil: !!action.isOilStroke });
+                  restoreBackupToLayer(this, chunk, id, data, { fromSumi: !!action.isSumiStroke, fromOil: !!action.isOilStroke });
               }
           });
       }
 
       if (action.sumiPassive && sumiSolver?.restorePassiveSnapshot) {
           sumiSolver.restorePassiveSnapshot(this, action.sumiPassive, action.sumiLayer);
+          if (action.isSumiStroke && sumiSolver.recompositeRestoredPassiveTiles) {
+              sumiSolver.recompositeRestoredPassiveTiles(this, action.sumiPassive, action.sumiLayer, action.sumiProjId);
+          }
       }
       if (action.oilPassive && oilSolver?.restorePassiveSnapshot) {
           oilSolver.restorePassiveSnapshot(this, action.oilPassive, action.oilLayer);
+      }
+
+      if (action.type === 'layer_version_change' && action.layerVersionSnapshot && this.app?.layerVersions) {
+          undoAction.layerIndex = action.layerIndex;
+          undoAction.layerVersionSnapshot = this.app.layerVersions.captureHistorySnapshot(action.layerIndex || action.layerVersionSnapshot.layerIndex);
+          this.app.layerVersions.applyHistorySnapshot(action.layerVersionSnapshot);
       }
 
       if (action.type === 'selection') {
@@ -346,22 +379,36 @@ export function captureFloatingSelectionState() {
   return {
     x: sel.x,
     y: sel.y,
+    refX: sel.refX !== undefined ? sel.refX : (sel._origX !== undefined ? sel._origX : sel.x),
+    refY: sel.refY !== undefined ? sel.refY : (sel._origY !== undefined ? sel._origY : sel.y),
+    _origX: sel._origX !== undefined ? sel._origX : sel.x,
+    _origY: sel._origY !== undefined ? sel._origY : sel.y,
+    width: sel.width || (sel.originalCanvas || sel.canvas)?.width || 1,
+    height: sel.height || (sel.originalCanvas || sel.canvas)?.height || 1,
+    deformMargin: sel.deformMargin || 0,
+    _geomMode: sel._geomMode || 'move',
+    _transformRev: sel._transformRev || 0,
+    _gpuTexVersion: sel._gpuTexVersion || 0,
     scale: sel.scale !== undefined ? sel.scale : 1,
     scaleX: sel.scaleX !== undefined ? sel.scaleX : (sel.scale ?? 1),
     scaleY: sel.scaleY !== undefined ? sel.scaleY : (sel.scale ?? 1),
     skewX: sel.skewX || 0,
     skewY: sel.skewY || 0,
-    cornerOffsets: sel.cornerOffsets ? {
-      tl: { x: sel.cornerOffsets.tl?.x || 0, y: sel.cornerOffsets.tl?.y || 0 },
-      tr: { x: sel.cornerOffsets.tr?.x || 0, y: sel.cornerOffsets.tr?.y || 0 },
-      bl: { x: sel.cornerOffsets.bl?.x || 0, y: sel.cornerOffsets.bl?.y || 0 },
-      br: { x: sel.cornerOffsets.br?.x || 0, y: sel.cornerOffsets.br?.y || 0 }
-    } : null,
+    cornerOffsets: cloneCornerOffsets(sel.cornerOffsets),
     rotation: sel.rotation || 0,
     opacity: sel.opacity !== undefined ? sel.opacity : 1,
     mirrorX: !!sel.mirrorX,
     mirrorY: !!sel.mirrorY,
-    pins: sel.pins ? sel.pins.map(p => ({ ...p })) : null
+    pins: sel.pins ? sel.pins.map(p => ({ ...p })) : null,
+    baseOps: Array.isArray(sel.baseOps) && sel.baseOps.length > 0
+      ? sel.baseOps.map(op => cloneFloatingOp(op))
+      : null,
+    _refs: {
+      originalCanvas: sel.originalCanvas || null,
+      canvas: sel.canvas || null,
+      sourcePath: sel.sourcePath || null,
+      sumiPoreData: sel.sumiPoreData ? { ...sel.sumiPoreData } : null
+    }
   };
 }
 
@@ -370,27 +417,44 @@ export function restoreFloatingSelectionState(state) {
   const sel = this.floatingSelection;
   sel.x = state.x;
   sel.y = state.y;
+  sel.refX = state.refX !== undefined ? state.refX : state.x;
+  sel.refY = state.refY !== undefined ? state.refY : state.y;
+  sel._origX = state._origX !== undefined ? state._origX : sel.x;
+  sel._origY = state._origY !== undefined ? state._origY : sel.y;
+  if (state.width) sel.width = state.width;
+  if (state.height) sel.height = state.height;
+  sel.deformMargin = state.deformMargin || 0;
+  sel._geomMode = state._geomMode || 'move';
+  sel._transformRev = state._transformRev || 0;
   sel.scale = state.scale;
   sel.scaleX = state.scaleX;
   sel.scaleY = state.scaleY;
   sel.skewX = state.skewX || 0;
   sel.skewY = state.skewY || 0;
-  sel.cornerOffsets = state.cornerOffsets ? {
-    tl: { x: state.cornerOffsets.tl?.x || 0, y: state.cornerOffsets.tl?.y || 0 },
-    tr: { x: state.cornerOffsets.tr?.x || 0, y: state.cornerOffsets.tr?.y || 0 },
-    bl: { x: state.cornerOffsets.bl?.x || 0, y: state.cornerOffsets.bl?.y || 0 },
-    br: { x: state.cornerOffsets.br?.x || 0, y: state.cornerOffsets.br?.y || 0 }
-  } : null;
+  sel.cornerOffsets = cloneCornerOffsets(state.cornerOffsets);
   sel.rotation = state.rotation;
   sel.opacity = state.opacity;
   sel.mirrorX = state.mirrorX;
   sel.mirrorY = state.mirrorY;
   if (state.pins) {
-    sel.pins = state.pins.map(p => ({ ...p })) ;
+    sel.pins = state.pins.map(p => ({ ...p }));
   } else {
     sel.pins = null;
   }
-  
+  sel.baseOps = Array.isArray(state.baseOps) && state.baseOps.length > 0
+    ? state.baseOps.map(op => cloneFloatingOp(op))
+    : null;
+  if (state._refs && (state._gpuTexVersion || 0) !== (sel._gpuTexVersion || 0)) {
+    if (state._refs.originalCanvas) sel.originalCanvas = state._refs.originalCanvas;
+    if (state._refs.canvas) sel.canvas = state._refs.canvas;
+    if (state._refs.sourcePath) sel.sourcePath = cloneSelectionPath(state._refs.sourcePath);
+    sel.sumiPoreData = state._refs.sumiPoreData ? { ...state._refs.sumiPoreData } : null;
+    sel._gpuTexVersion = (sel._gpuTexVersion || 0) + 1;
+  }
+  if (state._geomMode) {
+    this.transformMode = state._geomMode;
+  }
+
   if (this.warpSelectionImage && !(this.gpuRenderer && this.gpuRenderer.supported)) {
       this.warpSelectionImage(this);
   }
@@ -403,22 +467,40 @@ export function recordTransformAdjustment(actionFn) {
       actionFn();
       return;
   }
+  const serializeMeta = (s) => JSON.stringify({ ...s, _refs: undefined });
   const before = this.captureFloatingSelectionState();
   actionFn();
   const after = this.captureFloatingSelectionState();
-  if (JSON.stringify(before) !== JSON.stringify(after)) {
+  if (serializeMeta(before) !== serializeMeta(after)) {
       if (!this.transformHistory) this.transformHistory = [];
       this.transformHistory.push({ before, after });
-      this.transformRedoHistory = []; 
+      this.transformRedoHistory = [];
   }
 }
 
 export function toggleFloatingSelectionMirrorX() {
   if (!this.floatingSelection) return;
   this.recordTransformAdjustment(() => {
-      this.floatingSelection.mirrorX = !this.floatingSelection.mirrorX;
+      const sel = this.floatingSelection;
+      if (
+          Math.abs(sel.rotation || 0) > 1e-4 ||
+          Math.abs(sel.skewX || 0) > 1e-4 ||
+          Math.abs(sel.skewY || 0) > 1e-4 ||
+          hasSelectionPerspective(sel) ||
+          (sel.pins && sel.pins.length > 0)
+      ) {
+          rebaseFloatingSelection(this);
+      }
+      sel.mirrorX = !sel.mirrorX;
   });
-  this.refresh();
+  this._immediateSelectionRender = true;
+  try {
+      this._updateSelectionPreview();
+      if (this._drawSelectionViz) this._drawSelectionViz();
+      else this.refresh();
+  } finally {
+      this._immediateSelectionRender = false;
+  }
 }
 
 // -------------------------------------------------------------
@@ -563,6 +645,7 @@ async function serializeHistoryState(historyArray, options = {}) {
       path: safePath,
       zoom: action.zoom,
       pan: action.pan ? { ...action.pan } : null,
+      layerIndex: action.layerIndex
     };
 
     if (action.referenceImagesState) {

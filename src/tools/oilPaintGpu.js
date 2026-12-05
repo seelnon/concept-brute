@@ -2230,6 +2230,11 @@ export class GpuOilSolver {
     this.curWorkIdx = 0;
     this.curResIdx = 0;
     this.hasReservoir = false;
+    this._inMoveBatch = false;
+    this._moveBatchDepth = 0;
+    this._batchStepCount = 0;
+    this._batchBounds = null;
+    this._batchSingleWork = null;
 
     this.lastShadeParams = { isShading: true, impasto: 0.75, gloss: 0.85, heightShield: 0.65 };
     this.activeTiles = new Map();
@@ -3964,16 +3969,20 @@ export class GpuOilSolver {
 
   _resetMoveBatch() {
     this._inMoveBatch = false;
+    this._moveBatchDepth = 0;
     this._batchStepCount = 0;
     this._batchBounds = null;
     this._batchSingleWork = null;
   }
 
   beginMoveBatch() {
-    this._inMoveBatch = true;
-    this._batchStepCount = 0;
-    this._batchBounds = null;
-    this._batchSingleWork = null;
+    if (this._moveBatchDepth === 0) {
+      this._inMoveBatch = true;
+      this._batchStepCount = 0;
+      this._batchBounds = null;
+      this._batchSingleWork = null;
+    }
+    this._moveBatchDepth++;
   }
 
   _flushMoveBatch(engine) {
@@ -4023,6 +4032,10 @@ export class GpuOilSolver {
   }
 
   endMoveBatch(engine) {
+    if (this._moveBatchDepth > 0) {
+      this._moveBatchDepth--;
+      if (this._moveBatchDepth > 0) return;
+    }
     this._flushMoveBatch(engine);
     this._inMoveBatch = false;
   }

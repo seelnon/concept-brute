@@ -1,7 +1,13 @@
-import { hasSelectionPerspective, computeUnitToNormQuadHomography, evalNormQuadPoint } from './selection.js';
+import {
+    hasSelectionPerspective,
+    computeUnitToNormQuadHomography,
+    getSelectionOpList,
+    computeFloatingSelectionWorldBounds
+} from './selection.js';
 
-const MAX_GPU_PINS = 64;
-const DEFAULT_GRID_SIZE = 28;
+const MAX_OPS = 12;
+const MAX_GPU_PINS = 48;
+const DEFAULT_GRID_SIZE = 32;
 
 const SEL_MESH_VS = `#version 300 es
 precision highp float;
@@ -16,20 +22,15 @@ uniform float u_cosR;
 uniform float u_sinR;
 uniform float u_isMirrored;
 
-uniform vec2 u_selOrigin;     // [sel.x, sel.y]
-uniform vec2 u_origSize;      // [origW, origH]
-uniform vec2 u_srcTexSize;    // [texW, texH]
-uniform float u_deformMargin; // 0 for GPU unpadded, >0 if padded CPU source
-uniform vec2 u_scale;         // [scaleX * mirrorX, scaleY * mirrorY]
-uniform vec2 u_skew;          // [skewX, skewY]
-uniform float u_cosSel;
-uniform float u_sinSel;
-uniform int u_hasPersp;
-uniform mat3 u_homog;
-
-uniform int u_pinCount;
-uniform vec2 u_pinOrig[${MAX_GPU_PINS}];
-uniform vec2 u_pinDisp[${MAX_GPU_PINS}];
+uniform int u_opCount;
+uniform vec2 u_initOrigin;   // [baseOx - margin0, baseOy - margin0]
+uniform vec2 u_srcTexSize;   // [texW, texH]
+uniform vec4 u_opRect[${MAX_OPS}];     // [refX, refY, origW, origH]
+uniform vec4 u_opTarget[${MAX_OPS}];   // [x, y, scX * mirrorX, scY * mirrorY]
+uniform vec4 u_opSkewRot[${MAX_OPS}];  // [skewX, skewY, cosRot, sinRot]
+uniform mat3 u_opHomog[${MAX_OPS}];
+uniform vec4 u_opMeta[${MAX_OPS}];     // [hasPersp, pinStart, pinCount, margin]
+uniform vec4 u_pinData[${MAX_GPU_PINS}]; // [ox, oy, dx, dy]
 
 // Bake mode: 0 = render directly to screen viewport; 1 = bake into world FBO [u_bakeRect]
 uniform int u_bakeMode;
@@ -41,73 +42,84 @@ out vec2 v_worldPos;
 void main() {
     float texW = max(1.0, u_srcTexSize.x);
     float texH = max(1.0, u_srcTexSize.y);
-    float origW = max(1.0, u_origSize.x);
-    float origH = max(1.0, u_origSize.y);
 
-    // Local position inside padded/unpadded selection source
-    vec2 ox = a_unitUv * vec2(texW, texH);
-    vec2 wx = ox;
+    vec2 wxWorld = u_initOrigin + a_unitUv * vec2(texW, texH);
+    float totalPerspW = 1.0;
 
-    if (u_pinCount > 0) {
-        float sumW = 0.0;
-        vec2 disp = vec2(0.0);
-        bool exact = false;
-        for (int i = 0; i < ${MAX_GPU_PINS}; i++) {
-            if (i >= u_pinCount) break;
-            vec2 d = ox - u_pinOrig[i];
-            float distSq = dot(d, d);
-            if (distSq < 0.0001) {
-                disp = u_pinDisp[i];
-                exact = true;
-                break;
+    for (int k = 0; k < ${MAX_OPS}; k++) {
+        if (k >= u_opCount) break;
+        vec4 oRect = u_opRect[k];
+        vec4 oTgt = u_opTarget[k];
+        vec4 oSR = u_opSkewRot[k];
+        vec4 oMeta = u_opMeta[k];
+
+        float origW = max(1.0, oRect.z);
+        float origH = max(1.0, oRect.w);
+        float margin = oMeta.w;
+
+        vec2 px = (wxWorld - oRect.xy) + vec2(margin);
+
+        int pStart = int(oMeta.y + 0.5);
+        int pCount = int(oMeta.z + 0.5);
+        if (pCount > 0) {
+            int pEnd = pStart + pCount;
+            float sumW = 0.0;
+            vec2 disp = vec2(0.0);
+            bool exact = false;
+            for (int i = 0; i < ${MAX_GPU_PINS}; i++) {
+                if (i < pStart) continue;
+                if (i >= pEnd) break;
+                vec4 pin = u_pinData[i];
+                vec2 d = px - pin.xy;
+                float distSq = dot(d, d);
+                if (distSq < 0.0001) {
+                    disp = pin.zw;
+                    exact = true;
+                    break;
+                }
+                float w = 1.0 / distSq;
+                sumW += w;
+                disp += w * pin.zw;
             }
-            float w = 1.0 / distSq;
-            sumW += w;
-            disp += w * u_pinDisp[i];
+            if (exact) {
+                px += disp;
+            } else if (sumW > 0.0) {
+                px += disp / sumW;
+            }
         }
-        if (exact) {
-            wx += disp;
-        } else if (sumW > 0.0) {
-            wx += disp / sumW;
+
+        vec2 c;
+        if (oMeta.x > 0.5) {
+            vec2 uvBox = (px - vec2(margin)) / vec2(origW, origH);
+            vec3 h = u_opHomog[k] * vec3(uvBox, 1.0);
+            float pw = max(0.001, h.z);
+            totalPerspW = clamp(totalPerspW * pw, 0.01, 64.0);
+            c = (h.xy / pw) * (vec2(origW, origH) * 0.5) * oTgt.zw;
+        } else {
+            vec2 centerOff = vec2(margin) + vec2(origW, origH) * 0.5;
+            c = (px - centerOff) * oTgt.zw;
         }
+
+        vec2 skewed = vec2(c.x + oSR.x * c.y, c.y + oSR.y * c.x);
+        vec2 rotated = vec2(
+            skewed.x * oSR.z - skewed.y * oSR.w,
+            skewed.x * oSR.w + skewed.y * oSR.z
+        );
+
+        vec2 pivotWorld = oTgt.xy + vec2(origW, origH) * 0.5;
+        wxWorld = pivotWorld + rotated;
     }
-
-    // Center-relative coordinates before skew/rot
-    vec2 c;
-    float perspW = 1.0;
-    if (u_hasPersp == 1) {
-        vec2 uvBox = (wx - vec2(u_deformMargin)) / vec2(origW, origH);
-        vec3 h = u_homog * vec3(uvBox, 1.0);
-        perspW = max(0.001, h.z);
-        vec2 normPt = h.xy / perspW;
-        c = normPt * (vec2(origW, origH) * 0.5) * u_scale;
-    } else {
-        vec2 centerOff = vec2(u_deformMargin) + vec2(origW, origH) * 0.5;
-        c = (wx - centerOff) * u_scale;
-    }
-
-    // Skew
-    vec2 skewed = vec2(c.x + u_skew.x * c.y, c.y + u_skew.y * c.x);
-
-    // Rotation around pivot
-    vec2 rotated = vec2(
-        skewed.x * u_cosSel - skewed.y * u_sinSel,
-        skewed.x * u_sinSel + skewed.y * u_cosSel
-    );
-
-    vec2 pivotWorld = u_selOrigin + vec2(origW, origH) * 0.5;
-    vec2 worldPos = pivotWorld + rotated;
 
     v_uv = a_unitUv;
-    v_worldPos = worldPos;
+    v_worldPos = wxWorld;
 
     if (u_bakeMode == 1) {
-        vec2 bUv = (worldPos - u_bakeRect.xy) / max(u_bakeRect.zw, vec2(1.0));
+        vec2 bUv = (wxWorld - u_bakeRect.xy) / max(u_bakeRect.zw, vec2(1.0));
         vec2 clipPos = vec2(bUv.x * 2.0 - 1.0, bUv.y * 2.0 - 1.0);
-        gl_Position = vec4(clipPos * perspW, 0.0, perspW);
+        gl_Position = vec4(clipPos * totalPerspW, 0.0, totalPerspW);
     } else {
-        float mx = u_isMirrored > 0.5 ? -worldPos.x : worldPos.x;
-        float my = worldPos.y;
+        float mx = u_isMirrored > 0.5 ? -wxWorld.x : wxWorld.x;
+        float my = wxWorld.y;
         float rx = mx * u_cosR - my * u_sinR;
         float ry = mx * u_sinR + my * u_cosR;
         vec2 screenPos = u_viewCenter + u_pan + vec2(rx, ry) * u_zoom;
@@ -115,7 +127,7 @@ void main() {
             (screenPos.x / u_viewport.x) * 2.0 - 1.0,
             1.0 - (screenPos.y / u_viewport.y) * 2.0
         );
-        gl_Position = vec4(clipPos * perspW, 0.0, perspW);
+        gl_Position = vec4(clipPos * totalPerspW, 0.0, totalPerspW);
     }
 }
 `;
@@ -157,30 +169,6 @@ void main() {
 }
 `;
 
-function _idwDisp(ox, oy, pins) {
-    if (!pins || pins.length === 0) return { x: ox, y: oy };
-    let sumW = 0;
-    let dxSum = 0;
-    let dySum = 0;
-    for (let i = 0; i < pins.length; i++) {
-        const p = pins[i];
-        const dx = ox - p.ox;
-        const dy = oy - p.oy;
-        const distSq = dx * dx + dy * dy;
-        if (distSq < 0.0001) {
-            return { x: ox + (p.x - p.ox), y: oy + (p.y - p.oy) };
-        }
-        const w = 1.0 / distSq;
-        sumW += w;
-        dxSum += w * (p.x - p.ox);
-        dySum += w * (p.y - p.oy);
-    }
-    if (sumW > 0) {
-        return { x: ox + dxSum / sumW, y: oy + dySum / sumW };
-    }
-    return { x: ox, y: oy };
-}
-
 export class SelectionGpuRenderer {
     constructor(gpuRenderer) {
         this.gpu = gpuRenderer;
@@ -201,6 +189,13 @@ export class SelectionGpuRenderer {
         this.bakeTexW = 0;
         this.bakeTexH = 0;
         this.maxTexSize = 4096;
+
+        this._opRectBuf = new Float32Array(MAX_OPS * 4);
+        this._opTargetBuf = new Float32Array(MAX_OPS * 4);
+        this._opSkewRotBuf = new Float32Array(MAX_OPS * 4);
+        this._opHomogBuf = new Float32Array(MAX_OPS * 9);
+        this._opMetaBuf = new Float32Array(MAX_OPS * 4);
+        this._pinDataBuf = new Float32Array(MAX_GPU_PINS * 4);
     }
 
     _ensureInit() {
@@ -220,19 +215,15 @@ export class SelectionGpuRenderer {
             u_cosR: gl.getUniformLocation(this.program, 'u_cosR'),
             u_sinR: gl.getUniformLocation(this.program, 'u_sinR'),
             u_isMirrored: gl.getUniformLocation(this.program, 'u_isMirrored'),
-            u_selOrigin: gl.getUniformLocation(this.program, 'u_selOrigin'),
-            u_origSize: gl.getUniformLocation(this.program, 'u_origSize'),
+            u_opCount: gl.getUniformLocation(this.program, 'u_opCount'),
+            u_initOrigin: gl.getUniformLocation(this.program, 'u_initOrigin'),
             u_srcTexSize: gl.getUniformLocation(this.program, 'u_srcTexSize'),
-            u_deformMargin: gl.getUniformLocation(this.program, 'u_deformMargin'),
-            u_scale: gl.getUniformLocation(this.program, 'u_scale'),
-            u_skew: gl.getUniformLocation(this.program, 'u_skew'),
-            u_cosSel: gl.getUniformLocation(this.program, 'u_cosSel'),
-            u_sinSel: gl.getUniformLocation(this.program, 'u_sinSel'),
-            u_hasPersp: gl.getUniformLocation(this.program, 'u_hasPersp'),
-            u_homog: gl.getUniformLocation(this.program, 'u_homog'),
-            u_pinCount: gl.getUniformLocation(this.program, 'u_pinCount'),
-            u_pinOrig: gl.getUniformLocation(this.program, 'u_pinOrig'),
-            u_pinDisp: gl.getUniformLocation(this.program, 'u_pinDisp'),
+            u_opRect: gl.getUniformLocation(this.program, 'u_opRect'),
+            u_opTarget: gl.getUniformLocation(this.program, 'u_opTarget'),
+            u_opSkewRot: gl.getUniformLocation(this.program, 'u_opSkewRot'),
+            u_opHomog: gl.getUniformLocation(this.program, 'u_opHomog'),
+            u_opMeta: gl.getUniformLocation(this.program, 'u_opMeta'),
+            u_pinData: gl.getUniformLocation(this.program, 'u_pinData'),
             u_bakeMode: gl.getUniformLocation(this.program, 'u_bakeMode'),
             u_bakeRect: gl.getUniformLocation(this.program, 'u_bakeRect'),
             u_tex: gl.getUniformLocation(this.program, 'u_tex'),
@@ -304,6 +295,14 @@ export class SelectionGpuRenderer {
         }
 
         this.srcTex = this.gpu._createOrUpdateTexture(this.srcTex, uploadSource, true);
+        if (this.srcTex) {
+            gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.generateMipmap(gl.TEXTURE_2D);
+        }
         this.cachedCanvasRef = srcCanvas;
         this.cachedTexVer = ver;
         this.cachedTexW = uploadSource.width;
@@ -311,22 +310,95 @@ export class SelectionGpuRenderer {
         return true;
     }
 
-    _bindPinUniforms(sel) {
+    _bindTransformOpUniforms(sel) {
         const gl = this.gpu.gl;
-        const pins = Array.isArray(sel.pins) ? sel.pins : null;
-        const count = pins ? Math.min(MAX_GPU_PINS, pins.length) : 0;
-        gl.uniform1i(this.locs.u_pinCount, count);
-        if (count > 0) {
-            const origArr = new Float32Array(count * 2);
-            const dispArr = new Float32Array(count * 2);
-            for (let i = 0; i < count; i++) {
-                origArr[i * 2] = pins[i].ox;
-                origArr[i * 2 + 1] = pins[i].oy;
-                dispArr[i * 2] = pins[i].x - pins[i].ox;
-                dispArr[i * 2 + 1] = pins[i].y - pins[i].oy;
+        const srcCanvas = sel.originalCanvas || sel.canvas;
+        const srcW = srcCanvas ? srcCanvas.width : (sel.width || 1);
+        const srcH = srcCanvas ? srcCanvas.height : (sel.height || 1);
+        const ops = getSelectionOpList(sel);
+        const count = Math.min(MAX_OPS, ops.length);
+
+        const baseOx = sel._origX !== undefined
+            ? sel._origX
+            : (sel.refX !== undefined ? sel.refX : sel.x);
+        const baseOy = sel._origY !== undefined
+            ? sel._origY
+            : (sel.refY !== undefined ? sel.refY : sel.y);
+        const initMargin = (ops[0] && ops[0].deformMargin) ? ops[0].deformMargin : 0;
+
+        gl.uniform1i(this.locs.u_opCount, count);
+        gl.uniform2f(this.locs.u_initOrigin, baseOx - initMargin, baseOy - initMargin);
+        gl.uniform2f(this.locs.u_srcTexSize, srcW, srcH);
+
+        let pinCursor = 0;
+        for (let k = 0; k < count; k++) {
+            const op = ops[k];
+            const origW = op.width || srcW;
+            const origH = op.height || srcH;
+            const refX = op.refX !== undefined ? op.refX : baseOx;
+            const refY = op.refY !== undefined ? op.refY : baseOy;
+            const scX = (op.scaleX !== undefined ? op.scaleX : (op.scale || 1.0)) * (op.mirrorX ? -1.0 : 1.0);
+            const scY = (op.scaleY !== undefined ? op.scaleY : (op.scale || 1.0)) * (op.mirrorY ? -1.0 : 1.0);
+            const skewX = op.skewX || 0;
+            const skewY = op.skewY || 0;
+            const rot = op.rotation || 0;
+            const margin = op.deformMargin || 0;
+
+            this._opRectBuf[k * 4 + 0] = refX;
+            this._opRectBuf[k * 4 + 1] = refY;
+            this._opRectBuf[k * 4 + 2] = origW;
+            this._opRectBuf[k * 4 + 3] = origH;
+
+            this._opTargetBuf[k * 4 + 0] = op.x;
+            this._opTargetBuf[k * 4 + 1] = op.y;
+            this._opTargetBuf[k * 4 + 2] = scX;
+            this._opTargetBuf[k * 4 + 3] = scY;
+
+            this._opSkewRotBuf[k * 4 + 0] = skewX;
+            this._opSkewRotBuf[k * 4 + 1] = skewY;
+            this._opSkewRotBuf[k * 4 + 2] = Math.cos(rot);
+            this._opSkewRotBuf[k * 4 + 3] = Math.sin(rot);
+
+            const hasPersp = hasSelectionPerspective(op);
+            if (hasPersp) {
+                const h = computeUnitToNormQuadHomography(op);
+                this._opHomogBuf.set(h, k * 9);
+            } else {
+                const b = k * 9;
+                this._opHomogBuf[b + 0] = 2; this._opHomogBuf[b + 1] = 0; this._opHomogBuf[b + 2] = 0;
+                this._opHomogBuf[b + 3] = 0; this._opHomogBuf[b + 4] = 2; this._opHomogBuf[b + 5] = 0;
+                this._opHomogBuf[b + 6] = -1; this._opHomogBuf[b + 7] = -1; this._opHomogBuf[b + 8] = 1;
             }
-            gl.uniform2fv(this.locs.u_pinOrig, origArr);
-            gl.uniform2fv(this.locs.u_pinDisp, dispArr);
+
+            const pins = Array.isArray(op.pins) ? op.pins : null;
+            const pStart = pinCursor;
+            let pCount = 0;
+            if (pins && pins.length > 0) {
+                const avail = Math.min(pins.length, MAX_GPU_PINS - pinCursor);
+                for (let i = 0; i < avail; i++) {
+                    const idx = (pinCursor + i) * 4;
+                    this._pinDataBuf[idx + 0] = pins[i].ox;
+                    this._pinDataBuf[idx + 1] = pins[i].oy;
+                    this._pinDataBuf[idx + 2] = pins[i].x - pins[i].ox;
+                    this._pinDataBuf[idx + 3] = pins[i].y - pins[i].oy;
+                }
+                pCount = avail;
+                pinCursor += avail;
+            }
+
+            this._opMetaBuf[k * 4 + 0] = hasPersp ? 1 : 0;
+            this._opMetaBuf[k * 4 + 1] = pStart;
+            this._opMetaBuf[k * 4 + 2] = pCount;
+            this._opMetaBuf[k * 4 + 3] = margin;
+        }
+
+        gl.uniform4fv(this.locs.u_opRect, this._opRectBuf);
+        gl.uniform4fv(this.locs.u_opTarget, this._opTargetBuf);
+        gl.uniform4fv(this.locs.u_opSkewRot, this._opSkewRotBuf);
+        gl.uniformMatrix3fv(this.locs.u_opHomog, false, this._opHomogBuf);
+        gl.uniform4fv(this.locs.u_opMeta, this._opMetaBuf);
+        if (pinCursor > 0) {
+            gl.uniform4fv(this.locs.u_pinData, this._pinDataBuf);
         }
     }
 
@@ -337,14 +409,6 @@ export class SelectionGpuRenderer {
 
         const gl = this.gpu.gl;
         const srcCanvas = sel.originalCanvas || sel.canvas;
-        const origW = sel.width || srcCanvas.width;
-        const origH = sel.height || srcCanvas.height;
-        const margin = sel.deformMargin || 0;
-        const scX = (sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1.0)) * (sel.mirrorX ? -1.0 : 1.0);
-        const scY = (sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1.0)) * (sel.mirrorY ? -1.0 : 1.0);
-        const skewX = sel.skewX || 0;
-        const skewY = sel.skewY || 0;
-        const rot = sel.rotation || 0;
         const opacity = sel.opacity !== undefined ? sel.opacity : 1.0;
 
         gl.useProgram(this.program);
@@ -358,23 +422,7 @@ export class SelectionGpuRenderer {
         gl.uniform1f(this.locs.u_sinR, viewParams.sinR);
         gl.uniform1f(this.locs.u_isMirrored, viewParams.isMirrored);
 
-        gl.uniform2f(this.locs.u_selOrigin, sel.x, sel.y);
-        gl.uniform2f(this.locs.u_origSize, origW, origH);
-        gl.uniform2f(this.locs.u_srcTexSize, srcCanvas.width, srcCanvas.height);
-        gl.uniform1f(this.locs.u_deformMargin, margin);
-        gl.uniform2f(this.locs.u_scale, scX, scY);
-        gl.uniform2f(this.locs.u_skew, skewX, skewY);
-        gl.uniform1f(this.locs.u_cosSel, Math.cos(rot));
-        gl.uniform1f(this.locs.u_sinSel, Math.sin(rot));
-
-        const hasPersp = hasSelectionPerspective(sel);
-        gl.uniform1i(this.locs.u_hasPersp, hasPersp ? 1 : 0);
-        const homog = hasPersp
-            ? computeUnitToNormQuadHomography(sel)
-            : new Float32Array([2, 0, 0, 0, 2, 0, -1, -1, 1]);
-        gl.uniformMatrix3fv(this.locs.u_homog, false, homog);
-
-        this._bindPinUniforms(sel);
+        this._bindTransformOpUniforms(sel);
 
         gl.uniform1i(this.locs.u_bakeMode, 0);
         gl.uniform4f(this.locs.u_bakeRect, 0, 0, 1, 1);
@@ -388,14 +436,7 @@ export class SelectionGpuRenderer {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
 
-        // Draw subdivided mesh cleanly; draw 1 quad if no pins/skew for zero extra cost
-        const hasWarp = !!(sel.pins && sel.pins.length > 0);
-        if (hasWarp) {
-            gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
-        } else {
-            // Simple quad using default VAO isn't matched to unit grid, but 28x28 GPU triangles is ~1.5k tris (<0.02ms)
-            gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
-        }
+        gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
 
         // Restore quadProgram and shared unit quad VAO for subsequent layers
         gl.useProgram(this.gpu.quadProgram);
@@ -403,57 +444,7 @@ export class SelectionGpuRenderer {
     }
 
     computeWorldBounds(sel) {
-        const srcCanvas = sel.originalCanvas || sel.canvas;
-        const origW = sel.width || (srcCanvas ? srcCanvas.width : 1);
-        const origH = sel.height || (srcCanvas ? srcCanvas.height : 1);
-        const texW = srcCanvas ? srcCanvas.width : origW;
-        const texH = srcCanvas ? srcCanvas.height : origH;
-        const margin = sel.deformMargin || 0;
-        const scX = (sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1.0)) * (sel.mirrorX ? -1.0 : 1.0);
-        const scY = (sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1.0)) * (sel.mirrorY ? -1.0 : 1.0);
-        const skewX = sel.skewX || 0;
-        const skewY = sel.skewY || 0;
-        const rot = sel.rotation || 0;
-        const cosS = Math.cos(rot);
-        const sinS = Math.sin(rot);
-        const pivotX = sel.x + origW * 0.5;
-        const pivotY = sel.y + origH * 0.5;
-        const centerOffX = margin + origW * 0.5;
-        const centerOffY = margin + origH * 0.5;
-
-        const pins = sel.pins && sel.pins.length > 0 ? sel.pins : null;
-        const hasPersp = hasSelectionPerspective(sel);
-        const homog = hasPersp ? computeUnitToNormQuadHomography(sel) : null;
-        const sampleSteps = (pins || hasPersp) ? DEFAULT_GRID_SIZE : 2;
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-
-        for (let i = 0; i <= sampleSteps; i++) {
-            const ox = (i / sampleSteps) * texW;
-            for (let j = 0; j <= sampleSteps; j++) {
-                const oy = (j / sampleSteps) * texH;
-                const wpt = pins ? _idwDisp(ox, oy, pins) : { x: ox, y: oy };
-                let cx, cy;
-                if (hasPersp) {
-                    const u = (wpt.x - margin) / origW;
-                    const v = (wpt.y - margin) / origH;
-                    const np = evalNormQuadPoint(homog, u, v);
-                    cx = np.x * (origW * 0.5) * scX;
-                    cy = np.y * (origH * 0.5) * scY;
-                } else {
-                    cx = (wpt.x - centerOffX) * scX;
-                    cy = (wpt.y - centerOffY) * scY;
-                }
-                const kx = cx + skewX * cy;
-                const ky = cy + skewY * cx;
-                const wx = pivotX + (kx * cosS - ky * sinS);
-                const wy = pivotY + (kx * sinS + ky * cosS);
-                if (wx < minX) minX = wx;
-                if (wy < minY) minY = wy;
-                if (wx > maxX) maxX = wx;
-                if (wy > maxY) maxY = wy;
-            }
-        }
-        return { minX, minY, maxX, maxY };
+        return computeFloatingSelectionWorldBounds(sel);
     }
 
     bakeSelectionWorldCanvas(engine, sel) {
@@ -462,14 +453,6 @@ export class SelectionGpuRenderer {
 
         const gl = this.gpu.gl;
         const srcCanvas = sel.originalCanvas || sel.canvas;
-        const origW = sel.width || srcCanvas.width;
-        const origH = sel.height || srcCanvas.height;
-        const margin = sel.deformMargin || 0;
-        const scX = (sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1.0)) * (sel.mirrorX ? -1.0 : 1.0);
-        const scY = (sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1.0)) * (sel.mirrorY ? -1.0 : 1.0);
-        const skewX = sel.skewX || 0;
-        const skewY = sel.skewY || 0;
-        const rot = sel.rotation || 0;
         const opacity = sel.opacity !== undefined ? sel.opacity : 1.0;
 
         const bounds = this.computeWorldBounds(sel);
@@ -520,21 +503,7 @@ export class SelectionGpuRenderer {
         gl.uniform1f(this.locs.u_sinR, 0.0);
         gl.uniform1f(this.locs.u_isMirrored, 0.0);
 
-        gl.uniform2f(this.locs.u_selOrigin, sel.x, sel.y);
-        gl.uniform2f(this.locs.u_origSize, origW, origH);
-        gl.uniform2f(this.locs.u_srcTexSize, srcCanvas.width, srcCanvas.height);
-        gl.uniform1f(this.locs.u_deformMargin, margin);
-        gl.uniform2f(this.locs.u_scale, scX, scY);
-        gl.uniform2f(this.locs.u_skew, skewX, skewY);
-        gl.uniform1f(this.locs.u_cosSel, Math.cos(rot));
-        gl.uniform1f(this.locs.u_sinSel, Math.sin(rot));
-        const hasPersp = hasSelectionPerspective(sel);
-        gl.uniform1i(this.locs.u_hasPersp, hasPersp ? 1 : 0);
-        const homog = hasPersp
-            ? computeUnitToNormQuadHomography(sel)
-            : new Float32Array([2, 0, 0, 0, 2, 0, -1, -1, 1]);
-        gl.uniformMatrix3fv(this.locs.u_homog, false, homog);
-        this._bindPinUniforms(sel);
+        this._bindTransformOpUniforms(sel);
 
         gl.uniform1i(this.locs.u_bakeMode, 1);
         gl.uniform4f(this.locs.u_bakeRect, worldX, worldY, worldW, worldH);

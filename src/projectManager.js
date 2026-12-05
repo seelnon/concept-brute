@@ -811,6 +811,9 @@ export async function switchProject(app, id, options = {}) {
     if (app.layerColorController?.isOpen) {
         try { app.layerColorController.cancel(); } catch (_) {}
     }
+    if (app.layerVersions?.isOpen) {
+        try { app.layerVersions.cancelModal(); } catch (_) {}
+    }
     if (app.imgHandler?.modal && !app.imgHandler.modal.classList.contains('hidden')) {
         try { app.imgHandler.closeEditor(); } catch (_) {}
     }
@@ -916,6 +919,9 @@ export async function switchProject(app, id, options = {}) {
             if (outgoingReady && app.engine && app.engine.saveViewport) {
                 app.engine.saveViewport(outgoingId);
             }
+            if (app.layerVersions?.flushOutgoingProject) {
+                await app.layerVersions.flushOutgoingProject(outgoingId);
+            }
         }
 
         // Check if user clicked a different project while we were saving
@@ -990,6 +996,9 @@ export async function switchProject(app, id, options = {}) {
 
         if (isNewProject) {
             // Fast-path: brand-new project has 0 chunks, 0 refs, 0 history, 0 timelapse frames!
+            if (app.layerVersions?.resetForProject) {
+                app.layerVersions.resetForProject();
+            }
             if (app.recorder && typeof app.recorder.resetSession === 'function') {
                 app.recorder.resetSession();
             }
@@ -1379,6 +1388,9 @@ export async function loadProject(app, targetProjectId = null, switchToken = nul
         if (app.engine && app.engine.loadHistoryStackFromStorage) {
             await app.engine.loadHistoryStackFromStorage(projId);
         }
+        if (app.layerVersions?.loadFromStorage) {
+            await app.layerVersions.loadFromStorage(projId);
+        }
         if (switchToken !== null && switchToken !== app._switchProjectGeneration) return;
         const savedSumiPores = app.storage.isFallback ? null : await app.storage.loadSetting('sumiPores', projId);
         if (switchToken !== null && switchToken !== app._switchProjectGeneration) return;
@@ -1582,6 +1594,9 @@ export async function saveProject(app, force = false, targetProjectId = null) {
             }));
             await app.storage.saveSetting('referenceImages', refData, projId);
             engine.refsDirty = false;
+        }
+        if (app.layerVersions?._dirtyPersist) {
+            await app.layerVersions.saveToStorage(projId);
         }
 
         if (force) {

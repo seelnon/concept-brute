@@ -36,6 +36,8 @@ const _EMPTY_MASK_TILE = {
 let _gpuSelTileScratch = null;
 let _tileRasterCanvas = null;
 let _tileRasterCtx = null;
+let _nextSelSubId = 1;
+let _outlineExtractCanvas = null;
 
 function _getSubpathBounds(sub) {
     if (!sub) return null;
@@ -151,15 +153,19 @@ export function getCachedSelectionMaskTile(engine, tx, ty, pixelScale = 1) {
     const img = rCtx.getImageData(0, 0, pw, ph);
     const d = img.data;
     const total = pw * ph;
-    let onCount = 0;
+    let anyOn = false;
+    let allFull = true;
 
     for (let i = 3; i < d.length; i += 4) {
-        if (d[i] >= 128) onCount++;
+        const a = d[i];
+        if (a > 0) anyOn = true;
+        if (a < 255) allFull = false;
+        if (anyOn && !allFull) break;
     }
 
-    if (onCount === 0) {
+    if (!anyOn) {
         tile = _EMPTY_MASK_TILE;
-    } else if (onCount === total) {
+    } else if (allFull) {
         tile = {
             allOutside: false,
             allInside: true,
@@ -174,18 +180,9 @@ export function getCachedSelectionMaskTile(engine, tx, ty, pixelScale = 1) {
         canvas.height = ph;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         const bits = scaleKey === 1 ? new Uint8Array(total) : null;
-        for (let p = 0, i = 3; p < total; p++, i += 4) {
-            if (d[i] >= 128) {
-                d[i - 3] = 255;
-                d[i - 2] = 255;
-                d[i - 1] = 255;
-                d[i] = 255;
-                if (bits) bits[p] = 1;
-            } else {
-                d[i - 3] = 0;
-                d[i - 2] = 0;
-                d[i - 1] = 0;
-                d[i] = 0;
+        if (bits) {
+            for (let p = 0, i = 3; p < total; p++, i += 4) {
+                if (d[i] >= 128) bits[p] = 1;
             }
         }
         ctx.putImageData(img, 0, 0);
@@ -357,7 +354,8 @@ export function applySelectionMaskToCtx(engine, dstCtx, worldX, worldY, dstX, ds
     dstCtx.beginPath();
     dstCtx.rect(dstX, dstY, width, height);
     dstCtx.clip();
-    dstCtx.imageSmoothingEnabled = false;
+    dstCtx.imageSmoothingEnabled = true;
+    dstCtx.imageSmoothingQuality = 'high';
     dstCtx.globalAlpha = 1.0;
 
     for (let i = 0; i < tiles.length; i++) {
@@ -431,7 +429,8 @@ export function getCachedGpuSelectionMask(engine, maxDim = 2048) {
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, cw, ch);
-        ctx.imageSmoothingEnabled = false;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         const tx0 = Math.floor(rx / SEL_MASK_TILE_SIZE);
         const tx1 = Math.floor((rx + rw - 1) / SEL_MASK_TILE_SIZE);
         const ty0 = Math.floor(ry / SEL_MASK_TILE_SIZE);
@@ -466,20 +465,11 @@ export function getCachedGpuSelectionMask(engine, maxDim = 2048) {
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, cw, ch);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.scale(cw / rw, ch / rh);
         drawSelectionMask(ctx, cache.pathRef, rx, ry);
         ctx.restore();
-
-        const img = ctx.getImageData(0, 0, cw, ch);
-        const d = img.data;
-        for (let i = 3; i < d.length; i += 4) {
-            const on = d[i] >= 128 ? 255 : 0;
-            d[i - 3] = on;
-            d[i - 2] = on;
-            d[i - 1] = on;
-            d[i] = on;
-        }
-        ctx.putImageData(img, 0, 0);
     }
 
     const result = {
@@ -746,29 +736,60 @@ export function evalNormQuadPoint(homog, u, v) {
     return { x: X / W, y: Y / W };
 }
 
-function _mapLocalPointThroughSelection(localX, localY, sel) {
-    const origW = sel.width || (sel.originalCanvas || sel.canvas)?.width || 1;
-    const origH = sel.height || (sel.originalCanvas || sel.canvas)?.height || 1;
-    const margin = sel.deformMargin || 0;
-    const scX = (sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1)) * (sel.mirrorX ? -1 : 1);
-    const scY = (sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1)) * (sel.mirrorY ? -1 : 1);
-    const skewX = sel.skewX || 0;
-    const skewY = sel.skewY || 0;
-    const rot = sel.rotation || 0;
+export function cloneFloatingOp(src) {
+    if (!src) return null;
+    return {
+        refX: src.refX !== undefined ? src.refX : (src._origX !== undefined ? src._origX : src.x),
+        refY: src.refY !== undefined ? src.refY : (src._origY !== undefined ? src._origY : src.y),
+        x: src.x,
+        y: src.y,
+        width: src.width || (src.originalCanvas || src.canvas)?.width || 1,
+        height: src.height || (src.originalCanvas || src.canvas)?.height || 1,
+        scale: src.scale !== undefined ? src.scale : 1,
+        scaleX: src.scaleX !== undefined ? src.scaleX : (src.scale ?? 1),
+        scaleY: src.scaleY !== undefined ? src.scaleY : (src.scale ?? 1),
+        skewX: src.skewX || 0,
+        skewY: src.skewY || 0,
+        rotation: src.rotation || 0,
+        mirrorX: !!src.mirrorX,
+        mirrorY: !!src.mirrorY,
+        deformMargin: src.deformMargin || 0,
+        cornerOffsets: cloneCornerOffsets(src.cornerOffsets),
+        pins: Array.isArray(src.pins) ? src.pins.map(p => ({ ...p })) : null
+    };
+}
+
+export function getSelectionOpList(sel) {
+    if (!sel) return [];
+    const base = Array.isArray(sel.baseOps) ? sel.baseOps : [];
+    return base.length > 0 ? [...base, sel] : [sel];
+}
+
+function _applySingleTransformOp(wxIn, wyIn, op, fallbackRefX, fallbackRefY) {
+    const origW = op.width || (op.originalCanvas || op.canvas)?.width || 1;
+    const origH = op.height || (op.originalCanvas || op.canvas)?.height || 1;
+    const margin = op.deformMargin || 0;
+    const refX = op.refX !== undefined ? op.refX : fallbackRefX;
+    const refY = op.refY !== undefined ? op.refY : fallbackRefY;
+    const scX = (op.scaleX !== undefined ? op.scaleX : (op.scale || 1)) * (op.mirrorX ? -1 : 1);
+    const scY = (op.scaleY !== undefined ? op.scaleY : (op.scale || 1)) * (op.mirrorY ? -1 : 1);
+    const skewX = op.skewX || 0;
+    const skewY = op.skewY || 0;
+    const rot = op.rotation || 0;
     const cosR = Math.cos(rot);
     const sinR = Math.sin(rot);
 
-    let px = localX + margin;
-    let py = localY + margin;
-    if (sel.pins && sel.pins.length > 0) {
-        const wp = _evalIdwPin(px, py, sel.pins);
+    let px = (wxIn - refX) + margin;
+    let py = (wyIn - refY) + margin;
+    if (op.pins && op.pins.length > 0) {
+        const wp = _evalIdwPin(px, py, op.pins);
         px = wp.x;
         py = wp.y;
     }
 
     let cx, cy;
-    if (hasSelectionPerspective(sel)) {
-        const homog = computeUnitToNormQuadHomography(sel);
+    if (hasSelectionPerspective(op)) {
+        const homog = computeUnitToNormQuadHomography(op);
         const u = (px - margin) / origW;
         const v = (py - margin) / origH;
         const np = evalNormQuadPoint(homog, u, v);
@@ -785,42 +806,271 @@ function _mapLocalPointThroughSelection(localX, localY, sel) {
     const ry = kx * sinR + ky * cosR;
 
     return {
-        x: sel.x + origW * 0.5 + rx,
-        y: sel.y + origH * 0.5 + ry
+        x: op.x + origW * 0.5 + rx,
+        y: op.y + origH * 0.5 + ry
     };
+}
+
+function _mapLocalPointThroughSelection(localX, localY, sel) {
+    const ops = getSelectionOpList(sel);
+    const baseOx = sel._origX !== undefined
+        ? sel._origX
+        : (sel.refX !== undefined ? sel.refX : sel.x);
+    const baseOy = sel._origY !== undefined
+        ? sel._origY
+        : (sel.refY !== undefined ? sel.refY : sel.y);
+
+    let pt = { x: baseOx + localX, y: baseOy + localY };
+    for (let i = 0; i < ops.length; i++) {
+        pt = _applySingleTransformOp(pt.x, pt.y, ops[i], baseOx, baseOy);
+    }
+    return pt;
+}
+
+export function computeSelectionMeshGrid(sel, gridSize = 28) {
+    const srcC = sel.originalCanvas || sel.canvas;
+    const srcW = srcC ? srcC.width : (sel.width || 1);
+    const srcH = srcC ? srcC.height : (sel.height || 1);
+    const ops = getSelectionOpList(sel);
+    const margin0 = (ops[0] && ops[0].deformMargin) ? ops[0].deformMargin : 0;
+    const verts = new Array(gridSize + 1);
+    for (let i = 0; i <= gridSize; i++) {
+        verts[i] = new Array(gridSize + 1);
+        const lx = (i / gridSize) * srcW - margin0;
+        for (let j = 0; j <= gridSize; j++) {
+            const ly = (j / gridSize) * srcH - margin0;
+            verts[i][j] = _mapLocalPointThroughSelection(lx, ly, sel);
+        }
+    }
+    return { verts, srcW, srcH, gridSize };
+}
+
+export function computeFloatingSelectionWorldBounds(sel) {
+    if (!sel) return { minX: 0, minY: 0, maxX: 1, maxY: 1, width: 1, height: 1 };
+    const srcC = sel.originalCanvas || sel.canvas;
+    const texW = srcC ? srcC.width : (sel.width || 1);
+    const texH = srcC ? srcC.height : (sel.height || 1);
+    const ops = getSelectionOpList(sel);
+    const margin0 = (ops[0] && ops[0].deformMargin) ? ops[0].deformMargin : 0;
+    let complex = ops.length > 1 || hasSelectionPerspective(sel) || !!(sel.pins && sel.pins.length > 0);
+    if (!complex) {
+        for (let k = 0; k < ops.length; k++) {
+            if (hasSelectionPerspective(ops[k]) || (ops[k].pins && ops[k].pins.length > 0)) {
+                complex = true;
+                break;
+            }
+        }
+    }
+    const steps = complex ? 28 : 2;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i <= steps; i++) {
+        const lx = (i / steps) * texW - margin0;
+        for (let j = 0; j <= steps; j++) {
+            const ly = (j / steps) * texH - margin0;
+            const wp = _mapLocalPointThroughSelection(lx, ly, sel);
+            if (wp.x < minX) minX = wp.x;
+            if (wp.y < minY) minY = wp.y;
+            if (wp.x > maxX) maxX = wp.x;
+            if (wp.y > maxY) maxY = wp.y;
+        }
+    }
+    if (!Number.isFinite(minX)) {
+        return { minX: sel.x || 0, minY: sel.y || 0, maxX: (sel.x || 0) + 1, maxY: (sel.y || 0) + 1, width: 1, height: 1 };
+    }
+    return {
+        minX,
+        minY,
+        maxX,
+        maxY,
+        width: Math.max(1, maxX - minX),
+        height: Math.max(1, maxY - minY)
+    };
+}
+
+export function getFloatingSelectionVizKey(sel) {
+    if (!sel) return '';
+    const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
+    const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
+    const skewX = sel.skewX || 0;
+    const skewY = sel.skewY || 0;
+    const rot = sel.rotation || 0;
+    const pins = sel.pins && sel.pins.length > 0 ? sel.pins : null;
+    const pinSig = pins ? pins.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(';') : '';
+    const hasPersp = hasSelectionPerspective(sel);
+    const co = sel.cornerOffsets;
+    const perspSig = hasPersp
+        ? `${(co.tl?.x || 0).toFixed(3)},${(co.tl?.y || 0).toFixed(3)};${(co.tr?.x || 0).toFixed(3)},${(co.tr?.y || 0).toFixed(3)};${(co.br?.x || 0).toFixed(3)},${(co.br?.y || 0).toFixed(3)};${(co.bl?.x || 0).toFixed(3)},${(co.bl?.y || 0).toFixed(3)}`
+        : '';
+    const baseLen = Array.isArray(sel.baseOps) ? sel.baseOps.length : 0;
+    const rev = sel._transformRev || 0;
+    return `${sel.x.toFixed(2)},${sel.y.toFixed(2)}|${scX.toFixed(4)},${scY.toFixed(4)}|${skewX.toFixed(4)},${skewY.toFixed(4)}|${rot.toFixed(5)}|${sel.mirrorX ? 1 : 0}${sel.mirrorY ? 1 : 0}|${sel.width},${sel.height}|${(sel.refX || 0).toFixed(1)},${(sel.refY || 0).toFixed(1)}|${baseLen}|${rev}|${pinSig}|${perspSig}`;
+}
+
+function _opHasGeometricDeform(sel) {
+    if (!sel) return false;
+    const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
+    const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
+    if (Math.abs(scX - 1) > 1e-3 || Math.abs(scY - 1) > 1e-3) return true;
+    if (Math.abs(sel.rotation || 0) > 1e-4) return true;
+    if (Math.abs(sel.skewX || 0) > 1e-4 || Math.abs(sel.skewY || 0) > 1e-4) return true;
+    if (sel.mirrorX || sel.mirrorY) return true;
+    if (hasSelectionPerspective(sel)) return true;
+    if (Array.isArray(sel.pins) && sel.pins.some(p => Math.hypot(p.x - p.ox, p.y - p.oy) > 0.01)) return true;
+    return false;
+}
+
+export function _drawCanvasSelectionMesh(ctx, srcCanvas, sel, GRID = 20) {
+    if (!ctx || !srcCanvas || !sel) return;
+    const { verts, srcW, srcH, gridSize } = computeSelectionMeshGrid(sel, GRID);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    for (let i = 0; i < gridSize; i++) {
+        const u0 = (i / gridSize) * srcW;
+        const u1 = ((i + 1) / gridSize) * srcW;
+        for (let j = 0; j < gridSize; j++) {
+            const v0 = (j / gridSize) * srcH;
+            const v1 = ((j + 1) / gridSize) * srcH;
+            drawTriangle(ctx, srcCanvas, verts[i][j], verts[i + 1][j], verts[i][j + 1], u0, v0, u1, v0, u0, v1);
+            drawTriangle(ctx, srcCanvas, verts[i + 1][j], verts[i + 1][j + 1], verts[i][j + 1], u1, v0, u1, v1, u0, v1);
+        }
+    }
+}
+
+export function rebaseFloatingSelection(engine) {
+    const sel = engine && engine.floatingSelection;
+    if (!sel) return false;
+    if (!_opHasGeometricDeform(sel)) {
+        return false;
+    }
+
+    const bounds = computeFloatingSelectionWorldBounds(sel);
+    if (!Array.isArray(sel.baseOps)) sel.baseOps = [];
+
+    // If chain reaches GPU uniform cap (11 baseOps + 1 active), collapse onto a crisp canvas snapshot
+    if (sel.baseOps.length >= 11) {
+        const selGpu = engine.gpuRenderer && engine.gpuRenderer.selectionGpu;
+        let bakedCanvas = null;
+        let bx = Math.floor(bounds.minX) - 2;
+        let by = Math.floor(bounds.minY) - 2;
+        let bw = Math.max(1, Math.ceil(bounds.maxX) + 2 - bx);
+        let bh = Math.max(1, Math.ceil(bounds.maxY) + 2 - by);
+        const savedOpacity = sel.opacity;
+        sel.opacity = 1.0;
+        if (selGpu) {
+            const baked = selGpu.bakeSelectionWorldCanvas(engine, sel);
+            if (baked && baked.canvas) {
+                bakedCanvas = baked.canvas;
+                bx = baked.worldX;
+                by = baked.worldY;
+                bw = baked.worldW;
+                bh = baked.worldH;
+            }
+        }
+        sel.opacity = savedOpacity;
+        if (!bakedCanvas) {
+            const tmp = document.createElement('canvas');
+            tmp.width = bw;
+            tmp.height = bh;
+            const tCtx = tmp.getContext('2d');
+            tCtx.save();
+            tCtx.translate(-bx, -by);
+            _drawCanvasSelectionMesh(tCtx, sel.originalCanvas || sel.canvas, sel, 20);
+            tCtx.restore();
+            bakedCanvas = tmp;
+        }
+        if (sel.sumiPoreData) {
+            const sumiSolver = engine.gpuRenderer && engine.gpuRenderer.sumiSolver;
+            if (sumiSolver && typeof sumiSolver.bakeSelectionPores === 'function') {
+                sel.sumiPoreData = sumiSolver.bakeSelectionPores(engine, sel);
+            }
+        }
+        if (sel.sourcePath) {
+            sel.sourcePath = transformSelectionPath(sel.sourcePath, sel);
+        }
+        sel.originalCanvas = bakedCanvas;
+        sel.canvas = bakedCanvas;
+        sel._gpuTexVersion = (sel._gpuTexVersion || 0) + 1;
+        sel.baseOps = [];
+        sel._origX = bx;
+        sel._origY = by;
+        sel.refX = bx;
+        sel.refY = by;
+        sel.x = bx;
+        sel.y = by;
+        sel.width = bw;
+        sel.height = bh;
+    } else {
+        const snapshotOp = cloneFloatingOp(sel);
+        sel.baseOps.push(snapshotOp);
+        sel.refX = bounds.minX;
+        sel.refY = bounds.minY;
+        sel.x = bounds.minX;
+        sel.y = bounds.minY;
+        sel.width = bounds.width;
+        sel.height = bounds.height;
+    }
+
+    sel.scale = 1;
+    sel.scaleX = 1;
+    sel.scaleY = 1;
+    sel.skewX = 0;
+    sel.skewY = 0;
+    sel.rotation = 0;
+    sel.mirrorX = false;
+    sel.mirrorY = false;
+    sel.deformMargin = 0;
+    sel.cornerOffsets = null;
+    sel.pins = null;
+    sel._transformRev = (sel._transformRev || 0) + 1;
+    return true;
+}
+
+export function switchTransformMode(engine, nextMode) {
+    if (!engine) return;
+    const prevMode = engine.transformMode || 'move';
+    const sel = engine.floatingSelection;
+    if (sel) {
+        const prevGeom = sel._geomMode || (prevMode === 'opacity' ? 'move' : prevMode);
+        if (nextMode !== 'opacity' && prevGeom !== nextMode) {
+            rebaseFloatingSelection(engine);
+            sel._geomMode = nextMode;
+        }
+    }
+    engine.transformMode = nextMode;
+    clearGizmoHoverUI(engine);
+    engine._immediateSelectionRender = true;
+    try {
+        if (engine._updateSelectionPreview) engine._updateSelectionPreview();
+        if (engine._drawSelectionViz) engine._drawSelectionViz();
+        else if (engine.refresh) engine.refresh();
+    } finally {
+        engine._immediateSelectionRender = false;
+    }
 }
 
 function _computeTransformedMaskSubpath(sub, sel) {
     if (!sub || !sub.canvas) return null;
     const pins = sel.pins && sel.pins.length > 0 ? sel.pins : null;
     const hasPersp = hasSelectionPerspective(sel);
-    const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
-    const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
-    const skewX = sel.skewX || 0;
-    const skewY = sel.skewY || 0;
-    const rot = sel.rotation || 0;
-    const mX = sel.mirrorX ? 1 : 0;
-    const mY = sel.mirrorY ? 1 : 0;
-
-    const pinSig = pins ? pins.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(';') : '';
-    const co = sel.cornerOffsets;
-    const perspSig = hasPersp
-        ? `${(co.tl?.x || 0).toFixed(3)},${(co.tl?.y || 0).toFixed(3)};${(co.tr?.x || 0).toFixed(3)},${(co.tr?.y || 0).toFixed(3)};${(co.br?.x || 0).toFixed(3)},${(co.br?.y || 0).toFixed(3)};${(co.bl?.x || 0).toFixed(3)},${(co.bl?.y || 0).toFixed(3)}`
-        : '';
-    const cacheKey = `${sel.x.toFixed(1)}|${sel.y.toFixed(1)}|${scX.toFixed(3)}|${scY.toFixed(3)}|${skewX.toFixed(3)}|${skewY.toFixed(3)}|${rot.toFixed(4)}|${mX}${mY}|${pinSig}|${perspSig}`;
+    const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
+    const cacheKey = getFloatingSelectionVizKey(sel);
     if (sub._txCacheKey === cacheKey && sub._txCachedSub) {
         return sub._txCachedSub;
     }
 
-    const baseOx = sel._origX !== undefined ? sel._origX : sel.x;
-    const baseOy = sel._origY !== undefined ? sel._origY : sel.y;
+    const baseOx = sel._origX !== undefined
+        ? sel._origX
+        : (sel.refX !== undefined ? sel.refX : sel.x);
+    const baseOy = sel._origY !== undefined
+        ? sel._origY
+        : (sel.refY !== undefined ? sel.refY : sel.y);
 
     const lx0 = sub.x - baseOx;
     const ly0 = sub.y - baseOy;
     const sw = sub.width || sub.canvas.width;
     const sh = sub.height || sub.canvas.height;
 
-    const steps = (pins || hasPersp) ? 12 : 2;
+    const steps = (pins || hasPersp || hasBaseOps) ? 20 : 2;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (let i = 0; i <= steps; i++) {
         const lx = lx0 + (i / steps) * sw;
@@ -838,7 +1088,7 @@ function _computeTransformedMaskSubpath(sub, sel) {
     const outY = Math.floor(minY) - 2;
     const outW = Math.max(1, Math.ceil(maxX) + 2 - outX);
     const outH = Math.max(1, Math.ceil(maxY) + 2 - outY);
-    const maxPreviewDim = 1024;
+    const maxPreviewDim = 2048;
     const scaleDown = Math.min(1.0, maxPreviewDim / Math.max(outW, outH));
     const cW = Math.max(1, Math.round(outW * scaleDown));
     const cH = Math.max(1, Math.round(outH * scaleDown));
@@ -847,13 +1097,13 @@ function _computeTransformedMaskSubpath(sub, sel) {
     outCanvas.width = cW;
     outCanvas.height = cH;
     const ctx = outCanvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.scale(cW / outW, cH / outH);
     ctx.translate(-outX, -outY);
 
-    if (pins || hasPersp) {
-        const GRID = 12;
-        const origW = sel.width || sub.canvas.width;
-        const origH = sel.height || sub.canvas.height;
+    if (pins || hasPersp || hasBaseOps) {
+        const GRID = 20;
         const verts = [];
         for (let i = 0; i <= GRID; i++) {
             verts[i] = [];
@@ -863,7 +1113,6 @@ function _computeTransformedMaskSubpath(sub, sel) {
                 verts[i][j] = _mapLocalPointThroughSelection(lx, ly, sel);
             }
         }
-        ctx.imageSmoothingEnabled = false;
         for (let i = 0; i < GRID; i++) {
             const u0 = (i / GRID) * sw;
             const u1 = ((i + 1) / GRID) * sw;
@@ -874,9 +1123,12 @@ function _computeTransformedMaskSubpath(sub, sel) {
                 drawTriangle(ctx, sub.canvas, verts[i + 1][j], verts[i + 1][j + 1], verts[i][j + 1], u1, v0, u1, v1, u0, v1);
             }
         }
-        void origW;
-        void origH;
     } else {
+        const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
+        const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
+        const skewX = sel.skewX || 0;
+        const skewY = sel.skewY || 0;
+        const rot = sel.rotation || 0;
         const origW = sel.width || (sel.originalCanvas || sel.canvas)?.width || sw;
         const origH = sel.height || (sel.originalCanvas || sel.canvas)?.height || sh;
         const pivotX = sel.x + origW * 0.5;
@@ -907,13 +1159,18 @@ export function transformSelectionPath(sourcePath, sel) {
     const norm = normalizeSelectionPath(sourcePath);
     if (!norm || norm.length === 0) return null;
 
-    const baseOx = sel._origX !== undefined ? sel._origX : sel.x;
-    const baseOy = sel._origY !== undefined ? sel._origY : sel.y;
+    const baseOx = sel._origX !== undefined
+        ? sel._origX
+        : (sel.refX !== undefined ? sel.refX : sel.x);
+    const baseOy = sel._origY !== undefined
+        ? sel._origY
+        : (sel.refY !== undefined ? sel.refY : sel.y);
     const origW = sel.width || (sel.originalCanvas || sel.canvas)?.width || 1;
     const origH = sel.height || (sel.originalCanvas || sel.canvas)?.height || 1;
     const hasPins = !!(sel.pins && sel.pins.length > 0);
     const hasPersp = hasSelectionPerspective(sel);
-    const needsSubdiv = hasPins || hasPersp;
+    const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
+    const needsSubdiv = hasPins || hasPersp || hasBaseOps;
     const maxSegLen = needsSubdiv ? Math.max(8, Math.min(origW, origH) / 24) : Infinity;
 
     const out = [];
@@ -994,6 +1251,362 @@ export function getSelectionBounds(path) {
     return { minX, minY, maxX, maxY };
 }
 
+function _computePathTopoKey(norm) {
+    if (!norm || norm.length === 0) return '0';
+    let key = `${norm.length}`;
+    for (let i = 0; i < norm.length; i++) {
+        const sub = norm[i];
+        if (!sub) continue;
+        if (sub.kind === 'mask') {
+            if (!sub._subId) sub._subId = _nextSelSubId++;
+            const mw = sub.width || (sub.canvas ? sub.canvas.width : 0);
+            const mh = sub.height || (sub.canvas ? sub.canvas.height : 0);
+            key += `|M${sub._subId}:${sub.type || 'add'}:${mw}x${mh}:${Math.round((sub.x || 0) * 4)},${Math.round((sub.y || 0) * 4)}`;
+        } else {
+            const len = sub.points ? sub.points.length : 0;
+            const p0 = len > 0 ? sub.points[0] : null;
+            key += `|P:${sub.type || 'add'}:${len}:${p0 ? Math.round(p0.x * 4) + ',' + Math.round(p0.y * 4) : ''}`;
+        }
+    }
+    return key;
+}
+
+export function extractStaticSelectionLoops(path) {
+    if (!path) return null;
+    const norm = normalizeSelectionPath(path);
+    if (!norm || norm.length === 0) return null;
+
+    const topoKey = _computePathTopoKey(norm);
+    const existing = path._cachedOutlineData;
+    if (existing && existing.topoKey === topoKey) {
+        return existing;
+    }
+
+    // Fast single-polygon path: pure vector coordinates, zero rasterization
+    if (norm.length === 1 && norm[0] && norm[0].kind !== 'mask') {
+        const pts = norm[0].points;
+        if (!pts || pts.length < 3) return null;
+        const skip = Math.max(1, Math.floor(pts.length / 600));
+        const sampled = [];
+        for (let i = 0; i < pts.length; i++) {
+            if (i % skip !== 0 && i !== pts.length - 1) continue;
+            sampled.push(pts[i].x, pts[i].y);
+        }
+        if (sampled.length < 6) return null;
+        const loopArr = new Float32Array(sampled);
+        const data = {
+            topoKey,
+            ox: 0,
+            oy: 0,
+            isSinglePoly: true,
+            loops: [loopArr]
+        };
+        path._cachedOutlineData = data;
+        return data;
+    }
+
+    // Compound (add/subtract) or raster mask path: extract closed contour loops ONCE into compact Float32Arrays
+    const bounds = getSelectionBounds(norm);
+    if (!bounds) return null;
+    const bw = Math.max(1, bounds.maxX - bounds.minX);
+    const bh = Math.max(1, bounds.maxY - bounds.minY);
+    const maxDim = 1280;
+    const scale = Math.min(1.0, maxDim / Math.max(bw, bh));
+    const cw = Math.max(2, Math.min(maxDim, Math.ceil(bw * scale)));
+    const ch = Math.max(2, Math.min(maxDim, Math.ceil(bh * scale)));
+
+    if (!_outlineExtractCanvas) {
+        _outlineExtractCanvas = document.createElement('canvas');
+    }
+    if (_outlineExtractCanvas.width !== cw || _outlineExtractCanvas.height !== ch) {
+        _outlineExtractCanvas.width = cw;
+        _outlineExtractCanvas.height = ch;
+    }
+    const mCtx = _outlineExtractCanvas.getContext('2d', { willReadFrequently: true });
+    mCtx.clearRect(0, 0, cw, ch);
+    mCtx.save();
+    mCtx.imageSmoothingEnabled = true;
+    mCtx.imageSmoothingQuality = 'high';
+    mCtx.scale(cw / bw, ch / bh);
+    drawSelectionMask(mCtx, norm, bounds.minX, bounds.minY, bw, bh);
+    mCtx.restore();
+
+    const imgData = mCtx.getImageData(0, 0, cw, ch).data;
+    const pw = cw + 2;
+    const ph = ch + 2;
+    const bin = new Uint8Array(pw * ph);
+    let hasAny = false;
+    for (let y = 0; y < ch; y++) {
+        const srcRow = y * cw * 4 + 3;
+        const dstRow = (y + 1) * pw + 1;
+        for (let x = 0; x < cw; x++) {
+            if (imgData[srcRow + x * 4] >= 128) {
+                bin[dstRow + x] = 1;
+                hasAny = true;
+            }
+        }
+    }
+    if (!hasAny) {
+        const emptyData = { topoKey, ox: bounds.minX, oy: bounds.minY, isSinglePoly: false, loops: [] };
+        path._cachedOutlineData = emptyData;
+        return emptyData;
+    }
+
+    const stride = pw * 2 + 2;
+    const edges = new Map();
+    const addEdge = (cx, cy, e0, e1) => {
+        const hx0 = e0 === 1 ? (cx * 2 + 2) : (e0 === 3 ? (cx * 2) : (cx * 2 + 1));
+        const hy0 = e0 === 2 ? (cy * 2 + 2) : (e0 === 0 ? (cy * 2) : (cy * 2 + 1));
+        const hx1 = e1 === 1 ? (cx * 2 + 2) : (e1 === 3 ? (cx * 2) : (cx * 2 + 1));
+        const hy1 = e1 === 2 ? (cy * 2 + 2) : (e1 === 0 ? (cy * 2) : (cy * 2 + 1));
+        edges.set(hy0 * stride + hx0, hy1 * stride + hx1);
+    };
+
+    for (let cy = 0; cy < ph - 1; cy++) {
+        const row0 = cy * pw;
+        const row1 = row0 + pw;
+        for (let cx = 0; cx < pw - 1; cx++) {
+            const tl = bin[row0 + cx];
+            const tr = bin[row0 + cx + 1];
+            const br = bin[row1 + cx + 1];
+            const bl = bin[row1 + cx];
+            const code = tl | (tr << 1) | (br << 2) | (bl << 3);
+            if (code === 0 || code === 15) continue;
+            switch (code) {
+                case 1:  addEdge(cx, cy, 0, 3); break;
+                case 2:  addEdge(cx, cy, 1, 0); break;
+                case 3:  addEdge(cx, cy, 1, 3); break;
+                case 4:  addEdge(cx, cy, 2, 1); break;
+                case 5:  addEdge(cx, cy, 0, 3); addEdge(cx, cy, 2, 1); break;
+                case 6:  addEdge(cx, cy, 2, 0); break;
+                case 7:  addEdge(cx, cy, 2, 3); break;
+                case 8:  addEdge(cx, cy, 3, 2); break;
+                case 9:  addEdge(cx, cy, 0, 2); break;
+                case 10: addEdge(cx, cy, 1, 0); addEdge(cx, cy, 3, 2); break;
+                case 11: addEdge(cx, cy, 1, 2); break;
+                case 12: addEdge(cx, cy, 3, 1); break;
+                case 13: addEdge(cx, cy, 0, 1); break;
+                case 14: addEdge(cx, cy, 3, 0); break;
+            }
+        }
+    }
+
+    const loops = [];
+    const invSX = bw / cw;
+    const invSY = bh / ch;
+    while (edges.size > 0) {
+        const startId = edges.keys().next().value;
+        let cur = startId;
+        const raw = [];
+        while (edges.has(cur)) {
+            const nxt = edges.get(cur);
+            edges.delete(cur);
+            const hy = Math.floor(cur / stride);
+            const hx = cur - hy * stride;
+            raw.push(hx, hy);
+            cur = nxt;
+            if (cur === startId) break;
+        }
+        const nPts = raw.length >> 1;
+        if (nPts < 3) continue;
+        const simp = [(raw[0] * 0.5 - 0.5) * invSX, (raw[1] * 0.5 - 0.5) * invSY];
+        let prevX = raw[0];
+        let prevY = raw[1];
+        for (let i = 1; i < nPts; i++) {
+            const cx = raw[i * 2];
+            const cy = raw[i * 2 + 1];
+            const ni = (i + 1 < nPts) ? i + 1 : 0;
+            const nx = raw[ni * 2];
+            const ny = raw[ni * 2 + 1];
+            if ((cx - prevX) * (ny - cy) === (cy - prevY) * (nx - cx)) continue;
+            simp.push((cx * 0.5 - 0.5) * invSX, (cy * 0.5 - 0.5) * invSY);
+            prevX = cx;
+            prevY = cy;
+        }
+        if (simp.length >= 6) {
+            loops.push(new Float32Array(simp));
+        }
+    }
+
+    const data = {
+        topoKey,
+        ox: bounds.minX,
+        oy: bounds.minY,
+        isSinglePoly: false,
+        loops
+    };
+    path._cachedOutlineData = data;
+    return data;
+}
+
+function _getEngineCameraMatrix(engine, rect) {
+    const cx = Math.floor(rect.width / 2);
+    const cy = Math.floor(rect.height / 2);
+    const px = cx + Math.round(engine.pan.x);
+    const py = cy + Math.round(engine.pan.y);
+    const z = engine.zoom || 1;
+    const mSign = engine.isMirrored ? -1 : 1;
+    const cos = Math.cos(engine.rotation || 0);
+    const sin = Math.sin(engine.rotation || 0);
+    return [
+        mSign * cos * z,
+        mSign * sin * z,
+        -sin * z,
+        cos * z,
+        px,
+        py
+    ];
+}
+
+function _emitLoopsAffineToPath2D(loops, ox, oy, mat) {
+    const p2d = new Path2D();
+    const a = mat[0], b = mat[1], c = mat[2], d = mat[3];
+    const tx = a * ox + c * oy + mat[4];
+    const ty = b * ox + d * oy + mat[5];
+    let hasAny = false;
+    for (let l = 0; l < loops.length; l++) {
+        const arr = loops[l];
+        const len = arr.length;
+        if (len < 6) continue;
+        p2d.moveTo(a * arr[0] + c * arr[1] + tx, b * arr[0] + d * arr[1] + ty);
+        for (let i = 2; i < len; i += 2) {
+            const x = arr[i];
+            const y = arr[i + 1];
+            p2d.lineTo(a * x + c * y + tx, b * x + d * y + ty);
+        }
+        p2d.closePath();
+        hasAny = true;
+    }
+    return hasAny ? p2d : null;
+}
+
+export function buildSelectionOutlinePath2DFromCache(engine, path, rect) {
+    const data = extractStaticSelectionLoops(path);
+    if (!data || !data.loops || data.loops.length === 0) return null;
+    const camMat = _getEngineCameraMatrix(engine, rect);
+    return _emitLoopsAffineToPath2D(data.loops, data.ox, data.oy, camMat);
+}
+
+export function buildFloatingSelectionOutlinePath2D(engine, sel, rect) {
+    if (!sel || !sel.sourcePath) return null;
+    const data = extractStaticSelectionLoops(sel.sourcePath);
+    if (!data || !data.loops || data.loops.length === 0) return null;
+
+    const ops = getSelectionOpList(sel);
+    const baseOx = sel._origX !== undefined
+        ? sel._origX
+        : (sel.refX !== undefined ? sel.refX : sel.x);
+    const baseOy = sel._origY !== undefined
+        ? sel._origY
+        : (sel.refY !== undefined ? sel.refY : sel.y);
+
+    let hasNonAffine = false;
+    for (let k = 0; k < ops.length; k++) {
+        const op = ops[k];
+        if (hasSelectionPerspective(op) || (op.pins && op.pins.length > 0)) {
+            hasNonAffine = true;
+            break;
+        }
+    }
+
+    const camMat = _getEngineCameraMatrix(engine, rect);
+    if (!hasNonAffine) {
+        // Collapse entire chained affine transforms + viewport camera matrix into one 2x3 matrix
+        let ma = 1, mb = 0, mc = 0, md = 1, mtx = 0, mty = 0;
+        for (let k = 0; k < ops.length; k++) {
+            const op = ops[k];
+            const origW = op.width || (op.originalCanvas || op.canvas)?.width || 1;
+            const origH = op.height || (op.originalCanvas || op.canvas)?.height || 1;
+            const refX = op.refX !== undefined ? op.refX : baseOx;
+            const refY = op.refY !== undefined ? op.refY : baseOy;
+            const scX = (op.scaleX !== undefined ? op.scaleX : (op.scale || 1)) * (op.mirrorX ? -1 : 1);
+            const scY = (op.scaleY !== undefined ? op.scaleY : (op.scale || 1)) * (op.mirrorY ? -1 : 1);
+            const skewX = op.skewX || 0;
+            const skewY = op.skewY || 0;
+            const rot = op.rotation || 0;
+            const cosR = Math.cos(rot);
+            const sinR = Math.sin(rot);
+
+            const a0 = scX;
+            const b0 = skewY * scX;
+            const c0 = skewX * scY;
+            const d0 = scY;
+
+            const oa = cosR * a0 - sinR * b0;
+            const ob = sinR * a0 + cosR * b0;
+            const oc = cosR * c0 - sinR * d0;
+            const od = sinR * c0 + cosR * d0;
+
+            const px0 = refX + origW * 0.5;
+            const py0 = refY + origH * 0.5;
+            const otx = (op.x + origW * 0.5) - (oa * px0 + oc * py0);
+            const oty = (op.y + origH * 0.5) - (ob * px0 + od * py0);
+
+            const na = oa * ma + oc * mb;
+            const nb = ob * ma + od * mb;
+            const nc = oa * mc + oc * md;
+            const nd = ob * mc + od * md;
+            const ntx = oa * mtx + oc * mty + otx;
+            const nty = ob * mtx + od * mty + oty;
+            ma = na; mb = nb; mc = nc; md = nd; mtx = ntx; mty = nty;
+        }
+        const ca = camMat[0], cb = camMat[1], cc = camMat[2], cd = camMat[3], ctx = camMat[4], cty = camMat[5];
+        const totalMat = [
+            ca * ma + cc * mb,
+            cb * ma + cd * mb,
+            ca * mc + cc * md,
+            cb * mc + cd * md,
+            ca * mtx + cc * mty + ctx,
+            cb * mtx + cd * mty + cty
+        ];
+        return _emitLoopsAffineToPath2D(data.loops, data.ox, data.oy, totalMat);
+    }
+
+    // Non-affine (Perspective / Deform pins): map pre-extracted loops in pure vector math (zero canvas readback)
+    const origW = sel.width || (sel.originalCanvas || sel.canvas)?.width || 1;
+    const origH = sel.height || (sel.originalCanvas || sel.canvas)?.height || 1;
+    const maxSegLen = Math.max(8, Math.min(origW, origH) / 24);
+    const p2d = new Path2D();
+    const ca = camMat[0], cb = camMat[1], cc = camMat[2], cd = camMat[3], ctx = camMat[4], cty = camMat[5];
+    const loops = data.loops;
+    const ox = data.ox;
+    const oy = data.oy;
+    let hasAny = false;
+
+    for (let l = 0; l < loops.length; l++) {
+        const arr = loops[l];
+        const nPts = arr.length >> 1;
+        if (nPts < 3) continue;
+        for (let i = 0; i < nPts; i++) {
+            const x0 = ox + arr[i * 2];
+            const y0 = oy + arr[i * 2 + 1];
+            const wp = _mapLocalPointThroughSelection(x0 - baseOx, y0 - baseOy, sel);
+            const sx = ca * wp.x + cc * wp.y + ctx;
+            const sy = cb * wp.x + cd * wp.y + cty;
+            if (i === 0) p2d.moveTo(sx, sy);
+            else p2d.lineTo(sx, sy);
+
+            const ni = (i + 1 < nPts) ? i + 1 : 0;
+            const x1 = ox + arr[ni * 2];
+            const y1 = oy + arr[ni * 2 + 1];
+            const dx = x1 - x0;
+            const dy = y1 - y0;
+            const segLen = Math.hypot(dx, dy);
+            if (segLen > maxSegLen) {
+                const div = Math.min(24, Math.ceil(segLen / maxSegLen));
+                for (let s = 1; s < div; s++) {
+                    const t = s / div;
+                    const wpMid = _mapLocalPointThroughSelection(x0 + dx * t - baseOx, y0 + dy * t - baseOy, sel);
+                    p2d.lineTo(ca * wpMid.x + cc * wpMid.y + ctx, cb * wpMid.x + cd * wpMid.y + cty);
+                }
+            }
+        }
+        p2d.closePath();
+        hasAny = true;
+    }
+    return hasAny ? p2d : null;
+}
+
 export function translateSelectionPath(path, dx, dy) {
     if (!path || (!dx && !dy)) return;
     const norm = normalizeSelectionPath(path);
@@ -1016,6 +1629,11 @@ export function translateSelectionPath(path, dx, dy) {
             sub._bounds.minY += dy;
             sub._bounds.maxY += dy;
         }
+    }
+    if (path._cachedOutlineData) {
+        path._cachedOutlineData.ox += dx;
+        path._cachedOutlineData.oy += dy;
+        path._cachedOutlineData.topoKey = _computePathTopoKey(norm);
     }
 }
 
@@ -1143,6 +1761,11 @@ export function hitTestTransformGizmo(engine, clientX, clientY) {
 
     if (mode === 'deform') {
         if (isInsideBox || distOutside <= 14) {
+            return { ...baseHit, zone: 'deform', handle: null, cursorAngle: 0 };
+        }
+        const wb = computeFloatingSelectionWorldBounds(sel);
+        const padW = 14 / zoom;
+        if (wx >= wb.minX - padW && wx <= wb.maxX + padW && wy >= wb.minY - padW && wy <= wb.maxY + padW) {
             return { ...baseHit, zone: 'deform', handle: null, cursorAngle: 0 };
         }
         return { ...baseHit, zone: 'apply', handle: null, cursorAngle: 0 };
@@ -1284,6 +1907,10 @@ export function clearGizmoHoverUI(engine) {
     if (engine.selectionOverlay) {
         engine.selectionOverlay.classList.remove('gizmo-rotate-hover');
     }
+    const skewCage = document.getElementById('gizmo-skew-cage');
+    if (skewCage) {
+        skewCage.classList.remove('gizmo-rotate-hover');
+    }
     const gizmoLayer = document.getElementById('gizmo-handles-layer') || engine.uiLayer;
     if (gizmoLayer) {
         const handles = gizmoLayer.querySelectorAll('.gizmo-handle');
@@ -1376,8 +2003,13 @@ export function updateGizmoHoverUI(engine, clientX, clientY, isAltDown = false, 
         engine.container.style.cursor = cursor;
     }
 
+    const useSkewCage = (engine.transformMode || 'move') === 'skew' || hasSelectionPerspective(sel);
     if (engine.selectionOverlay) {
-        engine.selectionOverlay.classList.toggle('gizmo-rotate-hover', hit.zone === 'rotate');
+        engine.selectionOverlay.classList.toggle('gizmo-rotate-hover', !useSkewCage && hit.zone === 'rotate');
+    }
+    const skewCage = document.getElementById('gizmo-skew-cage');
+    if (skewCage) {
+        skewCage.classList.toggle('gizmo-rotate-hover', useSkewCage && hit.zone === 'rotate');
     }
     const gizmoLayer = document.getElementById('gizmo-handles-layer') || engine.uiLayer;
     if (gizmoLayer) {
@@ -1501,6 +2133,7 @@ export function updateSelectionPreview(engine) {
     if (!engine.floatingSelection) {
         if (engine.selectionOverlay) engine.selectionOverlay.remove();
         engine.selectionOverlay = null;
+        engine._hasDeformPinsDom = false;
         const staleHandles = document.getElementById('gizmo-handles-layer');
         if (staleHandles) staleHandles.remove();
         const staleSkewCage = document.getElementById('gizmo-skew-cage');
@@ -1534,38 +2167,24 @@ export function updateSelectionPreview(engine) {
     const hasPersp = hasSelectionPerspective(sel);
     const qCorners = getSelectionQuadCornersNorm(sel);
 
-    // Attach chunks overlapped by floating selection bounds
-    const rotVal = sel.rotation || 0;
-    const cosVal = Math.cos(rotVal);
-    const sinVal = Math.sin(rotVal);
+    // Attach chunks overlapped by floating selection world bounds only in 2D DOM fallback mode
     const worldPivotX = sel.x + selW / 2;
     const worldPivotY = sel.y + selH / 2;
-    let minWX = Infinity, minWY = Infinity, maxWX = -Infinity, maxWY = -Infinity;
-    for (let i = 0; i < 4; i++) {
-        const sx0 = qCorners[i].x * (selW * 0.5) * scX * (sel.mirrorX ? -1 : 1);
-        const sy0 = qCorners[i].y * (selH * 0.5) * scY * (sel.mirrorY ? -1 : 1);
-        const kx = sx0 + skewX * sy0;
-        const ky = sy0 + skewY * sx0;
-        const wx0 = worldPivotX + kx * cosVal - ky * sinVal;
-        const wy0 = worldPivotY + kx * sinVal + ky * cosVal;
-        if (wx0 < minWX) minWX = wx0;
-        if (wy0 < minWY) minWY = wy0;
-        if (wx0 > maxWX) maxWX = wx0;
-        if (wy0 > maxWY) maxWY = wy0;
-    }
+    if (!(engine.gpuRenderer && engine.gpuRenderer.supported)) {
+        const wb = computeFloatingSelectionWorldBounds(sel);
+        const startCX = engine.isStatic ? 0 : Math.floor(wb.minX / engine.chunkSize);
+        const startCY = engine.isStatic ? 0 : Math.floor(wb.minY / engine.chunkSize);
+        const endCX = engine.isStatic ? 0 : Math.floor(wb.maxX / engine.chunkSize);
+        const endCY = engine.isStatic ? 0 : Math.floor(wb.maxY / engine.chunkSize);
 
-    const startCX = engine.isStatic ? 0 : Math.floor(minWX / engine.chunkSize);
-    const startCY = engine.isStatic ? 0 : Math.floor(minWY / engine.chunkSize);
-    const endCX = engine.isStatic ? 0 : Math.floor(maxWX / engine.chunkSize);
-    const endCY = engine.isStatic ? 0 : Math.floor(maxWY / engine.chunkSize);
-
-    for (let cx = startCX; cx <= endCX; cx++) {
-        for (let cy = startCY; cy <= endCY; cy++) {
-            const chunk = engine._getChunk(cx, cy);
-            if (!engine.gpuRenderer?.supported && chunk && !chunk.isAttached) {
-                engine.boardContainer.appendChild(chunk.element);
-                chunk.isAttached = true;
-                engine._updateChunkTransform(chunk);
+        for (let cx = startCX; cx <= endCX; cx++) {
+            for (let cy = startCY; cy <= endCY; cy++) {
+                const chunk = engine._getChunk(cx, cy);
+                if (chunk && !chunk.isAttached) {
+                    engine.boardContainer.appendChild(chunk.element);
+                    chunk.isAttached = true;
+                    engine._updateChunkTransform(chunk);
+                }
             }
         }
     }
@@ -1653,26 +2272,66 @@ export function updateSelectionPreview(engine) {
             skewCage = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
             skewCage.id = 'gizmo-skew-cage';
             skewCage.setAttribute('class', 'gizmo-skew-cage');
+
+            const ns = 'http://www.w3.org/2000/svg';
+            const polyBg = document.createElementNS(ns, 'polygon');
+            polyBg.setAttribute('class', 'gizmo-skew-rotate-bg');
+            const polyFg = document.createElementNS(ns, 'polygon');
+            polyFg.setAttribute('class', 'gizmo-skew-rotate-fg');
+            skewCage.appendChild(polyBg);
+            skewCage.appendChild(polyFg);
+
+            const lines = [];
+            for (let i = 0; i < 4; i++) {
+                const lineBg = document.createElementNS(ns, 'line');
+                lineBg.setAttribute('stroke', '#000000');
+                lineBg.setAttribute('stroke-width', '3');
+                lineBg.setAttribute('stroke-linecap', 'square');
+                const lineFg = document.createElementNS(ns, 'line');
+                lineFg.setAttribute('stroke', '#ffffff');
+                lineFg.setAttribute('stroke-width', '1.5');
+                lineFg.setAttribute('stroke-dasharray', '5 3');
+                lineFg.setAttribute('stroke-linecap', 'square');
+                skewCage.appendChild(lineBg);
+                skewCage.appendChild(lineFg);
+                lines.push([lineBg, lineFg]);
+            }
+            skewCage._els = { polyBg, polyFg, lines };
             engine.uiLayer.appendChild(skewCage);
         }
-        const edges = [
-            [pTL, pTR],
-            [pTR, pBR],
-            [pBR, pBL],
-            [pBL, pTL]
-        ];
-        let segHtml = '';
-        for (let i = 0; i < edges.length; i++) {
-            const a = edges[i][0];
-            const b = edges[i][1];
-            segHtml +=
-                `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="#000000" stroke-width="3" stroke-linecap="square"/>` +
-                `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="#ffffff" stroke-width="1.5" stroke-dasharray="5 3" stroke-linecap="square"/>`;
+        const els = skewCage._els;
+        const quadPtsStr = `${pTL.x.toFixed(1)},${pTL.y.toFixed(1)} ${pTR.x.toFixed(1)},${pTR.y.toFixed(1)} ${pBR.x.toFixed(1)},${pBR.y.toFixed(1)} ${pBL.x.toFixed(1)},${pBL.y.toFixed(1)}`;
+        if (els) {
+            els.polyBg.setAttribute('points', quadPtsStr);
+            els.polyFg.setAttribute('points', quadPtsStr);
+            const edges = [
+                [pTL, pTR],
+                [pTR, pBR],
+                [pBR, pBL],
+                [pBL, pTL]
+            ];
+            for (let i = 0; i < 4; i++) {
+                const ax = edges[i][0].x.toFixed(1);
+                const ay = edges[i][0].y.toFixed(1);
+                const bx = edges[i][1].x.toFixed(1);
+                const by = edges[i][1].y.toFixed(1);
+                const pair = els.lines[i];
+                for (let k = 0; k < 2; k++) {
+                    pair[k].setAttribute('x1', ax);
+                    pair[k].setAttribute('y1', ay);
+                    pair[k].setAttribute('x2', bx);
+                    pair[k].setAttribute('y2', by);
+                }
+            }
         }
-        skewCage.innerHTML = segHtml;
-        skewCage.style.display = 'block';
-    } else if (skewCage) {
+        if (skewCage._lastDisplay !== 'block') {
+            skewCage.style.display = 'block';
+            skewCage._lastDisplay = 'block';
+        }
+    } else if (skewCage && skewCage._lastDisplay !== 'none') {
+        skewCage.classList.remove('gizmo-rotate-hover');
         skewCage.style.display = 'none';
+        skewCage._lastDisplay = 'none';
     }
 
     // Mount un-sheared handle layer directly inside uiLayer in screen space
@@ -1689,6 +2348,8 @@ export function updateSelectionPreview(engine) {
             const pivot = document.createElement('div');
             pivot.className = 'gizmo-pivot';
             gizmoLayer.appendChild(pivot);
+            gizmoLayer._pivotEl = pivot;
+            gizmoLayer._handleEls = [];
 
             const handleSpecs = [
                 { id: 'tl', kind: 'corner', hx: -1, hy: -1 },
@@ -1707,12 +2368,16 @@ export function updateSelectionPreview(engine) {
                 h.dataset.hx = String(spec.hx);
                 h.dataset.hy = String(spec.hy);
                 gizmoLayer.appendChild(h);
+                gizmoLayer._handleEls.push(h);
             });
             engine.uiLayer.appendChild(gizmoLayer);
         }
 
-        gizmoLayer.style.display = 'block';
-        const pivotEl = gizmoLayer.querySelector('.gizmo-pivot');
+        if (gizmoLayer._lastDisplay !== 'block') {
+            gizmoLayer.style.display = 'block';
+            gizmoLayer._lastDisplay = 'block';
+        }
+        const pivotEl = gizmoLayer._pivotEl || gizmoLayer.querySelector('.gizmo-pivot');
         if (pivotEl) {
             pivotEl.style.left = `${s.x}px`;
             pivotEl.style.top = `${s.y}px`;
@@ -1738,7 +2403,13 @@ export function updateSelectionPreview(engine) {
             r: { x: (pTR.x + pBR.x) * 0.5, y: (pTR.y + pBR.y) * 0.5 }
         };
 
-        gizmoLayer.querySelectorAll('.gizmo-handle').forEach(h => {
+        const isSkewMode = currentMode === 'skew';
+        const skewClassChanged = gizmoLayer._lastSkewClass !== isSkewMode;
+        gizmoLayer._lastSkewClass = isSkewMode;
+        const handleEls = gizmoLayer._handleEls || Array.from(gizmoLayer.querySelectorAll('.gizmo-handle'));
+
+        for (let idx = 0; idx < handleEls.length; idx++) {
+            const h = handleEls[idx];
             const id = h.dataset.handle;
             const pt = handlePosMap[id] || pTL;
             h.style.left = `${pt.x}px`;
@@ -1757,22 +2428,24 @@ export function updateSelectionPreview(engine) {
                 rotDeg = (Math.atan2(pt.y - s.y, pt.x - s.x) * 180) / Math.PI + 45;
             }
             h.style.setProperty('--gizmo-rot', `${rotDeg.toFixed(2)}deg`);
-            h.classList.toggle('skew-handle', currentMode === 'skew');
-
-            if (id === 't') {
-                h.style.display = showTopEdge ? 'block' : 'none';
-            } else if (id === 'b') {
-                h.style.display = showBotEdge ? 'block' : 'none';
-            } else if (id === 'l') {
-                h.style.display = showLeftEdge ? 'block' : 'none';
-            } else if (id === 'r') {
-                h.style.display = showRightEdge ? 'block' : 'none';
-            } else {
-                h.style.display = 'block';
+            if (skewClassChanged) {
+                h.classList.toggle('skew-handle', isSkewMode);
             }
-        });
-    } else if (gizmoLayer) {
+
+            let nextDisp = 'block';
+            if (id === 't') nextDisp = showTopEdge ? 'block' : 'none';
+            else if (id === 'b') nextDisp = showBotEdge ? 'block' : 'none';
+            else if (id === 'l') nextDisp = showLeftEdge ? 'block' : 'none';
+            else if (id === 'r') nextDisp = showRightEdge ? 'block' : 'none';
+
+            if (h._lastDisplay !== nextDisp) {
+                h.style.display = nextDisp;
+                h._lastDisplay = nextDisp;
+            }
+        }
+    } else if (gizmoLayer && gizmoLayer._lastDisplay !== 'none') {
         gizmoLayer.style.display = 'none';
+        gizmoLayer._lastDisplay = 'none';
     }
 
     // Puppet pin drawing and locked interaction
@@ -1791,7 +2464,10 @@ export function updateSelectionPreview(engine) {
             ];
         }
 
-        engine.selectionOverlay.style.pointerEvents = 'auto';
+        if (!engine._hasDeformPinsDom) {
+            engine.selectionOverlay.style.pointerEvents = 'auto';
+            engine._hasDeformPinsDom = true;
+        }
 
         // Rebuild pin DOM nodes only when not actively dragging a pin (prevents dropping active pointer drag)
         if (!engine.isDraggingPin) {
@@ -1836,15 +2512,12 @@ export function updateSelectionPreview(engine) {
 
                     const stateBefore = engine.captureFloatingSelectionState ? engine.captureFloatingSelectionState() : null;
                     let moved = false;
+                    let latestClientX = pe.clientX;
+                    let latestClientY = pe.clientY;
 
-                    const onPointerMove = (moveEv) => {
-                        if (engine.isDraggingPin !== pin) return;
-                        if (engine.isPanning || engine.isZooming || engine.isGesture) {
-                            onPointerUp();
-                            return;
-                        }
-                        const dx = moveEv.clientX - engine.pinDragStartMouse.x;
-                        const dy = moveEv.clientY - engine.pinDragStartMouse.y;
+                    const applyPinCoords = (cx, cy) => {
+                        const dx = cx - engine.pinDragStartMouse.x;
+                        const dy = cy - engine.pinDragStartMouse.y;
                         if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
                             moved = true;
                         }
@@ -1881,21 +2554,48 @@ export function updateSelectionPreview(engine) {
 
                         pin.x = engine.pinDragStartPos.x + localDx;
                         pin.y = engine.pinDragStartPos.y + localDy;
+                    };
 
+                    const commitPinFrame = () => {
+                        applyPinCoords(latestClientX, latestClientY);
                         _syncDeformPinPositions(engine);
                         if (engine.gpuRenderer && engine.gpuRenderer.supported) {
-                            engine.gpuRenderer.requestRender();
-                            if (engine._requestSelectionViz) engine._requestSelectionViz();
-                            else if (engine._drawSelectionViz) engine._drawSelectionViz();
+                            if (!engine.gpuRenderer.isGpuBackpressured(4)) {
+                                engine.gpuRenderer.render();
+                            } else {
+                                engine.gpuRenderer.requestRender();
+                            }
+                            if (engine._drawSelectionViz) engine._drawSelectionViz();
                         } else {
                             warpSelectionImage(engine);
                             engine._updateSelectionPreview();
-                            if (engine._requestSelectionViz) engine._requestSelectionViz();
-                            else if (engine._drawSelectionViz) engine._drawSelectionViz();
+                            if (engine._drawSelectionViz) engine._drawSelectionViz();
+                        }
+                    };
+
+                    const onPointerMove = (moveEv) => {
+                        if (engine.isDraggingPin !== pin) return;
+                        if (engine.isPanning || engine.isZooming || engine.isGesture) {
+                            onPointerUp();
+                            return;
+                        }
+                        latestClientX = moveEv.clientX;
+                        latestClientY = moveEv.clientY;
+                        if (!engine._pinDragRafId) {
+                            engine._pinDragRafId = requestAnimationFrame(() => {
+                                engine._pinDragRafId = 0;
+                                if (engine.isDraggingPin !== pin) return;
+                                commitPinFrame();
+                            });
                         }
                     };
 
                     const onPointerUp = () => {
+                        if (engine._pinDragRafId) {
+                            cancelAnimationFrame(engine._pinDragRafId);
+                            engine._pinDragRafId = 0;
+                        }
+                        commitPinFrame();
                         engine.isDraggingPin = null;
                         document.removeEventListener('pointermove', onPointerMove);
                         document.removeEventListener('pointerup', onPointerUp);
@@ -2011,18 +2711,24 @@ export function updateSelectionPreview(engine) {
                 }
             }
         };
-    } else {
+    } else if (engine._hasDeformPinsDom) {
         const existingPins = engine.selectionOverlay.querySelectorAll('.brutal-pin');
         existingPins.forEach(p => p.remove());
         if (engine.selectionOverlay) {
             engine.selectionOverlay.style.pointerEvents = 'none';
             engine.selectionOverlay.onpointerdown = null;
         }
+        engine._hasDeformPinsDom = false;
     }
 
     if (engine.gpuRenderer && engine.gpuRenderer.supported) {
-        engine.gpuRenderer.requestRender();
+        if ((engine._inActiveMoveRaf || engine._immediateSelectionRender) && !engine.gpuRenderer.isGpuBackpressured(4)) {
+            engine.gpuRenderer.render();
+        } else {
+            engine.gpuRenderer.requestRender();
+        }
     } else {
+        const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
         engine.chunks.forEach(chunk => {
             if (!chunk.isAttached) {
                 if (chunk.selectionCanvas) {
@@ -2067,9 +2773,13 @@ export function updateSelectionPreview(engine) {
             const cyWorld = engine.isStatic ? -engine.staticHeight / 2 : chunk.cy * engine.chunkSize;
 
             sCtx.save();
+            sCtx.imageSmoothingEnabled = true;
+            sCtx.imageSmoothingQuality = 'high';
             sCtx.globalAlpha = opacity;
             sCtx.translate(-cxWorld, -cyWorld);
-            if (hasPersp) {
+            if (hasBaseOps) {
+                _drawCanvasSelectionMesh(sCtx, sel.originalCanvas || sel.canvas, sel, 20);
+            } else if (hasPersp) {
                 _drawCanvasQuadPerspective(sCtx, sel.canvas, sel, worldPivotX, worldPivotY);
             } else {
                 sCtx.translate(worldPivotX, worldPivotY);
@@ -2127,17 +2837,17 @@ export function updateSelectionPreview(engine) {
             return b;
         };
 
+        toolbar._modeBtns = [];
         toolbarBtns.forEach(item => {
             const btn = makeToolbarBtn(item.label);
             btn.dataset.mode = item.id;
             btn.onclick = (e) => {
                 e.stopPropagation();
                 e.preventDefault();
-                engine.transformMode = item.id;
-                if (engine._updateSelectionPreview) engine._updateSelectionPreview();
-                if (engine.refresh) engine.refresh();
+                switchTransformMode(engine, item.id);
             };
             modesContainer.appendChild(btn);
+            toolbar._modeBtns.push(btn);
         });
 
         const mirrorBtn = makeToolbarBtn('MIRROR');
@@ -2158,23 +2868,27 @@ export function updateSelectionPreview(engine) {
 
         toolbar.appendChild(modesContainer);
         engine.uiLayer.appendChild(toolbar);
+        toolbar._cachedW = toolbar.offsetWidth || 320;
+        toolbar._cachedH = toolbar.offsetHeight || 28;
     }
 
     if (toolbar) {
-        const modesContainer = document.getElementById('selection-modes-container');
-        if (modesContainer) {
-            const activeModeKey = unified ? 'move' : currentMode;
-            modesContainer.querySelectorAll('button[data-mode]').forEach(b => {
+        const activeModeKey = unified ? 'move' : currentMode;
+        if (toolbar._lastActiveModeKey !== activeModeKey) {
+            toolbar._lastActiveModeKey = activeModeKey;
+            const modeBtns = toolbar._modeBtns || Array.from(toolbar.querySelectorAll('button[data-mode]'));
+            for (let i = 0; i < modeBtns.length; i++) {
+                const b = modeBtns[i];
                 b.style.backgroundColor = (b.dataset.mode === activeModeKey) ? '#ffff00' : '#ffffff';
-            });
+            }
         }
 
         // Compute lowest screen Y of the 4 distorted+skewed+rotated corners so toolbar stays cleanly underneath
         const maxScreenY = Math.max(s.y, pTL.y, pTR.y, pBR.y, pBL.y);
 
         const containerRect = engine.getContainerRect();
-        const tbWidth = toolbar.offsetWidth || 320;
-        const tbHeight = toolbar.offsetHeight || 28;
+        const tbWidth = toolbar._cachedW || (toolbar._cachedW = toolbar.offsetWidth || 320);
+        const tbHeight = toolbar._cachedH || (toolbar._cachedH = toolbar.offsetHeight || 28);
         const marginPx = 8;
 
         const targetX = Math.max(
@@ -2188,8 +2902,11 @@ export function updateSelectionPreview(engine) {
 
         toolbar.style.left = `${targetX}px`;
         toolbar.style.top = `${targetY}px`;
-        toolbar.style.bottom = 'auto';
-        toolbar.style.transform = 'translateX(-50%)';
+        if (toolbar._lastTransform !== 'translateX(-50%)') {
+            toolbar.style.bottom = 'auto';
+            toolbar.style.transform = 'translateX(-50%)';
+            toolbar._lastTransform = 'translateX(-50%)';
+        }
     }
 
     const comboScale = Math.abs(scX - scY) < 0.005 ? `${Math.round(scX * 100)}%` : `X:${Math.round(scX * 100)}% Y:${Math.round(scY * 100)}%`;
@@ -2754,20 +3471,13 @@ export function invertSelection(engine) {
         const cutMask = document.createElement('canvas');
         cutMask.width = bw;
         cutMask.height = bh;
-        const cutCtx = cutMask.getContext('2d', { willReadFrequently: true });
+        const cutCtx = cutMask.getContext('2d');
+        cutCtx.imageSmoothingEnabled = true;
+        cutCtx.imageSmoothingQuality = 'high';
         drawSelectionMask(cutCtx, engine.activeSelectionPath, bx0, by0);
-        const cutImg = cutCtx.getImageData(0, 0, bw, bh);
-        const cData = cutImg.data;
-        for (let i = 3; i < cData.length; i += 4) {
-            const on = cData[i] >= 128 ? 255 : 0;
-            cData[i - 3] = on;
-            cData[i - 2] = on;
-            cData[i - 1] = on;
-            cData[i] = on;
-        }
-        cutCtx.putImageData(cutImg, 0, 0);
         mctx.save();
-        mctx.imageSmoothingEnabled = false;
+        mctx.imageSmoothingEnabled = true;
+        mctx.imageSmoothingQuality = 'high';
         mctx.globalCompositeOperation = 'destination-out';
         mctx.drawImage(cutMask, 0, 0);
         mctx.restore();
@@ -2808,6 +3518,7 @@ export function applySelection(engine) {
     const hasWarp = !!(sel.pins && sel.pins.length > 0);
     const hasSkew = Math.abs(skewX) > 1e-4 || Math.abs(skewY) > 1e-4;
     const hasPersp = hasSelectionPerspective(sel);
+    const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
     const applyHistory = new Map();
     const sumiSolver = engine.gpuRenderer && engine.gpuRenderer.sumiSolver;
     const sumiApplyPre = (
@@ -2818,9 +3529,9 @@ export function applySelection(engine) {
         ? sumiSolver.prepareApplySelectionPores(engine, engine.activeLayer, sel)
         : null;
 
-    // Fast seamless GPU bake path when pin-warped, skewed, or perspectived
+    // Fast seamless GPU bake path when pin-warped, skewed, perspectived, or multi-step rebased
     const selGpu = engine.gpuRenderer && engine.gpuRenderer.selectionGpu;
-    if ((hasWarp || hasSkew || hasPersp) && selGpu) {
+    if ((hasWarp || hasSkew || hasPersp || hasBaseOps) && selGpu) {
         const baked = selGpu.bakeSelectionWorldCanvas(engine, sel);
         if (baked && baked.canvas) {
             const { canvas: bakedCanvas, worldX, worldY, worldW, worldH } = baked;
@@ -2840,6 +3551,8 @@ export function applySelection(engine) {
                         applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
                     }
                     ctx.save();
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'high';
                     ctx.globalAlpha = 1.0; // opacity already baked cleanly in world FBO
                     ctx.drawImage(bakedCanvas, worldX - lx, worldY - ly, worldW, worldH);
                     ctx.restore();
@@ -2848,6 +3561,31 @@ export function applySelection(engine) {
             }
             bakedCanvas.width = 1;
             bakedCanvas.height = 1;
+        }
+    } else if (hasBaseOps) {
+        const wb = computeFloatingSelectionWorldBounds(sel);
+        const startCX = engine.isStatic ? 0 : Math.floor(wb.minX / engine.chunkSize);
+        const startCY = engine.isStatic ? 0 : Math.floor(wb.minY / engine.chunkSize);
+        const endCX = engine.isStatic ? 0 : Math.floor(wb.maxX / engine.chunkSize);
+        const endCY = engine.isStatic ? 0 : Math.floor(wb.maxY / engine.chunkSize);
+
+        for (let cx = startCX; cx <= endCX; cx++) {
+            for (let cy = startCY; cy <= endCY; cy++) {
+                const id = `${cx},${cy}`;
+                const chunk = engine._getChunk(cx, cy);
+                const ctx = chunk.ctxs[engine.activeLayer];
+                const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
+                const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
+                if (!applyHistory.has(id)) {
+                    applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
+                }
+                ctx.save();
+                ctx.globalAlpha = op;
+                ctx.translate(-lx, -ly);
+                _drawCanvasSelectionMesh(ctx, sel.originalCanvas || sel.canvas, sel, 20);
+                ctx.restore();
+                engine._markDirty(id, engine.activeLayer);
+            }
         }
     } else if (hasPersp) {
         const worldPivotX = sel.x + selW * 0.5;

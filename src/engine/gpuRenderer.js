@@ -280,217 +280,6 @@ void main() {
 }
 `;
 
-const LIQUIFY_CURSOR_VS = `#version 300 es
-precision highp float;
-
-layout(location = 0) in vec2 a_unitPos;
-
-uniform vec2 u_viewport;
-uniform vec4 u_cursorRect;   // [leftCss, topCss, widthCss, heightCss]
-uniform vec2 u_cursorCenter; // [mxCss, myCss]
-
-out vec2 v_localPos;
-
-void main() {
-    vec2 screenPos = u_cursorRect.xy + a_unitPos * u_cursorRect.zw;
-    v_localPos = screenPos - u_cursorCenter;
-    vec2 clipPos = vec2(
-        (screenPos.x / u_viewport.x) * 2.0 - 1.0,
-        1.0 - (screenPos.y / u_viewport.y) * 2.0
-    );
-    gl_Position = vec4(clipPos, 0.0, 1.0);
-}
-`;
-
-const LIQUIFY_CURSOR_FS = `#version 300 es
-precision highp float;
-
-in vec2 v_localPos;
-
-uniform float u_cursorRadius;
-uniform float u_falloff;
-
-out vec4 outColor;
-
-void main() {
-    float outerR = max(2.0, u_cursorRadius);
-    float r = length(v_localPos);
-
-    // Outer solid circle at full brush radius
-    float dOuter = abs(r - outerR);
-    float darkOuter = 1.0 - smoothstep(0.95, 1.65, dOuter);
-    float whiteOuter = 1.0 - smoothstep(0.35, 1.05, dOuter);
-
-    // Inner dashed plateau circle showing hard-edge vs falloff zone
-    float rInnerRatio = clamp(1.0 - clamp(u_falloff, 0.0, 1.0), 0.0, 1.0);
-    float innerR = (rInnerRatio >= 0.96) ? max(1.0, outerR - 3.5) : (outerR * rInnerRatio);
-
-    float darkInner = 0.0;
-    float whiteInner = 0.0;
-    if (innerR >= 5.0) {
-        float dInner = abs(r - innerR);
-        float circum = 6.2831853 * innerR;
-        float dashCount = max(8.0, floor(circum / 11.0));
-        float dashPeriod = circum / dashCount;
-        float ang = atan(v_localPos.y, v_localPos.x) + 3.14159265;
-        float sArc = fract((ang / 6.2831853) * dashCount) * dashPeriod;
-        float signedArcD = abs(sArc - dashPeriod * 0.5) - dashPeriod * 0.27;
-        float dDash2D = length(vec2(max(0.0, signedArcD), dInner));
-        darkInner = 1.0 - smoothstep(0.95, 1.65, dDash2D);
-        whiteInner = 1.0 - smoothstep(0.35, 1.05, dDash2D);
-    }
-
-    // Center "+" crosshair
-    float dH = length(vec2(max(0.0, abs(v_localPos.x) - 4.5), abs(v_localPos.y)));
-    float dV = length(vec2(abs(v_localPos.x), max(0.0, abs(v_localPos.y) - 4.5)));
-    float dCross = min(dH, dV);
-    float darkCross = 1.0 - smoothstep(0.95, 1.65, dCross);
-    float whiteCross = 1.0 - smoothstep(0.35, 1.05, dCross);
-
-    float totalDark = max(darkOuter, max(darkInner, darkCross)) * 0.65;
-    float totalWhite = max(whiteOuter, max(whiteInner, whiteCross));
-    float a = clamp(max(totalDark, totalWhite), 0.0, 1.0);
-    if (a <= 0.002) {
-        discard;
-    }
-
-    vec3 rgb = mix(vec3(0.06), vec3(0.98), clamp(totalWhite, 0.0, 1.0));
-    outColor = vec4(rgb * a, a);
-}
-`;
-
-const BRUSH_CURSOR_VS = `#version 300 es
-precision highp float;
-
-layout(location = 0) in vec2 a_unitPos;
-
-uniform vec2 u_viewport;
-uniform vec4 u_cursorRect;   // [leftCss, topCss, widthCss, heightCss]
-uniform vec2 u_cursorCenter; // [mxCss, myCss]
-
-out vec2 v_localPos;
-
-void main() {
-    vec2 screenPos = u_cursorRect.xy + a_unitPos * u_cursorRect.zw;
-    v_localPos = screenPos - u_cursorCenter;
-    vec2 clipPos = vec2(
-        (screenPos.x / u_viewport.x) * 2.0 - 1.0,
-        1.0 - (screenPos.y / u_viewport.y) * 2.0
-    );
-    gl_Position = vec4(clipPos, 0.0, 1.0);
-}
-`;
-
-const BRUSH_CURSOR_FS = `#version 300 es
-precision highp float;
-
-in vec2 v_localPos;
-
-uniform int u_mode;         // 0 = tip texture, 1 = procedural shape (ellipse/rect)
-uniform vec2 u_size;        // [wCss, hCss]
-uniform float u_cosA;       // cos(angle)
-uniform float u_sinA;       // sin(angle)
-uniform float u_mirrored;   // 0.0 or 1.0
-
-uniform sampler2D u_tex;
-uniform int u_precolored;   // 1 = precolored contour canvas, 0 = tint via tex.a
-uniform vec4 u_tintColor;   // straight rgba
-
-uniform int u_isRect;       // 0 = ellipse/circle, 1 = rect/square
-uniform int u_isDashed;     // 0 = solid border, 1 = dashed border
-uniform vec4 u_fillColor;   // straight rgba
-uniform vec4 u_borderColor; // straight rgba
-uniform float u_borderWidth;
-
-out vec4 outColor;
-
-void main() {
-    vec2 p = vec2(
-        v_localPos.x * u_cosA + v_localPos.y * u_sinA,
-        -v_localPos.x * u_sinA + v_localPos.y * u_cosA
-    );
-    if (u_mirrored > 0.5) {
-        p.x = -p.x;
-    }
-
-    if (u_mode == 0) {
-        vec2 uv = p / max(vec2(1.0), u_size) + 0.5;
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-            discard;
-        }
-        vec4 texel = texture(u_tex, uv);
-        if (u_precolored == 1) {
-            if (texel.a <= 0.002) discard;
-            outColor = texel;
-        } else {
-            float a = texel.a * u_tintColor.a;
-            if (a <= 0.002) discard;
-            outColor = vec4(u_tintColor.rgb * a, a);
-        }
-        return;
-    }
-
-    vec2 halfSz = max(vec2(0.75), u_size * 0.5);
-    float sd;
-    float dStroke;
-
-    if (u_isRect == 1) {
-        vec2 q = abs(p) - halfSz;
-        sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
-        if (u_isDashed == 1) {
-            float w = halfSz.x * 2.0;
-            float h = halfSz.y * 2.0;
-            float perim = 2.0 * (w + h);
-            float dashCount = max(4.0, floor(perim / 10.0));
-            float period = perim / dashCount;
-            float arc;
-            if (abs(p.y) * halfSz.x >= abs(p.x) * halfSz.y) {
-                arc = (p.y < 0.0) ? (p.x + halfSz.x) : (w + h + (halfSz.x - p.x));
-            } else {
-                arc = (p.x >= 0.0) ? (w + (p.y + halfSz.y)) : (2.0 * w + h + (halfSz.y - p.y));
-            }
-            float sArc = fract(arc / period) * period;
-            float dArc = abs(sArc - period * 0.5) - period * 0.27;
-            dStroke = length(vec2(max(0.0, dArc), abs(sd)));
-        } else {
-            dStroke = abs(sd);
-        }
-    } else {
-        vec2 ap = abs(p) / halfSz;
-        float lenAp = length(ap);
-        if (lenAp < 0.0001) {
-            sd = -min(halfSz.x, halfSz.y);
-        } else {
-            float gradLen = length(ap / halfSz);
-            sd = ((lenAp - 1.0) * lenAp) / max(1e-5, gradLen);
-        }
-        if (u_isDashed == 1) {
-            float circum = 3.14159265 * (halfSz.x + halfSz.y);
-            float dashCount = max(8.0, floor(circum / 9.5));
-            float period = circum / dashCount;
-            float ang = atan(p.y / halfSz.y, p.x / halfSz.x) + 3.14159265;
-            float sArc = fract((ang / 6.2831853) * dashCount) * period;
-            float dArc = abs(sArc - period * 0.5) - period * 0.27;
-            dStroke = length(vec2(max(0.0, dArc), abs(sd)));
-        } else {
-            dStroke = abs(sd);
-        }
-    }
-
-    float fillMask = (u_fillColor.a > 0.001) ? (1.0 - smoothstep(-0.5, 0.5, sd)) : 0.0;
-    float halfBW = max(0.45, u_borderWidth * 0.5);
-    float borderMask = (u_borderColor.a > 0.001) ? (1.0 - smoothstep(halfBW - 0.5, halfBW + 0.5, dStroke)) : 0.0;
-
-    vec4 fillPremul = vec4(u_fillColor.rgb * u_fillColor.a, u_fillColor.a) * fillMask;
-    vec4 borderPremul = vec4(u_borderColor.rgb * u_borderColor.a, u_borderColor.a) * borderMask;
-    vec4 combined = borderPremul + fillPremul * (1.0 - borderPremul.a);
-    if (combined.a <= 0.002) {
-        discard;
-    }
-    outColor = combined;
-}
-`;
-
 function parseHexColor(hex) {
   if (!hex || typeof hex !== 'string') return [1, 1, 1];
   const s = hex.trim();
@@ -543,6 +332,8 @@ export class GPURenderer {
     this.supported = !!this.gl;
     this._renderPending = false;
     this._contextLost = false;
+    this._frameSyncQueue = [];
+    this._backpressureSkips = 0;
     this.selectionTexture = null;
     this.selectionGpu = new SelectionGpuRenderer(this);
     this._selTileTexMap = new Map();
@@ -557,16 +348,25 @@ export class GPURenderer {
     this.ccPreviewPaused = false;
     this.ccPreviewLayer = -1;
     this.ccLutSize = 21;
-    this._brushCursorTipTex = null;
-    this._brushCursorTipKey = '';
-    this._brushCursorTipCanvas = null;
-    this._brushCursorTipValid = false;
+    this._floatingBgFbo = null;
+    this._floatingBgTex = null;
+    this._floatingFgFbo = null;
+    this._floatingFgTex = null;
+    this._floatingCacheW = 0;
+    this._floatingCacheH = 0;
+    this._floatingBgDirty = true;
+    this._floatingBgKey = '';
+    this._floatingFgHasContent = false;
+    this._blitProg = null;
+    this._blitTexLoc = null;
 
     this.canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
       this.supported = false;
       this._contextLost = true;
       this._renderPending = false;
+      this._frameSyncQueue = [];
+      this._backpressureSkips = 0;
       if (this.liquifySolver && this.liquifySolver.onContextLost) {
         this.liquifySolver.onContextLost();
       }
@@ -586,10 +386,6 @@ export class GPURenderer {
           this.oilSolver.ready = false;
         }
       }
-      this._brushCursorTipTex = null;
-      this._brushCursorTipKey = '';
-      this._brushCursorTipCanvas = null;
-      this._brushCursorTipValid = false;
       if (this.airSolver) {
         this.airSolver.active = false;
         this.airSolver.ready = false;
@@ -648,6 +444,8 @@ export class GPURenderer {
     if (!this.gl || this.gl.isContextLost()) return;
     this._contextLost = false;
     this.supported = true;
+    this._frameSyncQueue = [];
+    this._backpressureSkips = 0;
 
     this.selectionTexture = null;
     this.ccLutTex = null;
@@ -663,10 +461,17 @@ export class GPURenderer {
     this.ccPreviewPaused = false;
     this.ccPreviewLayer = -1;
     this.ccLutSize = 21;
-    this._brushCursorTipTex = null;
-    this._brushCursorTipKey = '';
-    this._brushCursorTipCanvas = null;
-    this._brushCursorTipValid = false;
+    this._floatingBgFbo = null;
+    this._floatingBgTex = null;
+    this._floatingFgFbo = null;
+    this._floatingFgTex = null;
+    this._floatingCacheW = 0;
+    this._floatingCacheH = 0;
+    this._floatingBgDirty = true;
+    this._floatingBgKey = '';
+    this._floatingFgHasContent = false;
+    this._blitProg = null;
+    this._blitTexLoc = null;
     this.airSolver = null;
     this.airOverlay = null;
     this.fluidSolver = null;
@@ -815,39 +620,6 @@ export class GPURenderer {
       u_boardHalfSize: gl.getUniformLocation(this.gridProgram, 'u_boardHalfSize')
     };
 
-    this.liquifyCursorProgram = this._createProgram(LIQUIFY_CURSOR_VS, LIQUIFY_CURSOR_FS);
-    if (this.liquifyCursorProgram) {
-      this.liquifyCursorLocs = {
-        u_viewport: gl.getUniformLocation(this.liquifyCursorProgram, 'u_viewport'),
-        u_cursorRect: gl.getUniformLocation(this.liquifyCursorProgram, 'u_cursorRect'),
-        u_cursorCenter: gl.getUniformLocation(this.liquifyCursorProgram, 'u_cursorCenter'),
-        u_cursorRadius: gl.getUniformLocation(this.liquifyCursorProgram, 'u_cursorRadius'),
-        u_falloff: gl.getUniformLocation(this.liquifyCursorProgram, 'u_falloff')
-      };
-    }
-
-    this.brushCursorProgram = this._createProgram(BRUSH_CURSOR_VS, BRUSH_CURSOR_FS);
-    if (this.brushCursorProgram) {
-      this.brushCursorLocs = {
-        u_viewport: gl.getUniformLocation(this.brushCursorProgram, 'u_viewport'),
-        u_cursorRect: gl.getUniformLocation(this.brushCursorProgram, 'u_cursorRect'),
-        u_cursorCenter: gl.getUniformLocation(this.brushCursorProgram, 'u_cursorCenter'),
-        u_mode: gl.getUniformLocation(this.brushCursorProgram, 'u_mode'),
-        u_size: gl.getUniformLocation(this.brushCursorProgram, 'u_size'),
-        u_cosA: gl.getUniformLocation(this.brushCursorProgram, 'u_cosA'),
-        u_sinA: gl.getUniformLocation(this.brushCursorProgram, 'u_sinA'),
-        u_mirrored: gl.getUniformLocation(this.brushCursorProgram, 'u_mirrored'),
-        u_tex: gl.getUniformLocation(this.brushCursorProgram, 'u_tex'),
-        u_precolored: gl.getUniformLocation(this.brushCursorProgram, 'u_precolored'),
-        u_tintColor: gl.getUniformLocation(this.brushCursorProgram, 'u_tintColor'),
-        u_isRect: gl.getUniformLocation(this.brushCursorProgram, 'u_isRect'),
-        u_isDashed: gl.getUniformLocation(this.brushCursorProgram, 'u_isDashed'),
-        u_fillColor: gl.getUniformLocation(this.brushCursorProgram, 'u_fillColor'),
-        u_borderColor: gl.getUniformLocation(this.brushCursorProgram, 'u_borderColor'),
-        u_borderWidth: gl.getUniformLocation(this.brushCursorProgram, 'u_borderWidth')
-      };
-    }
-
     // Unit quad VAO [0,0] -> [1,1]
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
@@ -936,12 +708,118 @@ export class GPURenderer {
     return tex;
   }
 
+  invalidateFloatingBgCache() {
+    this._floatingBgDirty = true;
+  }
+
+  _disposeFloatingBgCache() {
+    const gl = this.gl;
+    if (gl && !this._contextLost && !gl.isContextLost()) {
+      if (this._floatingBgFbo) gl.deleteFramebuffer(this._floatingBgFbo);
+      if (this._floatingBgTex) gl.deleteTexture(this._floatingBgTex);
+      if (this._floatingFgFbo) gl.deleteFramebuffer(this._floatingFgFbo);
+      if (this._floatingFgTex) gl.deleteTexture(this._floatingFgTex);
+    }
+    this._floatingBgFbo = null;
+    this._floatingBgTex = null;
+    this._floatingFgFbo = null;
+    this._floatingFgTex = null;
+    this._floatingCacheW = 0;
+    this._floatingCacheH = 0;
+    this._floatingBgDirty = true;
+    this._floatingBgKey = '';
+    this._floatingFgHasContent = false;
+  }
+
+  _ensureBlitProg() {
+    if (this._blitProg) return true;
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return false;
+    const vs = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec2 a_unitPos;
+    out vec2 v_uv;
+    void main() {
+      v_uv = vec2(a_unitPos.x, 1.0 - a_unitPos.y);
+      gl_Position = vec4(a_unitPos.x * 2.0 - 1.0, 1.0 - a_unitPos.y * 2.0, 0.0, 1.0);
+    }`;
+    const fs = `#version 300 es
+    precision highp float;
+    in vec2 v_uv;
+    uniform sampler2D u_tex;
+    out vec4 outColor;
+    void main() {
+      outColor = texture(u_tex, v_uv);
+    }`;
+    this._blitProg = this._createProgram(vs, fs);
+    if (!this._blitProg) return false;
+    this._blitTexLoc = gl.getUniformLocation(this._blitProg, 'u_tex');
+    return true;
+  }
+
+  _ensureFloatingTarget(w, h, needFg = false) {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost() || w <= 0 || h <= 0) return false;
+    if (!this._ensureBlitProg()) return false;
+
+    if (this._floatingCacheW !== w || this._floatingCacheH !== h) {
+      if (this._floatingBgFbo) gl.deleteFramebuffer(this._floatingBgFbo);
+      if (this._floatingBgTex) gl.deleteTexture(this._floatingBgTex);
+      if (this._floatingFgFbo) gl.deleteFramebuffer(this._floatingFgFbo);
+      if (this._floatingFgTex) gl.deleteTexture(this._floatingFgTex);
+      this._floatingBgFbo = null;
+      this._floatingBgTex = null;
+      this._floatingFgFbo = null;
+      this._floatingFgTex = null;
+      this._floatingCacheW = w;
+      this._floatingCacheH = h;
+      this._floatingBgDirty = true;
+    }
+
+    const createTarget = () => {
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      if (!ok) {
+        gl.deleteFramebuffer(fbo);
+        gl.deleteTexture(tex);
+        return null;
+      }
+      return { fbo, tex };
+    };
+
+    if (!this._floatingBgFbo) {
+      const bg = createTarget();
+      if (!bg) return false;
+      this._floatingBgFbo = bg.fbo;
+      this._floatingBgTex = bg.tex;
+    }
+    if (needFg && !this._floatingFgFbo) {
+      const fg = createTarget();
+      if (!fg) return false;
+      this._floatingFgFbo = fg.fbo;
+      this._floatingFgTex = fg.tex;
+    }
+    return true;
+  }
+
   markChunkLayerDirty(chunk, layer) {
     if (!chunk) return;
     if (!chunk.gpuDirty) {
       chunk.gpuDirty = new Array(LAYERS_COUNT).fill(true);
     }
     chunk.gpuDirty[layer] = true;
+    this._floatingBgDirty = true;
     this.requestRender();
   }
 
@@ -956,6 +834,7 @@ export class GPURenderer {
       tex = this._createOrUpdateTexture(null, chunk.canvases[layer], true);
       chunk.gpuTextures[layer] = tex;
       if (chunk.gpuDirty) chunk.gpuDirty[layer] = false;
+      this._floatingBgDirty = true;
       return true;
     }
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -970,6 +849,7 @@ export class GPURenderer {
     if (chunk.gpuDirty) {
       chunk.gpuDirty[layer] = false;
     }
+    this._floatingBgDirty = true;
     return true;
   }
 
@@ -1033,8 +913,8 @@ export class GPURenderer {
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, workSize, workSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       const fbo = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -1106,8 +986,8 @@ export class GPURenderer {
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tile.canvas);
         this._selTileTexMap.set(key, tex);
       }
@@ -1180,6 +1060,7 @@ export class GPURenderer {
       chunk.gpuStrokeFullUpload = true;
       chunk.gpuStrokeDirtyRect = null;
     }
+    this._floatingBgDirty = true;
     this.requestRender();
   }
 
@@ -1199,11 +1080,13 @@ export class GPURenderer {
         chunk.gpuStrokeDirtyRect = null;
       }
     });
+    this._floatingBgDirty = true;
     this.requestRender();
   }
 
   disposeChunkTextures(chunk) {
     if (!this.gl || !chunk) return;
+    this._floatingBgDirty = true;
     const gl = this.gl;
     if (chunk.gpuTextures) {
       for (const tex of chunk.gpuTextures) {
@@ -1219,6 +1102,7 @@ export class GPURenderer {
 
   flushProjectResources(prevProjId = null) {
     if (!this.gl) return;
+    this._disposeFloatingBgCache();
     this.engine.chunks.forEach(chunk => this.disposeChunkTextures(chunk));
     this.engine.referenceImages.forEach(ref => {
       if (ref.gpuTexture) {
@@ -1252,14 +1136,18 @@ export class GPURenderer {
     if (this.engine && this.engine.surfaceManager) {
       this.engine.surfaceManager.dispose();
     }
+    this.clearFrameSyncs();
   }
 
   flushTransientResources({ aggressive = true } = {}) {
     if (!this.gl || this._contextLost || this.gl.isContextLost()) return;
     const gl = this.gl;
     this.clearSelectionMaskCache();
-    if (!this.engine?.floatingSelection && this.selectionGpu) {
-      this.selectionGpu.dispose();
+    if (!this.engine?.floatingSelection) {
+      this._disposeFloatingBgCache();
+      if (this.selectionGpu) {
+        this.selectionGpu.dispose();
+      }
     }
     if (!this.engine?.activeSelectionPath && this.selectionTexture) {
       gl.deleteTexture(this.selectionTexture);
@@ -1270,15 +1158,6 @@ export class GPURenderer {
       if (this._workSelMask.tex) gl.deleteTexture(this._workSelMask.tex);
       this._workSelMask = null;
       this._workSelMaskSize = 0;
-    }
-    if (aggressive && this._brushCursorTipTex) {
-      gl.deleteTexture(this._brushCursorTipTex);
-      this._brushCursorTipTex = null;
-      this._brushCursorTipKey = '';
-      this._brushCursorTipCanvas = null;
-      this._brushCursorTipValid = false;
-    } else if (!this.engine?._gpuBrushCursor?.tipCanvas) {
-      this._brushCursorTipCanvas = null;
     }
     const opts = { aggressive };
     this.airSolver?.trimPooledResources?.(opts);
@@ -1295,6 +1174,13 @@ export class GPURenderer {
 
   disposeAllTextures() {
     if (!this.gl) return;
+    this.clearFrameSyncs();
+    this._disposeFloatingBgCache();
+    if (this._blitProg) {
+      this.gl.deleteProgram(this._blitProg);
+      this._blitProg = null;
+      this._blitTexLoc = null;
+    }
     this.engine.chunks.forEach(chunk => this.disposeChunkTextures(chunk));
     this.engine.referenceImages.forEach(ref => {
       if (ref.gpuTexture) {
@@ -1324,18 +1210,6 @@ export class GPURenderer {
     if (this.ccLutTex) {
       this.gl.deleteTexture(this.ccLutTex);
       this.ccLutTex = null;
-    }
-    if (this._brushCursorTipTex) {
-      this.gl.deleteTexture(this._brushCursorTipTex);
-      this._brushCursorTipTex = null;
-      this._brushCursorTipKey = '';
-      this._brushCursorTipCanvas = null;
-      this._brushCursorTipValid = false;
-    }
-    if (this.brushCursorProgram) {
-      this.gl.deleteProgram(this.brushCursorProgram);
-      this.brushCursorProgram = null;
-      this.brushCursorLocs = null;
     }
     if (this._clearFbo) {
       this.gl.deleteFramebuffer(this._clearFbo);
@@ -1419,12 +1293,14 @@ export class GPURenderer {
     this.ccPreviewLayer = layer;
     this.ccPreviewEnabled = true;
     this.ccPreviewPaused = false;
+    this._floatingBgDirty = true;
     this.requestRender();
     return true;
   }
 
   setColorCorrectionCompare(showOriginal) {
     this.ccPreviewPaused = !!showOriginal;
+    this._floatingBgDirty = true;
     this.requestRender();
   }
 
@@ -1432,7 +1308,53 @@ export class GPURenderer {
     this.ccPreviewLayer = -1;
     this.ccPreviewEnabled = false;
     this.ccPreviewPaused = false;
+    this._floatingBgDirty = true;
     this.requestRender();
+  }
+
+  clearFrameSyncs() {
+    if (!this._frameSyncQueue || this._frameSyncQueue.length === 0) return;
+    const gl = this.gl;
+    if (gl && !this._contextLost && !gl.isContextLost()) {
+      for (let i = 0; i < this._frameSyncQueue.length; i++) {
+        try { gl.deleteSync(this._frameSyncQueue[i]); } catch (_) {}
+      }
+    }
+    this._frameSyncQueue.length = 0;
+    this._backpressureSkips = 0;
+  }
+
+  pollCompletedFrames() {
+    const gl = this.gl;
+    const q = this._frameSyncQueue;
+    if (!q || q.length === 0) return 0;
+    if (!gl || this._contextLost || gl.isContextLost() || typeof gl.clientWaitSync !== 'function') {
+      q.length = 0;
+      return 0;
+    }
+    while (q.length > 0) {
+      const sync = q[0];
+      let status = gl.ALREADY_SIGNALED;
+      try {
+        status = gl.clientWaitSync(sync, 0, 0);
+      } catch (_) {
+        status = gl.WAIT_FAILED;
+      }
+      if (status === gl.TIMEOUT_EXPIRED) {
+        break;
+      }
+      q.shift();
+      try { gl.deleteSync(sync); } catch (_) {}
+    }
+    return q.length;
+  }
+
+  getInFlightFrameCount() {
+    return this.pollCompletedFrames();
+  }
+
+  isGpuBackpressured(maxInFlight = 2) {
+    return this.pollCompletedFrames() >= maxInFlight;
   }
 
   requestRender() {
@@ -1440,6 +1362,14 @@ export class GPURenderer {
     this._renderPending = true;
     requestAnimationFrame(() => {
       this._renderPending = false;
+      if (!this.supported || this._contextLost || !this.gl || this.gl.isContextLost()) return;
+      const maxInFlight = (this.engine && this.engine.floatingSelection) ? 4 : 2;
+      if (this.isGpuBackpressured(maxInFlight) && this._backpressureSkips < 3) {
+        this._backpressureSkips++;
+        this.requestRender();
+        return;
+      }
+      this._backpressureSkips = 0;
       this.render();
     });
   }
@@ -1448,6 +1378,7 @@ export class GPURenderer {
     if (!this.supported || this._contextLost || !this.gl || this.gl.isContextLost()) return;
     const gl = this.gl;
     const engine = this.engine;
+    this.pollCompletedFrames();
     const rect = engine.getContainerRect();
     if (!rect || !rect.width || !rect.height) return;
 
@@ -1465,8 +1396,218 @@ export class GPURenderer {
       this.canvas.height = targetH;
     }
 
-    // Guarantee clean default screen framebuffer and compositor state regardless of tool passes
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const viewW = rect.width;
+    const viewH = rect.height;
+    const cx = Math.floor(viewW / 2);
+    const cy = Math.floor(viewH / 2);
+    const px = Math.round(engine.pan.x);
+    const py = Math.round(engine.pan.y);
+    const cosR = Math.cos(engine.rotation || 0);
+    const sinR = Math.sin(engine.rotation || 0);
+    const isMirrored = engine.isMirrored ? 1.0 : 0.0;
+    const zoom = engine.zoom || 1.0;
+
+    const hasFloatingSel = !!(engine.floatingSelection && (engine.floatingSelection.originalCanvas || engine.floatingSelection.canvas));
+    if (!hasFloatingSel && this._floatingBgFbo) {
+      this._disposeFloatingBgCache();
+    }
+
+    const activePaintOverlay = !!(
+      (this.sumiOverlay && this.sumiOverlay.active && this.sumiOverlay.tex) ||
+      (this.airOverlay && this.airOverlay.active && this.airOverlay.tex) ||
+      (this.fluidOverlay && this.fluidOverlay.active && this.fluidOverlay.tex) ||
+      (this.smudgeOverlay && this.smudgeOverlay.active && this.smudgeOverlay.tex) ||
+      (engine.isDrawing && !engine._gizmoDrag && !engine.isDraggingPin)
+    );
+
+    let bgKey = '';
+    let canUseFloatingCache = false;
+    const surfMgr = engine.surfaceManager;
+    if (hasFloatingSel && !activePaintOverlay) {
+      const surfStateKey = surfMgr
+        ? `${surfMgr.isActive ? 1 : 0},${surfMgr.presetId || ''},${surfMgr.bgOpacity || 0},${surfMgr.scale || 0},${surfMgr.seed || 0},${surfMgr.biomeMix || 0},${surfMgr.patchMix || 0},${surfMgr.version || 0}`
+        : '0';
+      let layerVisSig = '';
+      for (let l = 0; l < LAYERS_COUNT; l++) {
+        layerVisSig += (engine.layerSettings[l] && engine.layerSettings[l].visible) ? '1' : '0';
+      }
+      let refSig = '0';
+      if (engine.referenceImages && engine.referenceImages.length > 0) {
+        const refs = engine.referenceImages;
+        refSig = `${refs.length}:${engine.selectedRefIndex}`;
+        for (let i = 0; i < refs.length; i++) {
+          const r = refs[i];
+          refSig += `;${r.x},${r.y},${r.scale},${r.rotation},${r.opacity},${r.mirrorX ? 1 : 0},${r.mirrorY ? 1 : 0},${r.gpuDirty ? 1 : 0},${r.img && r.img.complete ? 1 : 0}`;
+        }
+      }
+      bgKey = `${targetW}x${targetH}|${viewW}x${viewH}|${px},${py},${zoom},${cosR.toFixed(6)},${sinR.toFixed(6)},${isMirrored}|${engine.isStatic ? 1 : 0},${engine.staticWidth},${engine.staticHeight}|${engine.canvasBg}|${engine.showGrid ? 1 : 0},${engine.gridPattern},${engine.gridSize},${engine.gridThickness},${engine.gridColor},${engine.gridIntensity}|${engine.activeLayer}|${layerVisSig}|${surfStateKey}|${refSig}|${this.ccPreviewEnabled ? 1 : 0},${this.ccPreviewPaused ? 1 : 0},${this.ccPreviewLayer}|${engine.chunks.size}`;
+      if (
+        !this._floatingBgDirty &&
+        this._floatingBgFbo &&
+        this._floatingCacheW === targetW &&
+        this._floatingCacheH === targetH &&
+        this._floatingBgKey === bgKey
+      ) {
+        canUseFloatingCache = true;
+      }
+    }
+
+    const renderFloatingLayer = () => {
+      if (!hasFloatingSel) return;
+      if (this.selectionGpu) {
+        this.selectionGpu.renderFloatingSelection(engine, {
+          viewW,
+          viewH,
+          cx,
+          cy,
+          px,
+          py,
+          zoom,
+          cosR,
+          sinR,
+          isMirrored
+        });
+      } else {
+        const sel = engine.floatingSelection;
+        this.selectionTexture = this._createOrUpdateTexture(this.selectionTexture, sel.canvas, true);
+
+        const selW = sel.width || sel.canvas.width;
+        const selH = sel.height || sel.canvas.height;
+        const pivotX = sel.x + selW * 0.5;
+        const pivotY = sel.y + selH * 0.5;
+        const scX = (sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1.0)) * (sel.mirrorX ? -1.0 : 1.0);
+        const scY = (sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1.0)) * (sel.mirrorY ? -1.0 : 1.0);
+        const rot = sel.rotation || 0;
+
+        gl.useProgram(this.quadProgram);
+        gl.bindVertexArray(this.vao);
+        gl.uniform1i(this.quadLocs.u_mode, 1);
+        gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
+        gl.uniform1f(this.quadLocs.u_opacity, sel.opacity !== undefined ? sel.opacity : 1.0);
+        gl.uniform4f(this.quadLocs.u_rect, pivotX, pivotY, sel.canvas.width, sel.canvas.height);
+        gl.uniform4f(this.quadLocs.u_localTransform, scX, scY, Math.cos(rot), Math.sin(rot));
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.selectionTexture);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.uniform1i(this.quadLocs.u_mode, 0);
+      }
+    };
+
+    const presentFloatingSnapshot = () => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.viewport(0, 0, targetW, targetH);
+      gl.bindVertexArray(this.vao);
+      gl.useProgram(this._blitProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this._floatingBgTex);
+      gl.uniform1i(this._blitTexLoc, 0);
+      gl.disable(gl.BLEND);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      if (!this.selectionGpu) {
+        gl.useProgram(this.quadProgram);
+        gl.uniform2f(this.quadLocs.u_viewport, viewW, viewH);
+        gl.uniform2f(this.quadLocs.u_invDpr, viewW / targetW, viewH / targetH);
+        gl.uniform2f(this.quadLocs.u_viewCenter, cx, cy);
+        gl.uniform2f(this.quadLocs.u_pan, px, py);
+        gl.uniform1f(this.quadLocs.u_zoom, zoom);
+        gl.uniform1f(this.quadLocs.u_cosR, cosR);
+        gl.uniform1f(this.quadLocs.u_sinR, sinR);
+        gl.uniform1f(this.quadLocs.u_isMirrored, isMirrored);
+        gl.uniform1i(this.quadLocs.u_tex, 0);
+        gl.uniform4f(this.quadLocs.u_uvRect, 0, 0, 1, 1);
+        gl.uniform4f(this.quadLocs.u_uvClamp, 0, 0, 1, 1);
+        gl.uniform2f(this.quadLocs.u_boardHalfSize, engine.staticWidth * 0.5, engine.staticHeight * 0.5);
+        gl.uniform1i(this.quadLocs.u_excludeActive, 0);
+        gl.uniform1i(this.quadLocs.u_ccActive, 0);
+        gl.uniform1i(this.quadLocs.u_clipToBoard, engine.isStatic ? 1 : 0);
+      }
+      renderFloatingLayer();
+
+      if (this._floatingFgHasContent && this._floatingFgTex) {
+        gl.bindVertexArray(this.vao);
+        gl.useProgram(this._blitProg);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this._floatingFgTex);
+        gl.uniform1i(this._blitTexLoc, 0);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+      gl.bindVertexArray(null);
+    };
+
+    if (canUseFloatingCache) {
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      presentFloatingSnapshot();
+
+      if (typeof gl.fenceSync === 'function' && !gl.isContextLost()) {
+        while (this._frameSyncQueue.length >= 6) {
+          const dropped = this._frameSyncQueue.shift();
+          try { gl.deleteSync(dropped); } catch (_) {}
+        }
+        const frameSync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (frameSync) {
+          this._frameSyncQueue.push(frameSync);
+        }
+        gl.flush();
+      }
+
+      if (_sumiPerf || _pm) {
+        const renderDt = performance.now() - _tRender0;
+        if (_sumiPerf) _sumiPerf.gpuRenderMs += renderDt;
+        if (_pm) _pm.recordWork(renderDt, 'gpu_render');
+      }
+      return;
+    }
+
+    // Compute visible world bounds early (for frustum culling + infinite tiled surface quad)
+    const c0 = engine._screenToWorld(0, 0);
+    const c1 = engine._screenToWorld(viewW, 0);
+    const c2 = engine._screenToWorld(0, viewH);
+    const c3 = engine._screenToWorld(viewW, viewH);
+    const pad = 256 / zoom;
+    const viewMinX = Math.min(c0.wx, c1.wx, c2.wx, c3.wx) - pad;
+    const viewMaxX = Math.max(c0.wx, c1.wx, c2.wx, c3.wx) + pad;
+    const viewMinY = Math.min(c0.wy, c1.wy, c2.wy, c3.wy) - pad;
+    const viewMaxY = Math.max(c0.wy, c1.wy, c2.wy, c3.wy) + pad;
+
+    // 5a. Gather visible chunks up front so we know if upper overlay FBO is needed
+    const visibleChunks = [];
+    let hasUpperChunks = false;
+    engine.chunks.forEach(chunk => {
+      const wx = engine.isStatic ? -engine.staticWidth * 0.5 : chunk.cx * engine.chunkSize;
+      const wy = engine.isStatic ? -engine.staticHeight * 0.5 : chunk.cy * engine.chunkSize;
+      const cw = chunk.width;
+      const ch = chunk.height;
+
+      if (wx + cw >= viewMinX && wx <= viewMaxX && wy + ch >= viewMinY && wy <= viewMaxY) {
+        visibleChunks.push({ chunk, wx, wy, cw, ch });
+        if (hasFloatingSel && !hasUpperChunks) {
+          for (let l = engine.activeLayer + 1; l < LAYERS_COUNT; l++) {
+            if (engine.layerSettings[l] && !engine.layerSettings[l].visible) continue;
+            const empty = chunk.isEmpty && chunk.isEmpty[l] && !(chunk.gpuDirty && chunk.gpuDirty[l]);
+            if (!empty || (chunk.gpuTextures && chunk.gpuTextures[l])) {
+              hasUpperChunks = true;
+              break;
+            }
+          }
+        }
+      }
+    });
+
+    const captureFloatingCache = (
+      hasFloatingSel &&
+      !activePaintOverlay &&
+      this._ensureFloatingTarget(targetW, targetH, hasUpperChunks)
+    );
+
+    // Bind destination framebuffer: offscreen backdrop FBO if capturing, else screen
+    gl.bindFramebuffer(gl.FRAMEBUFFER, captureFloatingCache ? this._floatingBgFbo : null);
     gl.disable(gl.SCISSOR_TEST);
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.FUNC_ADD);
@@ -1478,23 +1619,11 @@ export class GPURenderer {
     // 1. Clear Desk / Infinite Canvas Background
     const bgRgb = parseHexColor(engine.canvasBg || '#ffffff');
     if (engine.isStatic) {
-      // Desk dark background #18181c
       gl.clearColor(24 / 255, 24 / 255, 28 / 255, 1.0);
     } else {
       gl.clearColor(bgRgb[0], bgRgb[1], bgRgb[2], 1.0);
     }
     gl.clear(gl.COLOR_BUFFER_BIT);
-
-    const viewW = rect.width;
-    const viewH = rect.height;
-    const cx = Math.floor(viewW / 2);
-    const cy = Math.floor(viewH / 2);
-    const px = Math.round(engine.pan.x);
-    const py = Math.round(engine.pan.y);
-    const cosR = Math.cos(engine.rotation || 0);
-    const sinR = Math.sin(engine.rotation || 0);
-    const isMirrored = engine.isMirrored ? 1.0 : 0.0;
-    const zoom = engine.zoom || 1.0;
 
     gl.bindVertexArray(this.vao);
     gl.useProgram(this.quadProgram);
@@ -1516,19 +1645,7 @@ export class GPURenderer {
     gl.uniform1i(this.quadLocs.u_ccLut, 1);
     gl.uniform1f(this.quadLocs.u_ccLutSize, this.ccLutSize || 21);
 
-    // Compute visible world bounds early (for frustum culling + infinite tiled surface quad)
-    const c0 = engine._screenToWorld(0, 0);
-    const c1 = engine._screenToWorld(viewW, 0);
-    const c2 = engine._screenToWorld(0, viewH);
-    const c3 = engine._screenToWorld(viewW, viewH);
-    const pad = 256 / zoom;
-    const viewMinX = Math.min(c0.wx, c1.wx, c2.wx, c3.wx) - pad;
-    const viewMaxX = Math.max(c0.wx, c1.wx, c2.wx, c3.wx) + pad;
-    const viewMinY = Math.min(c0.wy, c1.wy, c2.wy, c3.wy) - pad;
-    const viewMaxY = Math.max(c0.wy, c1.wy, c2.wy, c3.wy) + pad;
-
     // Resolve cached tiled surface GPU texture (0 allocations during painting)
-    const surfMgr = engine.surfaceManager;
     const surfUniforms = surfMgr ? surfMgr.getShaderUniforms() : { active: false };
     const surfTexPair = surfUniforms.active ? surfMgr.ensureGpuTextures(gl) : { colorTex: null, mapTex: null };
     const hasSurfaceBg = !!(surfUniforms.active && surfTexPair.colorTex && surfUniforms.bgOpacity > 0.005);
@@ -1690,24 +1807,25 @@ export class GPURenderer {
       }
     }
 
-    // 5. Gather visible chunks for Paint Layers (1 .. LAYERS_COUNT - 1)
-    const visibleChunks = [];
-    engine.chunks.forEach(chunk => {
-      const wx = engine.isStatic ? -engine.staticWidth * 0.5 : chunk.cx * engine.chunkSize;
-      const wy = engine.isStatic ? -engine.staticHeight * 0.5 : chunk.cy * engine.chunkSize;
-      const cw = chunk.width;
-      const ch = chunk.height;
-
-      if (wx + cw >= viewMinX && wx <= viewMaxX && wy + ch >= viewMinY && wy <= viewMaxY) {
-        visibleChunks.push({ chunk, wx, wy, cw, ch });
-      }
-    });
-
     gl.uniform1i(this.quadLocs.u_mode, 0);
     gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
     gl.uniform1i(this.quadLocs.u_clipToBoard, engine.isStatic ? 1 : 0);
 
+    let switchedToFgFbo = false;
+    let drewFgLayer = false;
+
     for (let layer = 1; layer < LAYERS_COUNT; layer++) {
+      if (captureFloatingCache && layer > engine.activeLayer) {
+        if (!hasUpperChunks) break;
+        if (!switchedToFgFbo) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this._floatingFgFbo);
+          gl.viewport(0, 0, targetW, targetH);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          switchedToFgFbo = true;
+        }
+      }
+
       if (engine.layerSettings[layer] && !engine.layerSettings[layer].visible) {
         continue;
       }
@@ -1770,6 +1888,7 @@ export class GPURenderer {
           chunk.gpuDirty[layer] = false;
         }
 
+        if (switchedToFgFbo) drewFgLayer = true;
         gl.uniform4f(this.quadLocs.u_rect, wx, wy, cw, ch);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, chunk.gpuTextures[layer]);
@@ -1862,152 +1981,40 @@ export class GPURenderer {
         }
       }
 
-      // Render Floating Selection immediately above activeLayer via cached GPU mesh shader
-      if (layer === engine.activeLayer && engine.floatingSelection && (engine.floatingSelection.originalCanvas || engine.floatingSelection.canvas)) {
-        if (this.selectionGpu) {
-          this.selectionGpu.renderFloatingSelection(engine, {
-            viewW,
-            viewH,
-            cx,
-            cy,
-            px,
-            py,
-            zoom,
-            cosR,
-            sinR,
-            isMirrored
-          });
+      // Render Floating Selection immediately above activeLayer when drawing straight to screen
+      if (!captureFloatingCache && layer === engine.activeLayer && hasFloatingSel) {
+        renderFloatingLayer();
+        if (!this.selectionGpu) {
+          gl.useProgram(this.quadProgram);
+          gl.bindVertexArray(this.vao);
         } else {
-          const sel = engine.floatingSelection;
-          this.selectionTexture = this._createOrUpdateTexture(this.selectionTexture, sel.canvas, true);
-
-          const selW = sel.width || sel.canvas.width;
-          const selH = sel.height || sel.canvas.height;
-          const pivotX = sel.x + selW * 0.5;
-          const pivotY = sel.y + selH * 0.5;
-          const scX = (sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1.0)) * (sel.mirrorX ? -1.0 : 1.0);
-          const scY = (sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1.0)) * (sel.mirrorY ? -1.0 : 1.0);
-          const rot = sel.rotation || 0;
-
-          gl.uniform1i(this.quadLocs.u_mode, 1);
-          gl.uniform1f(this.quadLocs.u_opacity, sel.opacity !== undefined ? sel.opacity : 1.0);
-          gl.uniform4f(this.quadLocs.u_rect, pivotX, pivotY, sel.canvas.width, sel.canvas.height);
-          gl.uniform4f(this.quadLocs.u_localTransform, scX, scY, Math.cos(rot), Math.sin(rot));
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, this.selectionTexture);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
-          gl.uniform1i(this.quadLocs.u_mode, 0);
+          gl.useProgram(this.quadProgram);
+          gl.bindVertexArray(this.vao);
         }
       }
     }
 
-    // 6. Dual-ring dotted Liquify brush cursor overlay (zero DOM layout/box-shadow overhead)
-    const lc = engine._liquifyCursor;
-    if (
-      this.liquifyCursorProgram &&
-      lc &&
-      lc.visible &&
-      engine.brush.type === TOOLS.LIQUIFY &&
-      !engine.isExportMode &&
-      !engine.floatingSelection
-    ) {
-      const outerR = Math.max(2.0, lc.radiusCss || 4.0);
-      const padCss = 6.0;
-      const boxHalf = outerR + padCss;
-      gl.useProgram(this.liquifyCursorProgram);
-      gl.uniform2f(this.liquifyCursorLocs.u_viewport, viewW, viewH);
-      gl.uniform4f(
-        this.liquifyCursorLocs.u_cursorRect,
-        lc.mx - boxHalf,
-        lc.my - boxHalf,
-        boxHalf * 2.0,
-        boxHalf * 2.0
-      );
-      gl.uniform2f(this.liquifyCursorLocs.u_cursorCenter, lc.mx, lc.my);
-      gl.uniform1f(this.liquifyCursorLocs.u_cursorRadius, outerR);
-      gl.uniform1f(this.liquifyCursorLocs.u_falloff, lc.falloff !== undefined ? lc.falloff : 0.5);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    if (captureFloatingCache) {
+      this._floatingFgHasContent = drewFgLayer;
+      this._floatingBgDirty = false;
+      this._floatingBgKey = bgKey;
+      presentFloatingSnapshot();
+    } else {
+      gl.bindVertexArray(null);
     }
 
-    // 7. Zero-DOM GPU brush cursor preview (eliminates 240Hz DOM layer compositing lag)
-    const bc = engine._gpuBrushCursor;
-    if (
-      this.brushCursorProgram &&
-      bc &&
-      bc.visible &&
-      !engine.isExportMode &&
-      !engine.floatingSelection
-    ) {
-      if (bc.mode === 0 && (!bc.tipCanvas || !this._isValidTexSource(bc.tipCanvas))) {
-        engine._rebuildGpuBrushCursorTip?.();
+    if (typeof gl.fenceSync === 'function' && !gl.isContextLost()) {
+      while (this._frameSyncQueue.length >= 6) {
+        const dropped = this._frameSyncQueue.shift();
+        try { gl.deleteSync(dropped); } catch (_) {}
       }
-      const hasReadyTipSource = (bc.mode === 0 && this._isValidTexSource(bc.tipCanvas));
-      if (bc.mode !== 0 || hasReadyTipSource) {
-        const cw = Math.max(1.0, bc.w || 1.0);
-        const ch = Math.max(1.0, bc.h || 1.0);
-        const bw = bc.mode === 1 ? (bc.borderWidth || 1.0) : 0.0;
-        const halfDiag = Math.hypot(cw, ch) * 0.5 + bw + 3.0;
-        const ang = bc.angle || 0.0;
-
-        gl.enable(gl.BLEND);
-        gl.blendEquation(gl.FUNC_ADD);
-        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        gl.useProgram(this.brushCursorProgram);
-        gl.uniform2f(this.brushCursorLocs.u_viewport, viewW, viewH);
-        gl.uniform4f(
-          this.brushCursorLocs.u_cursorRect,
-          bc.mx - halfDiag,
-          bc.my - halfDiag,
-          halfDiag * 2.0,
-          halfDiag * 2.0
-        );
-        gl.uniform2f(this.brushCursorLocs.u_cursorCenter, bc.mx, bc.my);
-        gl.uniform1i(this.brushCursorLocs.u_mode, bc.mode);
-        gl.uniform2f(this.brushCursorLocs.u_size, cw, ch);
-        gl.uniform1f(this.brushCursorLocs.u_cosA, Math.cos(ang));
-        gl.uniform1f(this.brushCursorLocs.u_sinA, Math.sin(ang));
-        gl.uniform1f(this.brushCursorLocs.u_mirrored, bc.mirrored ? 1.0 : 0.0);
-
-        if (bc.mode === 0) {
-          if (
-            !this._brushCursorTipTex ||
-            !this._brushCursorTipValid ||
-            this._brushCursorTipKey !== bc.tipKey ||
-            this._brushCursorTipCanvas !== bc.tipCanvas
-          ) {
-            const uploaded = this._createOrUpdateTexture(this._brushCursorTipTex, bc.tipCanvas, true);
-            if (uploaded) {
-              this._brushCursorTipTex = uploaded;
-              this._brushCursorTipKey = bc.tipKey || '';
-              this._brushCursorTipCanvas = bc.tipCanvas;
-              this._brushCursorTipValid = true;
-            } else {
-              this._brushCursorTipValid = false;
-            }
-          }
-          if (this._brushCursorTipTex && this._brushCursorTipValid) {
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, this._brushCursorTipTex);
-            gl.uniform1i(this.brushCursorLocs.u_tex, 0);
-            gl.uniform1i(this.brushCursorLocs.u_precolored, bc.precolored ? 1 : 0);
-            const tr = bc.tintRgba || [1, 1, 1, 1];
-            gl.uniform4f(this.brushCursorLocs.u_tintColor, tr[0], tr[1], tr[2], tr[3]);
-            gl.drawArrays(gl.TRIANGLES, 0, 6);
-          }
-        } else if (bc.mode === 1) {
-          gl.uniform1i(this.brushCursorLocs.u_isRect, bc.isRect ? 1 : 0);
-          gl.uniform1i(this.brushCursorLocs.u_isDashed, bc.isDashed ? 1 : 0);
-          const fc = bc.fillRgba || [0, 0, 0, 0];
-          const sc = bc.borderRgba || [0, 0, 0, 0.4];
-          gl.uniform4f(this.brushCursorLocs.u_fillColor, fc[0], fc[1], fc[2], fc[3]);
-          gl.uniform4f(this.brushCursorLocs.u_borderColor, sc[0], sc[1], sc[2], sc[3]);
-          gl.uniform1f(this.brushCursorLocs.u_borderWidth, bw);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
-        }
+      const frameSync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      if (frameSync) {
+        this._frameSyncQueue.push(frameSync);
       }
+      gl.flush();
     }
 
-    gl.bindVertexArray(null);
     if (_sumiPerf || _pm) {
       const renderDt = performance.now() - _tRender0;
       if (_sumiPerf) _sumiPerf.gpuRenderMs += renderDt;
