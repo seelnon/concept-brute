@@ -1431,6 +1431,7 @@ export class GPURenderer {
       for (let l = 0; l < LAYERS_COUNT; l++) {
         layerVisSig += (engine.layerSettings[l] && engine.layerSettings[l].visible) ? '1' : '0';
       }
+      const layerOrderSig = (engine.getLayerOrder ? engine.getLayerOrder() : (engine.layerOrder || [0, 1, 2, 3])).join(',');
       let refSig = '0';
       if (engine.referenceImages && engine.referenceImages.length > 0) {
         const refs = engine.referenceImages;
@@ -1440,7 +1441,7 @@ export class GPURenderer {
           refSig += `;${r.x},${r.y},${r.scale},${r.rotation},${r.opacity},${r.mirrorX ? 1 : 0},${r.mirrorY ? 1 : 0},${r.gpuDirty ? 1 : 0},${r.img && r.img.complete ? 1 : 0}`;
         }
       }
-      bgKey = `${targetW}x${targetH}|${viewW}x${viewH}|${px},${py},${zoom},${cosR.toFixed(6)},${sinR.toFixed(6)},${isMirrored}|${engine.isStatic ? 1 : 0},${engine.staticWidth},${engine.staticHeight}|${engine.canvasBg}|${engine.showGrid ? 1 : 0},${engine.gridPattern},${engine.gridSize},${engine.gridThickness},${engine.gridColor},${engine.gridIntensity}|${engine.activeLayer}|${layerVisSig}|${surfStateKey}|${refSig}|${this.ccPreviewEnabled ? 1 : 0},${this.ccPreviewPaused ? 1 : 0},${this.ccPreviewLayer}|${engine.chunks.size}`;
+      bgKey = `${targetW}x${targetH}|${viewW}x${viewH}|${px},${py},${zoom},${cosR.toFixed(6)},${sinR.toFixed(6)},${isMirrored}|${engine.isStatic ? 1 : 0},${engine.staticWidth},${engine.staticHeight}|${engine.canvasBg}|${engine.showGrid ? 1 : 0},${engine.gridPattern},${engine.gridSize},${engine.gridThickness},${engine.gridColor},${engine.gridIntensity}|${engine.activeLayer}|${layerVisSig}|${layerOrderSig}|${surfStateKey}|${refSig}|${this.ccPreviewEnabled ? 1 : 0},${this.ccPreviewPaused ? 1 : 0},${this.ccPreviewLayer}|${engine.chunks.size}`;
       if (
         !this._floatingBgDirty &&
         this._floatingBgFbo &&
@@ -1576,9 +1577,23 @@ export class GPURenderer {
     const viewMinY = Math.min(c0.wy, c1.wy, c2.wy, c3.wy) - pad;
     const viewMaxY = Math.max(c0.wy, c1.wy, c2.wy, c3.wy) + pad;
 
+    const layerOrder = engine.getLayerOrder
+      ? engine.getLayerOrder()
+      : Array.from({ length: LAYERS_COUNT }, (_, i) => i);
+    const activeOrderIdx = layerOrder.indexOf(engine.activeLayer);
+    const refLayerVisibleForCache = !engine.layerSettings[0] || engine.layerSettings[0].visible;
+    const refOrderIdx = layerOrder.indexOf(0);
+    const hasUpperRef = !!(
+      hasFloatingSel &&
+      activeOrderIdx >= 0 &&
+      refOrderIdx > activeOrderIdx &&
+      refLayerVisibleForCache &&
+      engine.referenceImages.length > 0
+    );
+
     // 5a. Gather visible chunks up front so we know if upper overlay FBO is needed
     const visibleChunks = [];
-    let hasUpperChunks = false;
+    let hasUpperChunks = hasUpperRef;
     engine.chunks.forEach(chunk => {
       const wx = engine.isStatic ? -engine.staticWidth * 0.5 : chunk.cx * engine.chunkSize;
       const wy = engine.isStatic ? -engine.staticHeight * 0.5 : chunk.cy * engine.chunkSize;
@@ -1587,8 +1602,10 @@ export class GPURenderer {
 
       if (wx + cw >= viewMinX && wx <= viewMaxX && wy + ch >= viewMinY && wy <= viewMaxY) {
         visibleChunks.push({ chunk, wx, wy, cw, ch });
-        if (hasFloatingSel && !hasUpperChunks) {
-          for (let l = engine.activeLayer + 1; l < LAYERS_COUNT; l++) {
+        if (hasFloatingSel && !hasUpperChunks && activeOrderIdx >= 0) {
+          for (let oi = activeOrderIdx + 1; oi < layerOrder.length; oi++) {
+            const l = layerOrder[oi];
+            if (l <= 0) continue;
             if (engine.layerSettings[l] && !engine.layerSettings[l].visible) continue;
             const empty = chunk.isEmpty && chunk.isEmpty[l] && !(chunk.gpuDirty && chunk.gpuDirty[l]);
             if (!empty || (chunk.gpuTextures && chunk.gpuTextures[l])) {
@@ -1752,70 +1769,13 @@ export class GPURenderer {
       gl.useProgram(this.quadProgram);
     }
 
-    // 4. Render Reference Images (Layer 0)
-    const refLayerVisible = !engine.layerSettings[0] || engine.layerSettings[0].visible;
-    if (refLayerVisible && engine.referenceImages.length > 0) {
-      gl.uniform1i(this.quadLocs.u_mode, 1);
-      gl.uniform1i(this.quadLocs.u_clipToBoard, 0);
-
-      for (let i = 0; i < engine.referenceImages.length; i++) {
-        const ref = engine.referenceImages[i];
-        if (!ref.img || !ref.img.complete || !ref.img.width) continue;
-
-        const imgW = ref.img.width;
-        const imgH = ref.img.height;
-        const halfDiag = Math.hypot(imgW, imgH) * (ref.scale || 1) * 0.5;
-
-        if (
-          ref.x + halfDiag < viewMinX ||
-          ref.x - halfDiag > viewMaxX ||
-          ref.y + halfDiag < viewMinY ||
-          ref.y - halfDiag > viewMaxY
-        ) {
-          continue;
-        }
-
-        if (!ref.gpuTexture || ref.gpuDirty) {
-          ref.gpuTexture = this._createOrUpdateTexture(ref.gpuTexture, ref.img, true);
-          ref.gpuDirty = false;
-        }
-
-        const sc = ref.scale || 1.0;
-        const sx = (ref.mirrorX ? -1.0 : 1.0) * sc;
-        const sy = (ref.mirrorY ? -1.0 : 1.0) * sc;
-        const cosL = Math.cos(ref.rotation || 0);
-        const sinL = Math.sin(ref.rotation || 0);
-
-        // Selected reference outline
-        if (i === engine.selectedRefIndex) {
-          const outPad = 4.0 / zoom;
-          gl.uniform1i(this.quadLocs.u_useSolidColor, 1);
-          gl.uniform1f(this.quadLocs.u_opacity, 0.9);
-          gl.uniform4f(this.quadLocs.u_solidColor, 0.95, 0.78, 0.35, 1.0);
-          gl.uniform4f(this.quadLocs.u_rect, ref.x, ref.y, imgW + outPad / sc, imgH + outPad / sc);
-          gl.uniform4f(this.quadLocs.u_localTransform, sx, sy, cosL, sinL);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
-        }
-
-        gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
-        gl.uniform1f(this.quadLocs.u_opacity, ref.opacity !== undefined ? ref.opacity : 1.0);
-        gl.uniform4f(this.quadLocs.u_rect, ref.x, ref.y, imgW, imgH);
-        gl.uniform4f(this.quadLocs.u_localTransform, sx, sy, cosL, sinL);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, ref.gpuTexture);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-      }
-    }
-
-    gl.uniform1i(this.quadLocs.u_mode, 0);
-    gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
-    gl.uniform1i(this.quadLocs.u_clipToBoard, engine.isStatic ? 1 : 0);
-
+    // 4 & 5. Render Reference Layer (0) and Paint Layers (1..3) in bottom-to-top layerOrder
     let switchedToFgFbo = false;
     let drewFgLayer = false;
 
-    for (let layer = 1; layer < LAYERS_COUNT; layer++) {
-      if (captureFloatingCache && layer > engine.activeLayer) {
+    for (let oi = 0; oi < layerOrder.length; oi++) {
+      const layer = layerOrder[oi];
+      if (captureFloatingCache && activeOrderIdx >= 0 && oi > activeOrderIdx) {
         if (!hasUpperChunks) break;
         if (!switchedToFgFbo) {
           gl.bindFramebuffer(gl.FRAMEBUFFER, this._floatingFgFbo);
@@ -1830,6 +1790,73 @@ export class GPURenderer {
         continue;
       }
 
+      if (layer === 0) {
+        if (engine.referenceImages.length > 0) {
+          gl.uniform1i(this.quadLocs.u_mode, 1);
+          gl.uniform1i(this.quadLocs.u_clipToBoard, 0);
+          gl.uniform1i(this.quadLocs.u_excludeActive, 0);
+          gl.uniform1i(this.quadLocs.u_ccActive, 0);
+
+          for (let i = 0; i < engine.referenceImages.length; i++) {
+            const ref = engine.referenceImages[i];
+            if (!ref.img || !ref.img.complete || !ref.img.width) continue;
+
+            const imgW = ref.img.width;
+            const imgH = ref.img.height;
+            const halfDiag = Math.hypot(imgW, imgH) * (ref.scale || 1) * 0.5;
+
+            if (
+              ref.x + halfDiag < viewMinX ||
+              ref.x - halfDiag > viewMaxX ||
+              ref.y + halfDiag < viewMinY ||
+              ref.y - halfDiag > viewMaxY
+            ) {
+              continue;
+            }
+
+            if (!ref.gpuTexture || ref.gpuDirty) {
+              ref.gpuTexture = this._createOrUpdateTexture(ref.gpuTexture, ref.img, true);
+              ref.gpuDirty = false;
+            }
+
+            const sc = ref.scale || 1.0;
+            const sx = (ref.mirrorX ? -1.0 : 1.0) * sc;
+            const sy = (ref.mirrorY ? -1.0 : 1.0) * sc;
+            const cosL = Math.cos(ref.rotation || 0);
+            const sinL = Math.sin(ref.rotation || 0);
+
+            if (switchedToFgFbo) drewFgLayer = true;
+
+            // Selected reference outline
+            if (i === engine.selectedRefIndex) {
+              const outPad = 4.0 / zoom;
+              gl.uniform1i(this.quadLocs.u_useSolidColor, 1);
+              gl.uniform1f(this.quadLocs.u_opacity, 0.9);
+              gl.uniform4f(this.quadLocs.u_solidColor, 0.95, 0.78, 0.35, 1.0);
+              gl.uniform4f(this.quadLocs.u_rect, ref.x, ref.y, imgW + outPad / sc, imgH + outPad / sc);
+              gl.uniform4f(this.quadLocs.u_localTransform, sx, sy, cosL, sinL);
+              gl.drawArrays(gl.TRIANGLES, 0, 6);
+            }
+
+            gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
+            gl.uniform1f(this.quadLocs.u_opacity, ref.opacity !== undefined ? ref.opacity : 1.0);
+            gl.uniform4f(this.quadLocs.u_rect, ref.x, ref.y, imgW, imgH);
+            gl.uniform4f(this.quadLocs.u_localTransform, sx, sy, cosL, sinL);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, ref.gpuTexture);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+          }
+
+          gl.uniform1i(this.quadLocs.u_mode, 0);
+          gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
+          gl.uniform1i(this.quadLocs.u_clipToBoard, engine.isStatic ? 1 : 0);
+        }
+        continue;
+      }
+
+      gl.uniform1i(this.quadLocs.u_mode, 0);
+      gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
+      gl.uniform1i(this.quadLocs.u_clipToBoard, engine.isStatic ? 1 : 0);
       gl.uniform1f(this.quadLocs.u_opacity, 1.0);
 
       const activeOverlay = (layer === engine.activeLayer)
@@ -1984,13 +2011,8 @@ export class GPURenderer {
       // Render Floating Selection immediately above activeLayer when drawing straight to screen
       if (!captureFloatingCache && layer === engine.activeLayer && hasFloatingSel) {
         renderFloatingLayer();
-        if (!this.selectionGpu) {
-          gl.useProgram(this.quadProgram);
-          gl.bindVertexArray(this.vao);
-        } else {
-          gl.useProgram(this.quadProgram);
-          gl.bindVertexArray(this.vao);
-        }
+        gl.useProgram(this.quadProgram);
+        gl.bindVertexArray(this.vao);
       }
     }
 

@@ -1609,10 +1609,12 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
     padding-right: 64px; /* Space for controls */
     background-color: white;
     color: black;
-    cursor: pointer;
+    cursor: grab;
     font-weight: 900;
     text-transform: uppercase;
     text-align: left;
+    user-select: none;
+    touch-action: none !important;
 }
 
 .layer-btn:hover {
@@ -1621,6 +1623,40 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
 
 .layer-item.active-layer .layer-btn:hover {
     background-color: #333;
+}
+
+body.is-layer-dragging,
+body.is-layer-dragging #layer-stack .layer-btn {
+    cursor: grabbing !important;
+}
+
+.layer-item.layer-dragging {
+    opacity: 0.45;
+}
+
+.layer-item.layer-dragging .layer-btn {
+    border-style: dashed;
+}
+
+.layer-item.layer-drop-before::before,
+.layer-item.layer-drop-after::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: #000000;
+    box-shadow: 0 0 0 1px #facc15;
+    z-index: 6;
+    pointer-events: none;
+}
+
+.layer-item.layer-drop-before::before {
+    top: -4px;
+}
+
+.layer-item.layer-drop-after::after {
+    bottom: -4px;
 }
 
 .layer-controls {
@@ -3614,6 +3650,10 @@ textarea::-moz-selection,
     box-sizing: border-box;
     width: 100%;
     margin-top: -1px;
+}
+
+.layer-version-strip.lv-drag-hidden {
+    display: none !important;
 }
 
 .lv-cell {

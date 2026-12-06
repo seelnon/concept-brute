@@ -901,30 +901,9 @@ export class TimelapseRecorder {
       outCtx.fillStyle = this.engine.canvasBg || '#ffffff';
       outCtx.fillRect(0, 0, outW, outH);
 
-      // Render references if visible
-      if (this.engine.layerSettings[0] && this.engine.layerSettings[0].visible && this.engine.referenceImages.length > 0) {
-        outCtx.save();
-        outCtx.scale(scaleX, scaleY);
-        outCtx.translate(-cropX, -cropY);
-        for (let rIdx = 0; rIdx < this.engine.referenceImages.length; rIdx++) {
-          const ref = this.engine.referenceImages[rIdx];
-          if (!ref || !ref.img) continue;
-          outCtx.save();
-          outCtx.translate(ref.x, ref.y);
-          outCtx.rotate(ref.rotation);
-          outCtx.scale(ref.scale, ref.scale);
-          if (ref.mirrorX) outCtx.scale(-1, 1);
-          if (ref.mirrorY) outCtx.scale(1, -1);
-          outCtx.globalAlpha = ref.opacity;
-          outCtx.drawImage(ref.img, -ref.img.width / 2, -ref.img.height / 2);
-          outCtx.restore();
-        }
-        outCtx.restore();
-      }
-
-      // Render non-empty visible chunks directly at output scale with shared integer seams
       const isStatic = this.engine.isStatic;
       const chunkSize = this.engine.chunkSize;
+      const visibleRecChunks = [];
       this.engine.chunks.forEach(chunk => {
         const lx = Math.round(isStatic ? -this.engine.staticWidth / 2 : chunk.cx * chunkSize);
         const ly = Math.round(isStatic ? -this.engine.staticHeight / 2 : chunk.cy * chunkSize);
@@ -937,16 +916,47 @@ export class TimelapseRecorder {
           const destY = Math.round((ly - cropY) * scaleY);
           const destW = Math.round((lx + chunkW - cropX) * scaleX) - destX;
           const destH = Math.round((ly + chunkH - cropY) * scaleY) - destY;
+          visibleRecChunks.push({ chunk, destX, destY, destW, destH });
+        }
+      });
 
-          for (let i = 1; i < LAYERS_COUNT; i++) {
-            if (this.engine.layerSettings[i] && !this.engine.layerSettings[i].visible) continue;
+      const recOrder = this.engine.getLayerOrder
+        ? this.engine.getLayerOrder()
+        : Array.from({ length: LAYERS_COUNT }, (_, i) => i);
+
+      for (let oi = 0; oi < recOrder.length; oi++) {
+        const i = recOrder[oi];
+        if (this.engine.layerSettings[i] && !this.engine.layerSettings[i].visible) continue;
+        if (i === 0) {
+          if (this.engine.referenceImages.length > 0) {
+            outCtx.save();
+            outCtx.scale(scaleX, scaleY);
+            outCtx.translate(-cropX, -cropY);
+            for (let rIdx = 0; rIdx < this.engine.referenceImages.length; rIdx++) {
+              const ref = this.engine.referenceImages[rIdx];
+              if (!ref || !ref.img) continue;
+              outCtx.save();
+              outCtx.translate(ref.x, ref.y);
+              outCtx.rotate(ref.rotation);
+              outCtx.scale(ref.scale, ref.scale);
+              if (ref.mirrorX) outCtx.scale(-1, 1);
+              if (ref.mirrorY) outCtx.scale(1, -1);
+              outCtx.globalAlpha = ref.opacity;
+              outCtx.drawImage(ref.img, -ref.img.width / 2, -ref.img.height / 2);
+              outCtx.restore();
+            }
+            outCtx.restore();
+          }
+        } else {
+          for (let ci = 0; ci < visibleRecChunks.length; ci++) {
+            const { chunk, destX, destY, destW, destH } = visibleRecChunks[ci];
             if (chunk.isEmpty && chunk.isEmpty[i]) continue;
             const layerCanvas = chunk.canvases[i];
             if (!layerCanvas || layerCanvas.width === 0 || layerCanvas.height === 0) continue;
             outCtx.drawImage(layerCanvas, destX, destY, destW, destH);
           }
         }
-      });
+      }
 
       // Buffer lightweight scaled canvas snapshot in RAM (~0.3ms, zero JPEG/IndexedDB work mid-hatching)
       const snapCanvas = document.createElement('canvas');

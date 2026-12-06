@@ -1509,81 +1509,9 @@ export function setupUI(app) {
     app._renderPalette();
 
     // Layers
-    const layerStack = document.getElementById('layer-stack');
-    layerStack.innerHTML = '';
-    // Reverse UI display: Index 3 at top, Index 0 at bottom
-    // Index 0 is IMG REF, Indices 1-3 are PAINT LAYERS
-    for (let i = LAYERS_COUNT - 1; i >= 0; i--) {
-      const container = document.createElement('div');
-      container.className = 'layer-item';
-      if (i === app.engine.activeLayer) container.classList.add('active-layer');
-
-      // Slim vertical line trigger on the LEFT of Paint layers (1..3) for Perceptual Color Correction
-      if (i > 0) {
-        const ccBtn = document.createElement('button');
-        ccBtn.type = 'button';
-        ccBtn.className = 'layer-color-btn';
-        ccBtn.id = `layer-color-btn-${i}`;
-        ccBtn.title = `Color Correction & Curves (Paint ${i})`;
-        ccBtn.setAttribute('aria-label', `Color Correction Paint ${i}`);
-        ccBtn.onclick = (e) => {
-            e.stopPropagation();
-            app.openLayerColorCorrection?.(i);
-        };
-        container.appendChild(ccBtn);
-      }
-
-      const btn = document.createElement('button');
-      btn.className = 'layer-btn';
-      btn.id = `layer-btn-${i}`;
-      btn.innerHTML = i === 0 ? 'IMG REF' : `PAINT ${i}`;
-      btn.onclick = () => app.setLayer(i);
-      container.appendChild(btn);
-
-      // Controls container
-      const controls = document.createElement('div');
-      controls.className = 'layer-controls';
-
-      // Alpha Lock toggle for paint layers
-      if (i > 0) {
-        const lockBtn = document.createElement('button');
-        lockBtn.className = 'layer-lock-btn';
-        lockBtn.title = 'Alpha Lock';
-        lockBtn.innerHTML = 'A';
-        if (app.engine.layerSettings[i].alphaLock) lockBtn.classList.add('lock-active');
-        lockBtn.onclick = (e) => {
-            e.stopPropagation();
-            app.engine.layerSettings[i].alphaLock = !app.engine.layerSettings[i].alphaLock;
-            lockBtn.classList.toggle('lock-active');
-        };
-        controls.appendChild(lockBtn);
-      }
-
-      // Visibility Toggle for ALL layers
-      const visBtn = document.createElement('button');
-      visBtn.className = 'layer-vis-btn';
-      visBtn.title = 'Toggle Visibility';
-      
-      const eyeIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7"/><circle cx="12" cy="12" r="3"/></svg>`;
-      const eyeOffIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
-      
-      visBtn.innerHTML = app.engine.layerSettings[i].visible ? eyeIcon : eyeOffIcon;
-      if (!app.engine.layerSettings[i].visible) visBtn.classList.add('vis-hidden');
-      
-      visBtn.onclick = (e) => {
-          e.stopPropagation();
-          const newVis = !app.engine.layerSettings[i].visible;
-          app.engine.setLayerVisibility(i, newVis);
-          visBtn.innerHTML = newVis ? eyeIcon : eyeOffIcon;
-          visBtn.classList.toggle('vis-hidden', !newVis);
-      };
-      controls.appendChild(visBtn);
-
-      container.appendChild(controls);
-      layerStack.appendChild(container);
-    }
+    app._renderLayerStack = () => renderLayerStack(app);
     app.engine.activeLayer = 2; // Default to second paint layer as requested
-    app.layerVersions?.ensureQuickStripMounted?.();
+    renderLayerStack(app);
 
     const sizeSlider = document.getElementById('brush-size');
     const sizeVal = document.getElementById('size-val');
@@ -2935,3 +2863,225 @@ export function setupUI(app) {
         };
     }
 }
+
+function renderLayerStack(app) {
+    const layerStack = document.getElementById('layer-stack');
+    if (!layerStack || !app?.engine) return;
+
+    const strip = app.layerVersions?.stripEl;
+    if (strip && strip.parentNode === layerStack) {
+        layerStack.removeChild(strip);
+    }
+
+    layerStack.innerHTML = '';
+    const order = app.engine.getLayerOrder
+        ? app.engine.getLayerOrder()
+        : Array.from({ length: LAYERS_COUNT }, (_, idx) => idx);
+
+    const eyeIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7"/><circle cx="12" cy="12" r="3"/></svg>`;
+    const eyeOffIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+
+    // Display top-to-bottom (reverse of bottom-to-top compositing order)
+    for (let oi = order.length - 1; oi >= 0; oi--) {
+        const i = order[oi];
+        const container = document.createElement('div');
+        container.className = 'layer-item';
+        container.dataset.layerIndex = String(i);
+        if (i === app.engine.activeLayer) container.classList.add('active-layer');
+
+        // Slim vertical line trigger on the LEFT of Paint layers (1..3) for Perceptual Color Correction
+        if (i > 0) {
+            const ccBtn = document.createElement('button');
+            ccBtn.type = 'button';
+            ccBtn.className = 'layer-color-btn';
+            if (app.layerColorController?.isOpen && app.layerColorController.targetLayer === i) {
+                ccBtn.classList.add('active');
+            }
+            ccBtn.id = `layer-color-btn-${i}`;
+            ccBtn.title = `Color Correction & Curves (Paint ${i})`;
+            ccBtn.setAttribute('aria-label', `Color Correction Paint ${i}`);
+            ccBtn.onclick = (e) => {
+                e.stopPropagation();
+                app.openLayerColorCorrection?.(i);
+            };
+            container.appendChild(ccBtn);
+        }
+
+        const btn = document.createElement('button');
+        btn.className = 'layer-btn';
+        btn.id = `layer-btn-${i}`;
+        btn.innerHTML = i === 0 ? 'IMG REF' : `PAINT ${i}`;
+        btn.onclick = () => {
+            if (layerStack._suppressClickUntil && performance.now() < layerStack._suppressClickUntil) {
+                return;
+            }
+            app.setLayer(i);
+        };
+        container.appendChild(btn);
+
+        // Controls container
+        const controls = document.createElement('div');
+        controls.className = 'layer-controls';
+
+        // Alpha Lock toggle for paint layers
+        if (i > 0) {
+            const lockBtn = document.createElement('button');
+            lockBtn.className = 'layer-lock-btn';
+            lockBtn.title = 'Alpha Lock';
+            lockBtn.innerHTML = 'A';
+            if (app.engine.layerSettings[i]?.alphaLock) lockBtn.classList.add('lock-active');
+            lockBtn.onclick = (e) => {
+                e.stopPropagation();
+                if (!app.engine.layerSettings[i]) return;
+                app.engine.layerSettings[i].alphaLock = !app.engine.layerSettings[i].alphaLock;
+                lockBtn.classList.toggle('lock-active');
+            };
+            controls.appendChild(lockBtn);
+        }
+
+        // Visibility Toggle for ALL layers
+        const visBtn = document.createElement('button');
+        visBtn.className = 'layer-vis-btn';
+        visBtn.title = 'Toggle Visibility';
+
+        const isVisible = app.engine.layerSettings[i] ? app.engine.layerSettings[i].visible : true;
+        visBtn.innerHTML = isVisible ? eyeIcon : eyeOffIcon;
+        if (!isVisible) visBtn.classList.add('vis-hidden');
+
+        visBtn.onclick = (e) => {
+            e.stopPropagation();
+            if (!app.engine.layerSettings[i]) return;
+            const newVis = !app.engine.layerSettings[i].visible;
+            app.engine.setLayerVisibility(i, newVis);
+            visBtn.innerHTML = newVis ? eyeIcon : eyeOffIcon;
+            visBtn.classList.toggle('vis-hidden', !newVis);
+        };
+        controls.appendChild(visBtn);
+
+        container.appendChild(controls);
+        layerStack.appendChild(container);
+    }
+
+    bindLayerStackDrag(app, layerStack);
+    app.layerVersions?.ensureQuickStripMounted?.();
+}
+
+function bindLayerStackDrag(app, layerStack) {
+    if (!layerStack || layerStack._dragBound) return;
+    layerStack._dragBound = true;
+
+    layerStack.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const target = e.target instanceof Element ? e.target : null;
+        if (!target) return;
+        if (target.closest('.layer-color-btn, .layer-lock-btn, .layer-vis-btn, #layer-version-strip')) return;
+
+        const row = target.closest('.layer-item');
+        if (!row || row.parentNode !== layerStack) return;
+
+        const state = {
+            pointerId: e.pointerId,
+            row,
+            startX: e.clientX,
+            startY: e.clientY,
+            active: false,
+            items: [],
+            dragUiIndex: -1,
+            insertPos: -1
+        };
+
+        const cleanupVisuals = () => {
+            document.body.classList.remove('is-layer-dragging');
+            layerStack.querySelectorAll('.layer-item').forEach((el) => {
+                el.classList.remove('layer-dragging', 'layer-drop-before', 'layer-drop-after');
+            });
+            const strip = document.getElementById('layer-version-strip');
+            if (strip) strip.classList.remove('lv-drag-hidden');
+        };
+
+        const onMove = (ev) => {
+            if (ev.pointerId !== state.pointerId) return;
+            if (!state.active) {
+                const dist = Math.hypot(ev.clientX - state.startX, ev.clientY - state.startY);
+                if (dist < 5) return;
+                state.active = true;
+                document.body.classList.add('is-layer-dragging');
+                state.row.classList.add('layer-dragging');
+                const strip = document.getElementById('layer-version-strip');
+                if (strip) strip.classList.add('lv-drag-hidden');
+
+                const rowEls = Array.from(layerStack.querySelectorAll('.layer-item'));
+                state.items = rowEls.map((el) => {
+                    const rect = el.getBoundingClientRect();
+                    return {
+                        el,
+                        layerIdx: parseInt(el.dataset.layerIndex, 10),
+                        midY: rect.top + rect.height * 0.5
+                    };
+                });
+                state.dragUiIndex = rowEls.indexOf(state.row);
+            }
+
+            ev.preventDefault();
+            let insertPos = state.items.length;
+            for (let k = 0; k < state.items.length; k++) {
+                if (ev.clientY < state.items[k].midY) {
+                    insertPos = k;
+                    break;
+                }
+            }
+            state.insertPos = insertPos;
+
+            for (let k = 0; k < state.items.length; k++) {
+                state.items[k].el.classList.remove('layer-drop-before', 'layer-drop-after');
+            }
+            if (insertPos !== state.dragUiIndex && insertPos !== state.dragUiIndex + 1) {
+                if (insertPos < state.items.length) {
+                    state.items[insertPos].el.classList.add('layer-drop-before');
+                } else if (state.items.length > 0) {
+                    state.items[state.items.length - 1].el.classList.add('layer-drop-after');
+                }
+            }
+        };
+
+        const finish = (ev, cancelled) => {
+            if (ev && ev.pointerId !== undefined && ev.pointerId !== state.pointerId) return;
+            window.removeEventListener('pointermove', onMove, true);
+            window.removeEventListener('pointerup', onUp, true);
+            window.removeEventListener('pointercancel', onCancel, true);
+            window.removeEventListener('blur', onBlur);
+
+            cleanupVisuals();
+
+            if (state.active) {
+                layerStack._suppressClickUntil = performance.now() + 140;
+                if (
+                    !cancelled &&
+                    state.dragUiIndex >= 0 &&
+                    state.insertPos >= 0 &&
+                    state.insertPos !== state.dragUiIndex &&
+                    state.insertPos !== state.dragUiIndex + 1
+                ) {
+                    const uiOrder = state.items.map((it) => it.layerIdx);
+                    const [moved] = uiOrder.splice(state.dragUiIndex, 1);
+                    const targetIdx = state.insertPos > state.dragUiIndex
+                        ? state.insertPos - 1
+                        : state.insertPos;
+                    uiOrder.splice(targetIdx, 0, moved);
+                    const newBottomToTop = uiOrder.slice().reverse();
+                    app.setLayerOrder?.(newBottomToTop);
+                }
+            }
+        };
+
+        const onUp = (ev) => finish(ev, false);
+        const onCancel = (ev) => finish(ev, true);
+        const onBlur = () => finish(null, true);
+
+        window.addEventListener('pointermove', onMove, true);
+        window.addEventListener('pointerup', onUp, true);
+        window.addEventListener('pointercancel', onCancel, true);
+        window.addEventListener('blur', onBlur);
+    });
+}
+

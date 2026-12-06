@@ -149,6 +149,8 @@ export class Engine {
         alphaLock: false,
         visible: true
     }));
+    this.layerOrder = Array.from({ length: LAYERS_COUNT }, (_, i) => i);
+    this.layerOrderDirty = false;
     
     this.activeSelectionPath = null;
     this.clipboard = null;
@@ -755,9 +757,76 @@ export class Engine {
       this._cancelSelectionViz();
       this._drawSelectionViz();
       this.activeLayer = 2; // Default to layer 2
+      this.layerOrderDirty = false;
       if (this.gpuRenderer) {
           this.gpuRenderer.requestRender();
       }
+  }
+
+  normalizeLayerOrder(order) {
+    const fallback = Array.from({ length: LAYERS_COUNT }, (_, i) => i);
+    if (!Array.isArray(order) || order.length !== LAYERS_COUNT) return fallback;
+    const seen = new Set();
+    const clean = [];
+    for (let i = 0; i < order.length; i++) {
+      const n = Number(order[i]);
+      if (!Number.isInteger(n) || n < 0 || n >= LAYERS_COUNT || seen.has(n)) {
+        return fallback;
+      }
+      seen.add(n);
+      clean.push(n);
+    }
+    return clean;
+  }
+
+  getLayerOrder() {
+    if (!Array.isArray(this.layerOrder) || this.layerOrder.length !== LAYERS_COUNT) {
+      this.layerOrder = Array.from({ length: LAYERS_COUNT }, (_, i) => i);
+    }
+    return this.layerOrder;
+  }
+
+  setLayerOrder(newOrder, options = {}) {
+    const normalized = this.normalizeLayerOrder(newOrder);
+    const prev = this.getLayerOrder();
+    const changed = normalized.some((v, idx) => v !== prev[idx]);
+    this.layerOrder = normalized;
+
+    if (options.markDirty && changed) {
+      this.layerOrderDirty = true;
+    } else if (options.markDirty === false) {
+      this.layerOrderDirty = false;
+    }
+
+    const useGPU = !!(this.gpuRenderer && this.gpuRenderer.supported);
+    if (!useGPU) {
+      this.chunks.forEach(chunk => {
+        if (!chunk.element || !chunk.canvases) return;
+        for (let oi = 0; oi < normalized.length; oi++) {
+          const l = normalized[oi];
+          const canv = chunk.canvases[l];
+          if (canv) chunk.element.appendChild(canv);
+        }
+        if (chunk.strokeCanvas && chunk.strokeCanvas.parentNode === chunk.element) {
+          this._positionStrokeCanvasInDomChunk(chunk);
+        }
+      });
+      if (this.refLayer && this.boardContainer && this.canvasWrapper) {
+        const refIdx = normalized.indexOf(0);
+        const firstPaintIdx = normalized.findIndex(l => l > 0);
+        if (firstPaintIdx !== -1 && refIdx > firstPaintIdx) {
+          this.canvasWrapper.appendChild(this.refLayer);
+        } else {
+          this.canvasWrapper.insertBefore(this.refLayer, this.boardContainer);
+        }
+      }
+    }
+
+    this.gpuRenderer?.invalidateFloatingBgCache?.();
+    if (!options.skipRefresh) {
+      this.refresh();
+    }
+    return changed;
   }
 
   captureArea(screenX, screenY, size = 128) {
@@ -776,6 +845,7 @@ export class Engine {
       h: size / this.zoom
     };
     
+    const layerOrder = this.getLayerOrder();
     this.chunks.forEach(chunk => {
         const chunkX = this.isStatic ? -this.staticWidth / 2 : chunk.cx * this.chunkSize;
         const chunkY = this.isStatic ? -this.staticHeight / 2 : chunk.cy * this.chunkSize;
@@ -785,9 +855,9 @@ export class Engine {
         if (chunkX < rect.x + rect.w && chunkX + chunkW > rect.x &&
             chunkY < rect.y + rect.h && chunkY + chunkH > rect.y) {
             
-            for (let i = 1; i < LAYERS_COUNT; i++) {
-                const srcX = Math.max(0, rect.x - chunkX);
-                const srcY = Math.max(0, rect.y - chunkY);
+            for (let oi = 0; oi < layerOrder.length; oi++) {
+                const i = layerOrder[oi];
+                if (i <= 0) continue;
                 const overlapX = Math.max(chunkX, rect.x);
                 const overlapY = Math.max(chunkY, rect.y);
                 const overlapW = Math.min(chunkX + chunkW, rect.x + rect.w) - overlapX;
@@ -1840,7 +1910,6 @@ export class Engine {
         if (this.layerSettings[i]) {
             canv.style.display = this.layerSettings[i].visible ? 'block' : 'none';
         }
-        chunk.element.appendChild(canv);
       }
       
       chunk.canvases.push(canv);
@@ -1849,6 +1918,14 @@ export class Engine {
           ctx.scale(scale, scale);
       }
       chunk.ctxs.push(ctx);
+    }
+
+    if (!useGPU) {
+      const order = this.getLayerOrder();
+      for (let oi = 0; oi < order.length; oi++) {
+        const canv = chunk.canvases[order[oi]];
+        if (canv) chunk.element.appendChild(canv);
+      }
     }
 
     chunk.strokeCanvas = null;
@@ -1920,9 +1997,23 @@ export class Engine {
         return;
     }
 
-    // Always position strokeCanvas immediately above the active layer's canvas inside chunk.element.
-    // This ensures during the active painting stroke, any higher layers are drawn on top.
-    const nextCanvas = chunk.canvases[this.activeLayer + 1];
+    this._positionStrokeCanvasInDomChunk(chunk);
+  }
+
+  _positionStrokeCanvasInDomChunk(chunk) {
+    if (!chunk || !chunk.element || !chunk.strokeCanvas) return;
+    const order = this.getLayerOrder();
+    const activeIdx = order.indexOf(this.activeLayer);
+    let nextCanvas = null;
+    if (activeIdx >= 0) {
+      for (let oi = activeIdx + 1; oi < order.length; oi++) {
+        const cand = chunk.canvases[order[oi]];
+        if (cand && cand.parentNode === chunk.element) {
+          nextCanvas = cand;
+          break;
+        }
+      }
+    }
     if (nextCanvas) {
         if (chunk.strokeCanvas.nextSibling !== nextCanvas) {
             chunk.element.insertBefore(chunk.strokeCanvas, nextCanvas);
@@ -1966,7 +2057,9 @@ export class Engine {
         if (!chunk.element) {
             chunk.element = document.createElement('div');
             chunk.element.className = 'absolute pointer-events-none';
-            for (let i = 0; i < LAYERS_COUNT; i++) {
+            const order = this.getLayerOrder();
+            for (let oi = 0; oi < order.length; oi++) {
+                const i = order[oi];
                 const canv = chunk.canvases && chunk.canvases[i];
                 if (!canv) continue;
                 canv.className = 'absolute inset-0';
@@ -2962,40 +3055,11 @@ export class Engine {
     pctx.fillStyle = this.canvasBg || '#ffffff';
     pctx.fillRect(0, 0, 1, 1);
 
-    // 2. Draw reference images (bottom to top) - only if reference layer is visible
-    const refVisible = this.layerSettings[0] ? this.layerSettings[0].visible : true;
-    if (refVisible) {
-        for (let i = 0; i < this.referenceImages.length; i++) {
-            const ref = this.referenceImages[i];
-            const dx = wx - ref.x;
-            const dy = wy - ref.y;
-            const cos = Math.cos(-ref.rotation);
-            const sin = Math.sin(-ref.rotation);
-            let lx = dx * cos - dy * sin;
-            let ly = dx * sin + dy * cos;
-            lx /= ref.scale;
-            ly /= ref.scale;
-            if (ref.mirrorX) lx = -lx;
-            if (ref.mirrorY) ly = -ly;
-
-            const imgX = lx + ref.img.width / 2;
-            const imgY = ly + ref.img.height / 2;
-
-            if (imgX >= 0 && imgX < ref.img.width && imgY >= 0 && imgY < ref.img.height) {
-                pctx.save();
-                pctx.globalAlpha = ref.opacity;
-                // Draw 1x1 to scratch to get pixel
-                pctx.drawImage(ref.img, Math.floor(imgX), Math.floor(imgY), 1, 1, 0, 0, 1, 1);
-                pctx.restore();
-            }
-        }
-    }
-    
-    // 3. Draw paint layers (bottom to top) - only if paint layers are visible
+    // 2 & 3. Draw layers in bottom-to-top layerOrder
     const cx = this.isStatic ? 0 : Math.floor(wx / this.chunkSize);
     const cy = this.isStatic ? 0 : Math.floor(wy / this.chunkSize);
     const chunk = this.chunks.get(`${cx},${cy}`);
-
+    let chunkPick = null;
     if (chunk) {
         const chunkLX = this.isStatic ? -this.staticWidth / 2 : cx * this.chunkSize;
         const chunkLY = this.isStatic ? -this.staticHeight / 2 : cy * this.chunkSize;
@@ -3003,14 +3067,47 @@ export class Engine {
         const ly = Math.floor(wy - chunkLY);
         if (lx >= 0 && lx < chunk.width && ly >= 0 && ly < chunk.height) {
             const scale = this.isStatic ? this.dpiScale : 1;
-            const sx = lx * scale;
-            const sy = ly * scale;
-            for (let i = 1; i < LAYERS_COUNT; i++) {
-                if (this.layerSettings[i] && !this.layerSettings[i].visible) {
-                    continue;
+            chunkPick = {
+                sx: lx * scale,
+                sy: ly * scale,
+                sw: Math.max(1, Math.round(scale)),
+                sh: Math.max(1, Math.round(scale))
+            };
+        }
+    }
+
+    const layerOrder = this.getLayerOrder();
+    for (let oi = 0; oi < layerOrder.length; oi++) {
+        const layer = layerOrder[oi];
+        if (this.layerSettings[layer] && !this.layerSettings[layer].visible) {
+            continue;
+        }
+        if (layer === 0) {
+            for (let i = 0; i < this.referenceImages.length; i++) {
+                const ref = this.referenceImages[i];
+                const dx = wx - ref.x;
+                const dy = wy - ref.y;
+                const cos = Math.cos(-ref.rotation);
+                const sin = Math.sin(-ref.rotation);
+                let lx = dx * cos - dy * sin;
+                let ly = dx * sin + dy * cos;
+                lx /= ref.scale;
+                ly /= ref.scale;
+                if (ref.mirrorX) lx = -lx;
+                if (ref.mirrorY) ly = -ly;
+
+                const imgX = lx + ref.img.width / 2;
+                const imgY = ly + ref.img.height / 2;
+
+                if (imgX >= 0 && imgX < ref.img.width && imgY >= 0 && imgY < ref.img.height) {
+                    pctx.save();
+                    pctx.globalAlpha = ref.opacity;
+                    pctx.drawImage(ref.img, Math.floor(imgX), Math.floor(imgY), 1, 1, 0, 0, 1, 1);
+                    pctx.restore();
                 }
-                pctx.drawImage(chunk.canvases[i], Math.floor(sx), Math.floor(sy), Math.max(1, Math.round(scale)), Math.max(1, Math.round(scale)), 0, 0, 1, 1);
             }
+        } else if (chunk && chunkPick) {
+            pctx.drawImage(chunk.canvases[layer], Math.floor(chunkPick.sx), Math.floor(chunkPick.sy), chunkPick.sw, chunkPick.sh, 0, 0, 1, 1);
         }
     }
 

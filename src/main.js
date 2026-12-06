@@ -1751,7 +1751,8 @@ class App {
             'showGrid',
             'brushSettings',
             'brushSpacing',
-            'lastColor'
+            'lastColor',
+            'layerOrder'
         ];
 
         const uiStateBatch = await this.storage.loadUiStateBatch([
@@ -2006,6 +2007,14 @@ class App {
             }
             if (this.syncSurfaceUI) this.syncSurfaceUI();
         }
+
+        const savedLayerOrder = (!options.isNewProject && Array.isArray(settings['layerOrder']))
+            ? settings['layerOrder']
+            : null;
+        if (this.engine?.setLayerOrder) {
+            this.engine.setLayerOrder(savedLayerOrder, { markDirty: false, skipRefresh: true });
+        }
+        this._renderLayerStack?.();
 
         // Refresh grid textures & application styles based on settings loaded
         this.engine.setupBoard();
@@ -4328,9 +4337,6 @@ class App {
     if (prevLayer !== index && this.engine?.flushPendingGpuCommits) {
         this.engine.flushPendingGpuCommits();
     }
-    if (prevLayer > 0 && prevLayer !== index) {
-        this.layerVersions?.syncIfDirty?.(prevLayer);
-    }
     this.engine.activeLayer = index;
 
     // Deselect reference when switching to paint layer
@@ -4374,6 +4380,16 @@ class App {
     }
 
     this.layerVersions?.ensureQuickStripMounted?.();
+  }
+
+  setLayerOrder(newOrder) {
+    if (!this.engine?.setLayerOrder) return;
+    const changed = this.engine.setLayerOrder(newOrder, { markDirty: true });
+    this._renderLayerStack?.();
+    if (changed) {
+      this._status('LAYER ORDER');
+      if (this.autosaveEnabled) this._triggerAutoSave();
+    }
   }
 
   async load(targetProjectId = null) {

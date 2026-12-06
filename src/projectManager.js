@@ -882,7 +882,9 @@ export async function switchProject(app, id, options = {}) {
         if (outgoingId && outgoingId !== id) {
             const hasDirtyChunks = app.engine && app.engine.dirtyChunks && app.engine.dirtyChunks.size > 0;
             const hasDirtyRefs = !!(app.engine && app.engine.refsDirty);
-            const isDirty = hasDirtyChunks || hasDirtyRefs;
+            const hasDirtyLayerOrder = !!(app.engine && app.engine.layerOrderDirty);
+            const hasDirtyLayerVersions = !!(app.layerVersions && app.layerVersions._dirtyPersist);
+            const isDirty = hasDirtyChunks || hasDirtyRefs || hasDirtyLayerOrder || hasDirtyLayerVersions;
             const currentProj = app.projects ? app.projects.find(p => p.id === outgoingId) : null;
             const outgoingReady = app._projectLoadedCompletely !== false;
             const existingThumb = (app._projectThumbsCache && app._projectThumbsCache.get(outgoingId)) || currentProj?.thumbnail;
@@ -1456,7 +1458,8 @@ export async function saveProject(app, force = false, targetProjectId = null) {
     const hasPendingTimelapse = !!(app.recorder && typeof app.recorder.hasPendingSave === 'function' && app.recorder.hasPendingSave());
     const sumiHasCpuDirty = !!(sumi && sumi.active && ((sumi.hasCpuDirtyTiles && sumi.hasCpuDirtyTiles()) || (sumi.hasPendingSyncs && sumi.hasPendingSyncs())));
     const sumiHasDirtyPores = !!(!app.storage.isFallback && sumi && sumi.hasDirtyPassiveForProject && sumi.hasDirtyPassiveForProject(projId, engine));
-    const preDirty = (engine.dirtyChunks && engine.dirtyChunks.size > 0) || engine.refsDirty || hasPendingTimelapse || sumiHasCpuDirty || sumiHasDirtyPores;
+    const hasDirtyLayerVersions = !!(app.layerVersions && (app.layerVersions._dirtyPersist || app.layerVersions._dirtyActiveLayers?.size > 0));
+    const preDirty = (engine.dirtyChunks && engine.dirtyChunks.size > 0) || engine.refsDirty || engine.layerOrderDirty || hasDirtyLayerVersions || hasPendingTimelapse || sumiHasCpuDirty || sumiHasDirtyPores;
     if (!preDirty && !force) {
         app._status('SAVED');
         app._showSaved();
@@ -1534,7 +1537,8 @@ export async function saveProject(app, force = false, targetProjectId = null) {
         }
 
         const sumiPoresDirtyNow = !!(!app.storage.isFallback && sumi && sumi.hasDirtyPassiveForProject && sumi.hasDirtyPassiveForProject(projId, engine));
-        const isDirty = (engine.dirtyChunks && engine.dirtyChunks.size > 0) || engine.refsDirty || hasPendingTimelapse || sumiPoresDirtyNow;
+        const hasDirtyLayerVersionsNow = !!(app.layerVersions && (app.layerVersions._dirtyPersist || app.layerVersions._dirtyActiveLayers?.size > 0));
+        const isDirty = (engine.dirtyChunks && engine.dirtyChunks.size > 0) || engine.refsDirty || engine.layerOrderDirty || hasDirtyLayerVersionsNow || hasPendingTimelapse || sumiPoresDirtyNow;
         if (!isDirty && !force) {
             app._status('SAVED');
             app._showSaved();
@@ -1595,6 +1599,11 @@ export async function saveProject(app, force = false, targetProjectId = null) {
             }));
             await app.storage.saveSetting('referenceImages', refData, projId);
             engine.refsDirty = false;
+        }
+        if (engine.layerOrderDirty) {
+            const order = engine.getLayerOrder ? engine.getLayerOrder() : (engine.layerOrder || [0, 1, 2, 3]);
+            await app.storage.saveSetting('layerOrder', order, projId);
+            engine.layerOrderDirty = false;
         }
         if (app.layerVersions && (app.layerVersions._dirtyPersist || app.layerVersions._dirtyActiveLayers?.size > 0)) {
             await app.layerVersions.saveToStorage(projId);
@@ -1893,10 +1902,15 @@ export async function generateThumbnail(app, options = {}) {
         }
     }
     
+    const layerOrder = app.engine.getLayerOrder
+        ? app.engine.getLayerOrder()
+        : Array.from({ length: LAYERS_COUNT }, (_, i) => i);
     app.engine.chunks.forEach(chunk => {
         const lx = app.engine.isStatic ? -app.engine.staticWidth / 2 : chunk.cx * app.engine.chunkSize;
         const ly = app.engine.isStatic ? -app.engine.staticHeight / 2 : chunk.cy * app.engine.chunkSize;
-        for (let i = 1; i < LAYERS_COUNT; i++) {
+        for (let oi = 0; oi < layerOrder.length; oi++) {
+            const i = layerOrder[oi];
+            if (i <= 0) continue;
             if (chunk.isEmpty && chunk.isEmpty[i]) continue;
             const layerCanvas = chunk.canvases ? chunk.canvases[i] : null;
             if (!layerCanvas || layerCanvas.width <= 0 || layerCanvas.height <= 0) continue;
@@ -2002,42 +2016,51 @@ export async function performExport(app) {
         }
     }
     
-    // Only draw reference images if layer index 0 (IMG REF) is visible
-    if (app.engine.layerSettings[0] && app.engine.layerSettings[0].visible) {
-        tempCtx.save();
-        tempCtx.translate(-xStart, -yStart);
-        app.engine.referenceImages.forEach(ref => {
-            tempCtx.save();
-            tempCtx.translate(ref.x, ref.y);
-            tempCtx.rotate(ref.rotation);
-            tempCtx.scale(ref.scale, ref.scale);
-            if (ref.mirrorX) tempCtx.scale(-1, 1);
-            if (ref.mirrorY) tempCtx.scale(1, -1);
-            tempCtx.globalAlpha = ref.opacity;
-            tempCtx.drawImage(ref.img, -ref.img.width/2, -ref.img.height/2);
-            tempCtx.restore();
-        });
-        tempCtx.restore();
-    }
-    
+    // Composite reference images (0) and paint layers (1..3) in bottom-to-top layerOrder
+    const exportOrder = app.engine.getLayerOrder
+        ? app.engine.getLayerOrder()
+        : Array.from({ length: LAYERS_COUNT }, (_, i) => i);
+    const overlappingChunks = [];
     app.engine.chunks.forEach(chunk => {
         const lx = app.engine.isStatic ? -app.engine.staticWidth / 2 : chunk.cx * app.engine.chunkSize;
         const ly = app.engine.isStatic ? -app.engine.staticHeight / 2 : chunk.cy * app.engine.chunkSize;
         const chunkW = app.engine.isStatic ? app.engine.staticWidth : app.engine.chunkSize;
         const chunkH = app.engine.isStatic ? app.engine.staticHeight : app.engine.chunkSize;
-        
-        if (lx < xEnd && lx + chunkW > xStart &&
-            ly < yEnd && ly + chunkH > yStart) {
-            
-            for (let i = 1; i < LAYERS_COUNT; i++) {
-                // Skip invisible layers
-                if (app.engine.layerSettings[i] && !app.engine.layerSettings[i].visible) {
-                    continue;
-                }
-                tempCtx.drawImage(chunk.canvases[i], lx - xStart, ly - yStart, chunkW, chunkH);
-            }
+        if (lx < xEnd && lx + chunkW > xStart && ly < yEnd && ly + chunkH > yStart) {
+            overlappingChunks.push({ chunk, lx, ly, chunkW, chunkH });
         }
     });
+
+    for (let oi = 0; oi < exportOrder.length; oi++) {
+        const i = exportOrder[oi];
+        if (app.engine.layerSettings[i] && !app.engine.layerSettings[i].visible) {
+            continue;
+        }
+        if (i === 0) {
+            tempCtx.save();
+            tempCtx.translate(-xStart, -yStart);
+            app.engine.referenceImages.forEach(ref => {
+                tempCtx.save();
+                tempCtx.translate(ref.x, ref.y);
+                tempCtx.rotate(ref.rotation);
+                tempCtx.scale(ref.scale, ref.scale);
+                if (ref.mirrorX) tempCtx.scale(-1, 1);
+                if (ref.mirrorY) tempCtx.scale(1, -1);
+                tempCtx.globalAlpha = ref.opacity;
+                tempCtx.drawImage(ref.img, -ref.img.width/2, -ref.img.height/2);
+                tempCtx.restore();
+            });
+            tempCtx.restore();
+        } else {
+            for (let ci = 0; ci < overlappingChunks.length; ci++) {
+                const { chunk, lx, ly, chunkW, chunkH } = overlappingChunks[ci];
+                if (chunk.isEmpty && chunk.isEmpty[i]) continue;
+                const layerCanvas = chunk.canvases ? chunk.canvases[i] : null;
+                if (!layerCanvas || layerCanvas.width <= 0 || layerCanvas.height <= 0) continue;
+                tempCtx.drawImage(layerCanvas, lx - xStart, ly - yStart, chunkW, chunkH);
+            }
+        }
+    }
     
     const exportCanvas = document.createElement('canvas');
     exportCanvas.width = w;
