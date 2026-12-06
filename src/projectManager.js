@@ -1013,6 +1013,7 @@ export async function switchProject(app, id, options = {}) {
                     console.warn('[NEW PROJECT] Chunk pre-warming notice:', err);
                 }
             }
+            app.layerVersions?.ensureQuickStripMounted?.({ allowDefaultInit: true });
             await metaSavePromise;
         } else {
             // Load incoming project data with live progress updates on the slot card
@@ -1595,7 +1596,7 @@ export async function saveProject(app, force = false, targetProjectId = null) {
             await app.storage.saveSetting('referenceImages', refData, projId);
             engine.refsDirty = false;
         }
-        if (app.layerVersions?._dirtyPersist) {
+        if (app.layerVersions && (app.layerVersions._dirtyPersist || app.layerVersions._dirtyActiveLayers?.size > 0)) {
             await app.layerVersions.saveToStorage(projId);
         }
 

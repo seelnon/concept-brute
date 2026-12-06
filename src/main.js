@@ -52,6 +52,7 @@ class App {
     };
     this.engine.onStatus = (text) => this._status(text);
     this.engine.onDrawEnd = () => {
+        this.layerVersions?.markLayerDirty?.(this.engine?.activeLayer);
         if (this.autosaveEnabled) this._triggerAutoSave();
     };
     this.engine.onReferenceImagesChange = () => {
@@ -932,6 +933,7 @@ class App {
     this.engine.onDrawMove = null;
     this.engine.onDrawEnd = () => {
         this._lastCanvasActivityTime = performance.now();
+        this.layerVersions?.markLayerDirty?.(this.engine?.activeLayer);
         this._triggerAutoSave();
     };
     if (this.engine.container) {
@@ -4326,6 +4328,9 @@ class App {
     if (prevLayer !== index && this.engine?.flushPendingGpuCommits) {
         this.engine.flushPendingGpuCommits();
     }
+    if (prevLayer > 0 && prevLayer !== index) {
+        this.layerVersions?.syncIfDirty?.(prevLayer);
+    }
     this.engine.activeLayer = index;
 
     // Deselect reference when switching to paint layer
@@ -4396,7 +4401,10 @@ class App {
 
   _status(text) {
     const el = document.getElementById('status');
-    if (el) el.innerText = text;
+    if (el) {
+      el.innerText = text;
+      el.title = text;
+    }
   }
 
   _shouldDeferSettingsSave() {

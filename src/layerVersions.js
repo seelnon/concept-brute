@@ -177,6 +177,8 @@ export class LayerVersionManager {
     this._loadGen = 0;
     this._boundModalEvents = false;
     this._renderedPositions = new Map();
+    this._dirtyActiveLayers = new Set();
+    this._syncTimers = new Map();
 
     for (let i = 1; i < LAYERS_COUNT; i++) {
       this.trees.set(i, createEmptyTreeState());
@@ -194,11 +196,161 @@ export class LayerVersionManager {
     return this.trees.get(layerIndex);
   }
 
+  _disposeChunksMap(chunksMap) {
+    if (!chunksMap) return;
+    chunksMap.forEach((entry) => {
+      if (entry && entry.canvas) {
+        entry.canvas.width = 1;
+        entry.canvas.height = 1;
+        entry.canvas = null;
+      }
+    });
+    chunksMap.clear();
+  }
+
+  _isNodeReferencedInHistory(node) {
+    if (!node || !this.engine) return false;
+    const stacks = [this.engine.history, this.engine.redoStack];
+    for (let s = 0; s < stacks.length; s++) {
+      const stack = stacks[s];
+      if (!Array.isArray(stack)) continue;
+      for (let i = 0; i < stack.length; i++) {
+        const snap = stack[i]?.layerVersionSnapshot;
+        const nodes = snap?.tree?.nodes;
+        if (nodes && nodes.get(node.id) === node) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  _ensureDefaultSlot(layerIndex) {
+    if (!this.engine || !layerIndex || layerIndex <= 0 || layerIndex >= LAYERS_COUNT) return;
+    const tree = this._getTree(layerIndex);
+    if (tree.nodes.size === 0) {
+      const node = this._createNodeFromCurrentLayer(layerIndex, tree, null);
+      tree.slots[0] = node.id;
+      tree.headId = node.id;
+      if (!node.isEmpty) {
+        this._schedulePersist();
+      }
+    }
+  }
+
+  markLayerDirty(layerIndex) {
+    if (!this.engine || !layerIndex || layerIndex <= 0 || layerIndex >= LAYERS_COUNT) return;
+    if (this.engine._isLoadingProject || this.engine._suppressLayerVersionSync) return;
+    this._dirtyActiveLayers.add(layerIndex);
+
+    const existingTimer = this._syncTimers.get(layerIndex);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      this._syncTimers.delete(layerIndex);
+      this._syncActiveHeadFromTimer(layerIndex);
+    }, 350);
+    this._syncTimers.set(layerIndex, timer);
+  }
+
+  markAllLayersDirty() {
+    for (let l = 1; l < LAYERS_COUNT; l++) {
+      const tree = this._getTree(l);
+      if (l === this.engine?.activeLayer || tree.nodes.size > 0) {
+        this.markLayerDirty(l);
+      }
+    }
+  }
+
+  _syncActiveHeadFromTimer(layerIndex) {
+    if (!this.engine || this.engine._isLoadingProject) return;
+    if (!this._dirtyActiveLayers.has(layerIndex)) return;
+
+    const sumiSolver = this.engine.gpuRenderer?.sumiSolver;
+    const oilSolver = this.engine.gpuRenderer?.oilSolver;
+    if (
+      this.engine.isDrawing ||
+      this.engine.isPanning ||
+      this.engine.isZooming ||
+      this.engine.floatingSelection ||
+      this.engine.hasPendingGpuCommits?.() ||
+      (sumiSolver && sumiSolver.active) ||
+      (oilSolver && oilSolver.active)
+    ) {
+      const timer = setTimeout(() => {
+        this._syncTimers.delete(layerIndex);
+        this._syncActiveHeadFromTimer(layerIndex);
+      }, 500);
+      this._syncTimers.set(layerIndex, timer);
+      return;
+    }
+
+    this._syncActiveHeadNow(layerIndex);
+  }
+
+  syncIfDirty(layerIndex) {
+    if (!layerIndex || layerIndex <= 0 || layerIndex >= LAYERS_COUNT) return;
+    if (this._dirtyActiveLayers.has(layerIndex)) {
+      this._syncActiveHeadNow(layerIndex);
+    }
+  }
+
+  _syncActiveHeadNow(layerIndex) {
+    if (!this.engine || !layerIndex || layerIndex <= 0 || layerIndex >= LAYERS_COUNT) return;
+    const existingTimer = this._syncTimers.get(layerIndex);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this._syncTimers.delete(layerIndex);
+    }
+    this._dirtyActiveLayers.delete(layerIndex);
+
+    const tree = this._getTree(layerIndex);
+    if (tree.nodes.size === 0) {
+      this._ensureDefaultSlot(layerIndex);
+      if (this.engine.activeLayer === layerIndex) {
+        this.renderQuickStrip();
+      }
+      return;
+    }
+
+    const headId = tree.headId;
+    if (!headId || !tree.nodes.has(headId)) return;
+    const prevNode = tree.nodes.get(headId);
+
+    const chunks = this._captureCurrentLayerChunks(layerIndex);
+    const meta = makeThumbFromLayerChunks(this.engine, chunks);
+    if (meta.signature === prevNode.signature && meta.isEmpty === prevNode.isEmpty) {
+      this._disposeChunksMap(chunks);
+      return;
+    }
+
+    const updatedNode = {
+      ...prevNode,
+      updatedAt: Date.now(),
+      width: meta.width,
+      height: meta.height,
+      thumbUrl: meta.thumbUrl,
+      chunkCount: chunks.size,
+      isEmpty: meta.isEmpty,
+      signature: meta.signature,
+      chunks
+    };
+    tree.nodes.set(headId, updatedNode);
+
+    if (!this._isNodeReferencedInHistory(prevNode)) {
+      this._disposeChunksMap(prevNode.chunks);
+    }
+
+    if (this.engine.activeLayer === layerIndex) {
+      this.renderQuickStrip();
+    }
+    this._schedulePersist();
+  }
+
   // -------------------------------------------------------------
   // QUICK-ACCESS STRIP (MOUNTED DIRECTLY BELOW ACTIVE PAINT LAYER)
   // -------------------------------------------------------------
 
-  ensureQuickStripMounted() {
+  ensureQuickStripMounted(options = {}) {
     const layerStack = document.getElementById('layer-stack');
     if (!layerStack) return;
 
@@ -215,6 +367,10 @@ export class LayerVersionManager {
       }
       this.stripEl.classList.add('hidden');
       return;
+    }
+
+    if (!this.engine._isLoadingProject || options.allowDefaultInit) {
+      this._ensureDefaultSlot(activeLayer);
     }
 
     const activeBtn = document.getElementById(`layer-btn-${activeLayer}`);
@@ -472,6 +628,10 @@ export class LayerVersionManager {
   branchIntoSlot(layerIndex, slotIdx) {
     if (!this.engine || layerIndex <= 0 || slotIdx < 0 || slotIdx >= SLOT_COUNT) return;
     this._flushActiveSolversAndSelection(layerIndex);
+    this._ensureDefaultSlot(layerIndex);
+    if (this._dirtyActiveLayers.has(layerIndex)) {
+      this._syncActiveHeadNow(layerIndex);
+    }
 
     const tree = this._getTree(layerIndex);
     const prevSnapshot = this.captureHistorySnapshot(layerIndex);
@@ -502,6 +662,20 @@ export class LayerVersionManager {
 
     this._flushActiveSolversAndSelection(layerIndex);
 
+    if (tree.headId === node.id) {
+      if (this._dirtyActiveLayers.has(layerIndex)) {
+        this._syncActiveHeadNow(layerIndex);
+      } else {
+        this.renderQuickStrip();
+      }
+      this.app._status?.(`PAINT ${layerIndex}: ${node.label} ACTIVE (SLOT ${slotIdx + 1})`);
+      return;
+    }
+
+    if (this._dirtyActiveLayers.has(layerIndex)) {
+      this._syncActiveHeadNow(layerIndex);
+    }
+
     const prevSnapshot = this.captureHistorySnapshot(layerIndex);
     const undoChunks = this._applyNodePixelsToLayer(layerIndex, node);
     tree.headId = node.id;
@@ -516,7 +690,12 @@ export class LayerVersionManager {
 
     this.engine._updateSelectionPreview?.();
     this.engine.refresh?.();
-    this.engine.onDrawEnd?.();
+    this.engine._suppressLayerVersionSync = true;
+    try {
+      this.engine.onDrawEnd?.();
+    } finally {
+      this.engine._suppressLayerVersionSync = false;
+    }
     this.renderQuickStrip();
     this._schedulePersist();
     this.app._status?.(`PAINT ${layerIndex}: RESTORED ${node.label} (SLOT ${slotIdx + 1})`);
@@ -701,6 +880,10 @@ export class LayerVersionManager {
     if (!this.engine || layerIndex <= 0) return;
     this._bindModalEventsOnce();
     this._flushActiveSolversAndSelection(layerIndex);
+    this._ensureDefaultSlot(layerIndex);
+    if (this._dirtyActiveLayers.has(layerIndex)) {
+      this._syncActiveHeadNow(layerIndex);
+    }
 
     const modal = document.getElementById('modal-layer-branches');
     if (!modal) return;
@@ -1446,6 +1629,18 @@ export class LayerVersionManager {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
     }
+
+    if (this._dirtyActiveLayers.size > 0 && this.engine && !this.engine.isDrawing && !this.engine._isLoadingProject) {
+      const sumiSolver = this.engine.gpuRenderer?.sumiSolver;
+      const oilSolver = this.engine.gpuRenderer?.oilSolver;
+      if (!(sumiSolver && sumiSolver.active) && !(oilSolver && oilSolver.active) && !this.engine.floatingSelection) {
+        const dirtyList = Array.from(this._dirtyActiveLayers);
+        for (let i = 0; i < dirtyList.length; i++) {
+          this._syncActiveHeadNow(dirtyList[i]);
+        }
+      }
+    }
+
     this._dirtyPersist = false;
 
     const useDataUrl = !!this.app.storage.isFallback;
@@ -1545,6 +1740,9 @@ export class LayerVersionManager {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
     }
+    this._syncTimers.forEach((timer) => clearTimeout(timer));
+    this._syncTimers.clear();
+    this._dirtyActiveLayers.clear();
     this._dirtyPersist = false;
     if (this.isOpen) this.cancelModal();
     this._disposeTreeCanvases();
@@ -1553,6 +1751,13 @@ export class LayerVersionManager {
 
   async flushOutgoingProject(outgoingId) {
     if (!outgoingId) return;
+    if (this._dirtyActiveLayers.size > 0) {
+      const dirtyList = Array.from(this._dirtyActiveLayers);
+      for (let i = 0; i < dirtyList.length; i++) {
+        this._flushActiveSolversAndSelection(dirtyList[i]);
+        this._syncActiveHeadNow(dirtyList[i]);
+      }
+    }
     if (this._dirtyPersist || this._saveTimer) {
       await this.saveToStorage(outgoingId).catch(() => {});
     } else if (this._savePromise) {
@@ -1641,7 +1846,7 @@ export class LayerVersionManager {
     }
 
     if (gen === this._loadGen) {
-      this.ensureQuickStripMounted();
+      this.ensureQuickStripMounted({ allowDefaultInit: true });
     }
   }
 }

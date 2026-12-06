@@ -229,7 +229,27 @@ export function undo() {
   this._updateSelectionPreview();
   this.refresh();
   this._status('UNDO');
-  if (this.onDrawEnd) this.onDrawEnd();
+  if (action.type === 'layer_version_change') {
+      this._suppressLayerVersionSync = true;
+      try {
+          if (this.onDrawEnd) this.onDrawEnd();
+      } finally {
+          this._suppressLayerVersionSync = false;
+      }
+  } else {
+      if (this.app?.layerVersions && action.type !== 'reference_change') {
+          const touchedLayers = new Set();
+          if (action.chunks) {
+              action.chunks.forEach((data) => {
+                  if (data && data.layer > 0) touchedLayers.add(data.layer);
+              });
+          }
+          if (action.sumiLayer > 0) touchedLayers.add(action.sumiLayer);
+          if (action.oilLayer > 0) touchedLayers.add(action.oilLayer);
+          touchedLayers.forEach((l) => this.app.layerVersions.markLayerDirty?.(l));
+      }
+      if (this.onDrawEnd) this.onDrawEnd();
+  }
 }
 
 export function redo() {
@@ -366,7 +386,27 @@ export function redo() {
   this._updateSelectionPreview();
   this.refresh();
   this._status('REDO');
-  if (this.onDrawEnd) this.onDrawEnd();
+  if (action.type === 'layer_version_change') {
+      this._suppressLayerVersionSync = true;
+      try {
+          if (this.onDrawEnd) this.onDrawEnd();
+      } finally {
+          this._suppressLayerVersionSync = false;
+      }
+  } else {
+      if (this.app?.layerVersions && action.type !== 'reference_change') {
+          const touchedLayers = new Set();
+          if (action.chunks) {
+              action.chunks.forEach((data) => {
+                  if (data && data.layer > 0) touchedLayers.add(data.layer);
+              });
+          }
+          if (action.sumiLayer > 0) touchedLayers.add(action.sumiLayer);
+          if (action.oilLayer > 0) touchedLayers.add(action.oilLayer);
+          touchedLayers.forEach((l) => this.app.layerVersions.markLayerDirty?.(l));
+      }
+      if (this.onDrawEnd) this.onDrawEnd();
+  }
 }
 
 // -------------------------------------------------------------

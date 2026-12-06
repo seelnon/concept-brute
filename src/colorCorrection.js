@@ -1883,6 +1883,7 @@ export class LayerColorController {
 
     this._cleanupSession();
     this.engine.refresh?.();
+    this.app?.layerVersions?.markLayerDirty?.(layer);
     this.app._status?.(`COLOR APPLIED TO PAINT ${layer}`);
     if (this.app.autosaveEnabled) this.app._triggerAutoSave?.();
   }

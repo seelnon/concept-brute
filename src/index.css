@@ -1681,6 +1681,26 @@ input[type="range"] {
 }
 
 /* ZOOM & STATUS */
+#handle-layers {
+    gap: 6px;
+    height: 34px;
+    min-height: 34px;
+    max-height: 34px;
+    box-sizing: border-box;
+    flex-shrink: 0;
+}
+
+#handle-layers .panel-title {
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+#handle-layers > div {
+    flex: 1 1 auto;
+    min-width: 0;
+    justify-content: flex-end;
+}
+
 .status-indicator {
     font-size: 8px;
     font-weight: 900;
@@ -1689,8 +1709,17 @@ input[type="range"] {
     border: 2px solid black;
     background-color: white;
     box-shadow: 2px 2px 0px 0px black;
-    min-width: 50px;
+    width: 72px;
+    min-width: 72px;
+    max-width: 72px;
+    height: 16px;
+    line-height: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     text-align: center;
+    flex: 0 0 72px;
+    box-sizing: border-box;
 }
 
 .zoom-container {
@@ -1943,6 +1972,7 @@ input[type="range"] {
 .shortcut-toggle-btn {
     width: 14px;
     height: 14px;
+    flex-shrink: 0;
     border: 2px solid black;
     background-color: white;
     cursor: pointer;
@@ -3650,16 +3680,16 @@ textarea::-moz-selection,
     pointer-events: none;
 }
 
-.lv-slot-btn.is-filled:hover {
+.lv-slot-btn.is-filled:not(.is-active-head):hover {
     outline: 1.5px solid #000000;
     outline-offset: -2px;
 }
 
 .lv-slot-btn.is-active-head {
-    border-color: #000000;
-    outline: 2px solid #ffff00;
-    outline-offset: -2px;
-    z-index: 1;
+    border: 3px solid #000000 !important;
+    outline: 2px solid #ffffff;
+    outline-offset: 0;
+    z-index: 10;
 }
 
 .lv-slot-empty-dot {

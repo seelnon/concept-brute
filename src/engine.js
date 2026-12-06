@@ -5681,6 +5681,7 @@ export class Engine {
       });
       clearSumiPassiveArchive(this, index);
       clearOilPassiveArchive(this, index);
+      this.app?.layerVersions?.markLayerDirty?.(index);
       this._status(`LAYER ${index} CLEARED`);
       if (this.onDrawEnd) this.onDrawEnd();
   }
@@ -5696,6 +5697,7 @@ export class Engine {
     });
     clearSumiPassiveArchive(this, null);
     clearOilPassiveArchive(this, null);
+    this.app?.layerVersions?.markAllLayersDirty?.();
     if (this.onDrawEnd) this.onDrawEnd();
   }
 
