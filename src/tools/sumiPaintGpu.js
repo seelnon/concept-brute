@@ -6823,6 +6823,10 @@ export class GpuSumiSolver {
         try { gl.deleteSync(job.sync); } catch (_) {}
       }
       if (job.entry) {
+        if (job.entry._pboPending) {
+          job.entry._pboAborted = true;
+          job.entry._pboPending = false;
+        }
         job.entry._resolveSync = null;
         job.entry._cancelSync = null;
         job.entry._pendingBackupJob = null;
@@ -7040,6 +7044,8 @@ export class GpuSumiSolver {
           const imgData = new ImageData(view, job.texW, job.texH);
           const ctx = job.entry.ctx || job.entry.canvas?.getContext('2d');
           if (ctx) ctx.putImageData(imgData, 0, 0);
+          job.entry._pboPending = false;
+          job.entry._pboAborted = false;
           drainedMode = 'pbo_large_drain';
         } else {
           if (!this._backupReadBuf || this._backupReadBuf.byteLength < job.byteLen) {
@@ -7050,11 +7056,19 @@ export class GpuSumiSolver {
           const imgData = new ImageData(view, job.texW, job.texH);
           const ctx = job.entry.ctx || job.entry.canvas?.getContext('2d');
           if (ctx) ctx.putImageData(imgData, 0, 0);
+          job.entry._pboPending = false;
+          job.entry._pboAborted = false;
           if (!drainedMode) drainedMode = 'pbo_drain';
         }
         drainedBytes += job.byteLen;
-      } else if (job.slot) {
-        job.slot._needsRecreate = true;
+      } else {
+        if (job.entry && job.entry._pboPending) {
+          job.entry._pboPending = false;
+          job.entry._pboAborted = true;
+        }
+        if (job.slot) {
+          job.slot._needsRecreate = true;
+        }
       }
 
       if (job.entry) {
@@ -7090,6 +7104,10 @@ export class GpuSumiSolver {
 
     if (!gl || gl.isContextLost()) {
       if (job.entry) {
+        if (job.entry._pboPending) {
+          job.entry._pboPending = false;
+          job.entry._pboAborted = true;
+        }
         job.entry._resolveSync = null;
         job.entry._cancelSync = null;
         job.entry._pendingBackupJob = null;
@@ -7131,8 +7149,16 @@ export class GpuSumiSolver {
       if (ctx) {
         ctx.putImageData(imgData, 0, 0);
       }
-    } else if (job.slot) {
-      job.slot._needsRecreate = true;
+      job.entry._pboPending = false;
+      job.entry._pboAborted = false;
+    } else {
+      if (job.entry && job.entry._pboPending) {
+        job.entry._pboPending = false;
+        job.entry._pboAborted = true;
+      }
+      if (job.slot) {
+        job.slot._needsRecreate = true;
+      }
     }
 
     if (job.entry) {
@@ -7152,6 +7178,10 @@ export class GpuSumiSolver {
       for (let i = 0; i < this._inFlightChunkBackups.length; i++) {
         const job = this._inFlightChunkBackups[i];
         if (job.entry) {
+          if (job.entry._pboPending) {
+            job.entry._pboPending = false;
+            job.entry._pboAborted = true;
+          }
           job.entry._resolveSync = null;
           job.entry._cancelSync = null;
           job.entry._pendingBackupJob = null;
@@ -7197,8 +7227,16 @@ export class GpuSumiSolver {
         if (ctx) {
           ctx.putImageData(imgData, 0, 0);
         }
-      } else if (job.slot) {
-        job.slot._needsRecreate = true;
+        job.entry._pboPending = false;
+        job.entry._pboAborted = false;
+      } else {
+        if (job.entry && job.entry._pboPending) {
+          job.entry._pboPending = false;
+          job.entry._pboAborted = true;
+        }
+        if (job.slot) {
+          job.slot._needsRecreate = true;
+        }
       }
       if (job.entry) {
         job.entry._resolveSync = null;
@@ -7417,11 +7455,17 @@ export class GpuSumiSolver {
           cancelled: false,
           isLarge: false
         };
+        patchEntry._pboPending = true;
+        patchEntry._pboAborted = false;
         patchEntry._pendingBackupJob = job;
         patchEntry._resolveSync = () => this._resolveChunkBackupJob(job);
         patchEntry._cancelSync = () => {
           job.cancelled = true;
           job.entry = null;
+          if (patchEntry._pboPending) {
+            patchEntry._pboPending = false;
+            patchEntry._pboAborted = true;
+          }
           patchEntry._resolveSync = null;
           patchEntry._cancelSync = null;
           patchEntry._pendingBackupJob = null;
@@ -7562,11 +7606,17 @@ export class GpuSumiSolver {
                 cancelled: false,
                 isLarge: true
               };
+              entry._pboPending = true;
+              entry._pboAborted = false;
               entry._pendingBackupJob = job;
               entry._resolveSync = () => this._resolveChunkBackupJob(job);
               entry._cancelSync = () => {
                 job.cancelled = true;
                 job.entry = null;
+                if (entry._pboPending) {
+                  entry._pboPending = false;
+                  entry._pboAborted = true;
+                }
                 entry._resolveSync = null;
                 entry._cancelSync = null;
                 entry._pendingBackupJob = null;
@@ -7685,11 +7735,17 @@ export class GpuSumiSolver {
           gl.flush();
         }
         const job = { entry, texW, texH, byteLen, slot, sync, resolved: false, cancelled: false, isLarge: false };
+        entry._pboPending = true;
+        entry._pboAborted = false;
         entry._pendingBackupJob = job;
         entry._resolveSync = () => this._resolveChunkBackupJob(job);
         entry._cancelSync = () => {
           job.cancelled = true;
           job.entry = null;
+          if (entry._pboPending) {
+            entry._pboPending = false;
+            entry._pboAborted = true;
+          }
           entry._resolveSync = null;
           entry._cancelSync = null;
           entry._pendingBackupJob = null;
@@ -10831,7 +10887,95 @@ export class GpuSumiSolver {
     return true;
   }
 
+  _flushPriorStrokesBeforeCancel(engine, cancelledSeq) {
+    if (!engine || !this.active || cancelledSeq <= 1) return;
+    const gl = this.gl;
+    const validGl = !!(gl && !gl.isContextLost());
+
+    if (this._inFlightSyncs.length > 0) {
+      if (validGl) {
+        let hasPriorSync = false;
+        for (let i = 0; i < this._inFlightSyncs.length; i++) {
+          const job = this._inFlightSyncs[i];
+          if (job && job.ownerSeq > 0 && job.ownerSeq < cancelledSeq) {
+            hasPriorSync = true;
+            break;
+          }
+        }
+        if (hasPriorSync) {
+          gl.finish();
+        }
+        let boundPbo = false;
+        while (this._inFlightSyncs.length > 0) {
+          const job = this._inFlightSyncs.shift();
+          if (job.sync) {
+            try { gl.clientWaitSync(job.sync, 0, 0); } catch (_) {}
+            gl.deleteSync(job.sync);
+            job.sync = null;
+          }
+          if (
+            job.ownerSeq > 0 &&
+            job.ownerSeq < cancelledSeq &&
+            job.projectId === (this.projectId || engine.currentProjectId || 'default') &&
+            job.slot
+          ) {
+            const byteLen = job.rw * job.rh * 4;
+            const view = this._readBuf.subarray(0, byteLen);
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, job.slot.pbo);
+            boundPbo = true;
+            gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, view, 0, byteLen);
+            this._writeSyncBytesToChunks(engine, job, view);
+          } else if (job.slot) {
+            job.slot._needsRecreate = true;
+          }
+          if (job.slot) job.slot.inUse = false;
+        }
+        if (boundPbo) {
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        }
+      } else {
+        for (let i = 0; i < this._inFlightSyncs.length; i++) {
+          if (this._inFlightSyncs[i]?.slot) this._inFlightSyncs[i].slot.inUse = false;
+        }
+        this._inFlightSyncs.length = 0;
+      }
+    }
+
+    if (!validGl) return;
+
+    const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
+    const projId = this.projectId || engine.currentProjectId || 'default';
+    const recordedKeys = this._recordedBeforeKeys;
+    const activeParams = this.lastParams || {};
+
+    this.activeTiles.forEach((t) => {
+      if (!t) return;
+      const pKey = this._getPassiveKey(projId, layer, t.tx, t.ty);
+      const isPriorTile = (t._ownerSeq > 0 && t._ownerSeq < cancelledSeq) ||
+        (t._preStrokeSeq > 0 && t._preStrokeSeq < cancelledSeq && (!recordedKeys || !recordedKeys.has(pKey)));
+      if (!isPriorTile) return;
+
+      if (t.cpuDirty && t.maxX > t.minX && t.maxY > t.minY) {
+        this._syncSingleTileToCanvas2D(engine, t, activeParams, null, false);
+      }
+      if (t.dirty || t.loadedFromPassive) {
+        this._archiveSingleTile(engine, t, activeParams);
+      }
+    });
+  }
+
   cancel(engine = null, restoreDirty = false) {
+    const targetEngine = engine || this.gpuRenderer?.engine || null;
+    const cancelledSeq = this._strokeSeq || 0;
+    if (restoreDirty) {
+      // Flush async chunk/patch undo backups and passive packs BEFORE discarding async queues,
+      // otherwise restoreBackupToLayer() receives unresolved pool canvases and scatters 256x256 tiles.
+      this.flushPendingChunkBackups();
+      this.flushPendingPacks();
+      if (targetEngine && this.active && cancelledSeq > 1) {
+        this._flushPriorStrokesBeforeCancel(targetEngine, cancelledSeq);
+      }
+    }
     this._discardPendingAsync();
     this.cancelPassiveSmudge();
     this.active = false;
@@ -10839,7 +10983,7 @@ export class GpuSumiSolver {
     this._activeSolverCount = 0;
     this._needsDryOnClose = false;
     if (restoreDirty && this._currentSumiBefore) {
-      this.restorePassiveSnapshot(engine, this._currentSumiBefore, this.layer);
+      this.restorePassiveSnapshot(targetEngine, this._currentSumiBefore, this.layer);
     }
     this._currentSumiBefore = null;
     this._recordedBeforeKeys = null;
@@ -10848,8 +10992,8 @@ export class GpuSumiSolver {
     this._historyRecordingDisabled = false;
     this._blockedHistorySeq = 0;
     this._blockedHistoryAction = null;
-    if (restoreDirty && engine && this.touchedChunks.size > 0) {
-      const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
+    if (restoreDirty && targetEngine && this.touchedChunks.size > 0) {
+      const layer = this.layer >= 0 ? this.layer : targetEngine.activeLayer;
       this.touchedChunks.forEach(({ chunk }) => {
         if (chunk && chunk.gpuDirty) {
           chunk.gpuDirty[layer] = true;
@@ -10867,10 +11011,7 @@ export class GpuSumiSolver {
     this.wetMaxX = -Infinity;
     this.wetMaxY = -Infinity;
 
-    if (this.gl && !this.gl.isContextLost()) {
-      this.gl.disable(this.gl.SCISSOR_TEST);
-      this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
-    }
+    this._resetGlStateForExternal();
     if (this.gpuRenderer) {
       this.gpuRenderer.sumiOverlay = null;
       this.gpuRenderer.requestRender();

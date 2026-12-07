@@ -237,8 +237,9 @@ export function restoreBackupToLayer(engine, chunk, id, data, options = {}) {
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     if (data.isPatchList && data.patches) {
+        let restoredAny = false;
         data.patches.forEach((p) => {
-            if (!p || p.rw <= 0 || p.rh <= 0) return;
+            if (!p || p.rw <= 0 || p.rh <= 0 || p._pboPending || p._pboAborted) return;
             ctx.clearRect(p.rx, p.ry, p.rw, p.rh);
             if (p.canvas) {
                 ctx.globalAlpha = 1.0;
@@ -246,18 +247,23 @@ export function restoreBackupToLayer(engine, chunk, id, data, options = {}) {
                 ctx.imageSmoothingEnabled = false;
                 ctx.drawImage(p.canvas, p.rx, p.ry);
             }
+            restoredAny = true;
         });
         ctx.restore();
-        engine._markDirty(id, layer, false, fromSumi, fromOil);
+        if (restoredAny) {
+            engine._markDirty(id, layer, false, fromSumi, fromOil);
+        }
     } else if (data.wasEmpty || !data.canvas) {
         ctx.clearRect(0, 0, dstCanvas.width, dstCanvas.height);
         ctx.restore();
         engine._markDirty(id, layer, true, fromSumi, fromOil);
-    } else {
+    } else if (!data._pboPending && !data._pboAborted) {
         ctx.globalAlpha = 1.0;
         ctx.globalCompositeOperation = 'copy';
         ctx.drawImage(data.canvas, 0, 0);
         ctx.restore();
         engine._markDirty(id, layer, false, fromSumi, fromOil);
+    } else {
+        ctx.restore();
     }
 }
