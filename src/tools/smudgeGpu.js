@@ -10,9 +10,9 @@
  * - Canvas2D chunk synchronization runs once on endStroke() with full Undo & Selection fidelity.
  */
 
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect } from '../engine/backupPool.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
-import { getCachedSelectionBounds, doesBoxIntersectSelection } from './selection.js';
+import { hasActivePaintMask, getActivePaintMaskBounds, doesBoxIntersectSelection } from './selection.js';
 import {
   compileSpecsAsync,
   ensureSpecsSync,
@@ -94,9 +94,11 @@ void main() {
     local.x * u_sinFwd + local.y * u_cosFwd
   );
   bool inSel = true;
+  float selA = 1.0;
   if (u_hasSelMask == 1) {
     vec2 mUv = (worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
-    inSel = (mUv.x >= 0.0 && mUv.y >= 0.0 && mUv.x <= 1.0 && mUv.y <= 1.0 && texture(u_selMask, mUv).a >= 0.5);
+    selA = (mUv.x >= 0.0 && mUv.y >= 0.0 && mUv.x <= 1.0 && mUv.y <= 1.0) ? texture(u_selMask, mUv).a : 0.0;
+    inSel = selA >= 0.004;
   }
 
   vec2 workUv = clamp((worldPos - u_workOrigin) / u_workSize, u_uvClamp.xy, u_uvClamp.zw);
@@ -105,7 +107,7 @@ void main() {
   if (u_isFirstPickup == 1) {
     if (!inSel) {
       vec2 cUv = (u_stampPos - u_selMaskRect.xy) / u_selMaskRect.zw;
-      if (cUv.x >= 0.0 && cUv.y >= 0.0 && cUv.x <= 1.0 && cUv.y <= 1.0 && texture(u_selMask, cUv).a >= 0.5) {
+      if (cUv.x >= 0.0 && cUv.y >= 0.0 && cUv.x <= 1.0 && cUv.y <= 1.0 && texture(u_selMask, cUv).a >= 0.004) {
         vec2 centerUv = clamp((u_stampPos - u_workOrigin) / u_workSize, u_uvClamp.xy, u_uvClamp.zw);
         outBuf = texture(u_sim, centerUv);
       } else {
@@ -129,7 +131,7 @@ void main() {
     return;
   }
 
-  float p = clamp(u_pickupBase * (0.25 + 0.75 * mask), 0.0, 1.0);
+  float p = clamp(u_pickupBase * (0.25 + 0.75 * mask) * selA, 0.0, 1.0);
   outBuf = mixPremulPaint(prevBuf, sampled, p, u_physicalMix);
 }
 `;
@@ -172,9 +174,11 @@ void main() {
   }
 
   vec2 worldPos = u_workOrigin + gl_FragCoord.xy;
+  float selA = 1.0;
   if (u_hasSelMask == 1) {
     vec2 mUv = (worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
-    if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0 || texture(u_selMask, mUv).a < 0.5) {
+    selA = (mUv.x >= 0.0 && mUv.y >= 0.0 && mUv.x <= 1.0 && mUv.y <= 1.0) ? texture(u_selMask, mUv).a : 0.0;
+    if (selA <= 0.004) {
       outSim = sim;
       outCov = cov;
       return;
@@ -201,7 +205,7 @@ void main() {
   }
 
   vec4 carried = texture(u_buf, tipUv);
-  float w = clamp(u_depositBase * mask, 0.0, 1.0);
+  float w = clamp(u_depositBase * mask * selA, 0.0, 1.0);
   vec4 nextSim = sim;
 
   if (u_alphaLock == 1) {
@@ -789,13 +793,13 @@ export class GpuSmudgeSolver {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
   }
 
-  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = undefined) {
+  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = undefined, rectPx = null) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = wasEmptyOverride !== undefined
       ? wasEmptyOverride
       : (touched ? touched.wasEmpty : undefined);
-    backupChunkLayer(engine, chunk, id, {
+    backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
       wasEmpty
@@ -1085,7 +1089,7 @@ export class GpuSmudgeSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxX) + 2 - workX));
     const boxH = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxY) + 2 - workY));
 
-    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+    const selInfo = (hasActivePaintMask(engine) && this.gpuRenderer?.prepareWorkSelectionMask)
       ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
       : { mode: 'none', tex: null, rect: null };
     if (selInfo.mode === 'allOutside') return;
@@ -1249,11 +1253,11 @@ export class GpuSmudgeSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(8, pad * 2));
     const boxH = Math.min(WORK_SIZE, Math.max(8, pad * 2));
 
-    if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, workX, workY, workX + boxW, workY + boxH, 1)) {
+    if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, workX, workY, workX + boxW, workY + boxH, 1)) {
       return true;
     }
 
-    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+    const selInfo = (hasActivePaintMask(engine) && this.gpuRenderer?.prepareWorkSelectionMask)
       ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
       : { mode: 'none', tex: null, rect: null };
     if (selInfo.mode === 'allOutside') return true;
@@ -1314,8 +1318,8 @@ export class GpuSmudgeSolver {
   stepStamps(engine, stamps, depositBase, pickupBase, effOpacity) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !stamps || stamps.length === 0) return;
 
-    const selBounds = engine.activeSelectionPath ? getCachedSelectionBounds(engine) : null;
-    if (engine.activeSelectionPath && !selBounds) return;
+    const selBounds = hasActivePaintMask(engine) ? getActivePaintMaskBounds(engine) : null;
+    if (selBounds && selBounds.empty) return;
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     const activeStamps = selBounds ? [] : stamps;
@@ -1466,7 +1470,14 @@ export class GpuSmudgeSolver {
           const ow = ox2 - ox;
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
-          this._ensureChunkBackup(engine, chunk, cx, cy);
+          const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+          const dirtyRectPx = {
+            x: (ox - lx) * scale,
+            y: (oy - ly) * scale,
+            w: ow * scale,
+            h: oh * scale
+          };
+          this._ensureChunkBackup(engine, chunk, cx, cy, undefined, dirtyRectPx);
 
           const ctx = chunk.ctxs[layer];
           ctx.save();
@@ -1483,7 +1494,7 @@ export class GpuSmudgeSolver {
           ctx.restore();
 
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          engine._markDirty(`${cx},${cy}`, layer, false);
+          engine._markDirty(`${cx},${cy}`, layer, false, false, false, false, dirtyRectPx);
         }
       }
     });

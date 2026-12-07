@@ -35,6 +35,7 @@ import { PerfMonitor } from './perfMonitor.js';
 import { runPhantomToolsPrewarm } from './tools/prewarm.js';
 import { LayerColorController } from './colorCorrection.js';
 import { LayerVersionManager } from './layerVersions.js';
+import { StencilManager } from './stencils.js';
 import { initSelectionPanel, activateSelectionPanel, deactivateSelectionPanel, cloneSelectionPath } from './tools/selection.js';
 
 const FLUID_SUBTOOLS = ['fluid', 'oil', 'spatula', 'blender', 'scraper'];
@@ -109,6 +110,9 @@ class App {
     });
     this.layerColorController = new LayerColorController(this);
     this.layerVersions = new LayerVersionManager(this);
+    this.stencilManager = new StencilManager(this, this.engine, this.storage);
+    this.engine.stencilManager = this.stencilManager;
+    this._selectionPanelPinned = false;
 
     this.activeTool = TOOLS.BRUSH;
     this.lastBrush = TOOLS.BRUSH; // Track for smart switching back to painting
@@ -293,6 +297,76 @@ class App {
 
     this.recorder = new TimelapseRecorder(this);
     this.recorder.initEventListeners();
+
+    this._lastInternalCopyAt = 0;
+    window.addEventListener('copy', (e) => {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || active.isContentEditable)) {
+            return;
+        }
+        if (Date.now() - (this._lastInternalCopyAt || 0) < 500 && e.clipboardData) {
+            e.clipboardData.setData('text/plain', `concept_brute_selection:${this._lastInternalCopyAt}`);
+            e.preventDefault();
+        }
+    });
+
+    window.addEventListener('paste', (e) => {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || active.isContentEditable)) {
+            if (!active.closest('.hidden') && active.offsetParent !== null) return;
+        }
+        if (!this.engine) return;
+
+        let imageBlob = null;
+        const items = e.clipboardData?.items;
+        if (items && items.length > 0) {
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                if (it && it.type && it.type.startsWith('image/')) {
+                    imageBlob = it.getAsFile();
+                    if (imageBlob) break;
+                }
+            }
+        }
+        if (!imageBlob && e.clipboardData?.files && e.clipboardData.files.length > 0) {
+            for (let i = 0; i < e.clipboardData.files.length; i++) {
+                const f = e.clipboardData.files[i];
+                if (f && f.type && f.type.startsWith('image/')) {
+                    imageBlob = f;
+                    break;
+                }
+            }
+        }
+
+        if (imageBlob) {
+            e.preventDefault();
+            const reader = new FileReader();
+            reader.onload = (ev) => {
+                const img = new Image();
+                img.onload = () => {
+                    if (this.engine.layerSettings && this.engine.layerSettings[0] && !this.engine.layerSettings[0].visible) {
+                        this.engine.setLayerVisibility(0, true);
+                        this._renderLayerStack?.();
+                    }
+                    const name = imageBlob.name && imageBlob.name !== 'image.png'
+                        ? imageBlob.name
+                        : `Pasted Ref ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+                    this.engine.addReferenceImage(img, name);
+                    this._updateRefImageList();
+                    this.setLayer(0);
+                    this._triggerAutoSave();
+                    this._status('PASTED IMAGE TO IMG REF');
+                };
+                img.src = ev.target.result;
+            };
+            reader.readAsDataURL(imageBlob);
+            return;
+        }
+
+        // Fall back to internal canvas selection paste
+        e.preventDefault();
+        this.engine.paste();
+    });
 
     // Global UI focus cleanup ONLY after interaction completes (never mid-drag on pointerdown)
     document.addEventListener('pointerup', (e) => {
@@ -1660,7 +1734,23 @@ class App {
     initAirPaint(this);
     initSumiPaint(this);
     initSelectionPanel(this);
+    this.stencilManager?.initPanelBindings?.();
     this.syncCanvasMixMode();
+  }
+
+  toggleSelectionStencilPanel(forceState = null) {
+    const panel = document.getElementById('panel-selection');
+    if (!panel) return;
+    const isHidden = panel.classList.contains('hidden');
+    const shouldShow = forceState !== null ? !!forceState : isHidden;
+    if (shouldShow) {
+      this._selectionPanelPinned = true;
+      activateSelectionPanel(this);
+      this.stencilManager?.syncPanelUI?.();
+    } else {
+      this._selectionPanelPinned = false;
+      deactivateSelectionPanel(this);
+    }
   }
 
   _makeDraggable(el, handle) {
@@ -2800,21 +2890,28 @@ class App {
           }
           break;
         case 't':
-          if (noMod) this.engine.startTransform();
+          if (e.shiftKey && !hasCtrl && !e.altKey) {
+            e.preventDefault();
+            this.toggleSelectionStencilPanel();
+          } else if (noMod) {
+            this.engine.startTransform();
+          }
           break;
         case 'l':
           if (noMod) this.setTool(TOOLS.LASSO);
           break;
         case 'c':
           if (hasCtrl) {
-            this.engine.copy();
-            e.preventDefault();
+            if (this.engine.activeSelectionPath || this.engine.floatingSelection) {
+              this._lastInternalCopyAt = Date.now();
+              this.engine.copy();
+            }
+            // Do not preventDefault so browser 'copy' event overwrites OS clipboard with marker
           }
           break;
         case 'v':
           if (hasCtrl) {
-            this.engine.paste();
-            e.preventDefault();
+            // Do not preventDefault here so window 'paste' fires with OS clipboardData (PrtScn / images)
           } else if (noMod && !e.shiftKey) {
             this.selectSumiOrDryTool(true);
           }
@@ -2869,6 +2966,9 @@ class App {
           }
           break;
         case 'escape':
+          if (this.stencilManager?.pickingColor) {
+              this.stencilManager.togglePickColorMode(false);
+          }
           if (this.engine.isExportMode) {
               this._endExportMode();
               this._status('EXPORT CANCELLED');
@@ -4106,8 +4206,10 @@ class App {
     if (prevTool === TOOLS.DRY && tool !== TOOLS.DRY) {
         deactivateDryPaint(this, tool);
     }
-    if (prevTool === TOOLS.LASSO && tool !== TOOLS.LASSO) {
-        deactivateSelectionPanel(this);
+    if (tool !== TOOLS.LASSO) {
+        if (!this._selectionPanelPinned && !this.stencilManager?.state?.overlayVisible) {
+            deactivateSelectionPanel(this);
+        }
     }
 
     if (

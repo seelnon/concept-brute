@@ -36,7 +36,10 @@ import {
   computeNormQuadToUnitInvHomography,
   evalNormQuadPoint,
   computeSelectionMeshGrid,
-  computeFloatingSelectionWorldBounds
+  computeFloatingSelectionWorldBounds,
+  hasActivePaintMask,
+  getActivePaintMaskBounds,
+  applySelectionMaskToCtx
 } from './selection.js';
 
 const TILE_SIZE = 256;
@@ -306,11 +309,15 @@ uniform sampler2D u_selMask;
 uniform vec4 u_selMaskRect;
 uniform vec2 u_workOrigin;
 
-bool isWorldInsideSel(vec2 worldPos) {
-  if (u_hasSelMask == 0) return true;
+float getWorldSelAlpha(vec2 worldPos) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (worldPos - u_selMaskRect.xy) / max(u_selMaskRect.zw, vec2(1.0));
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool isWorldInsideSel(vec2 worldPos) {
+  return getWorldSelAlpha(worldPos) >= 0.004;
 }`;
 
 // Re-wet previously fixed dryPig back into mobile surfPig on WATER strokes scaled by u_inkAffection
@@ -335,14 +342,15 @@ void main() {
   vec4 surfPig = texture(u_surfPig, v_uv);
   vec4 dryPig = texture(u_dryPig, v_uv);
   vec2 worldPos = u_workOrigin + v_uv * float(${WORK_RES}.0);
-  if (u_hasSelMask == 1 && !isWorldInsideSel(worldPos)) {
+  float selA = (u_hasSelMask == 1) ? getWorldSelAlpha(worldPos) : 1.0;
+  if (selA <= 0.004) {
     outSurfPig = surfPig;
     outDryPig = dryPig;
     return;
   }
   vec4 stamp = texture(u_stamp, v_uv);
 
-  float footSignal = min(1.0, max(stamp.b, stamp.g));
+  float footSignal = min(1.0, max(stamp.b, stamp.g)) * selA;
   float aff = clamp(u_inkAffection, 0.0, 1.0);
   if (footSignal > 0.002 && dryPig.a > 0.0004 && aff > 0.004) {
     float affScale = pow(aff, 1.15);
@@ -399,7 +407,8 @@ void main() {
   vec4 vel = texture(u_vel, v_uv);
   vec4 cov = texture(u_strokeCov, v_uv);
   vec2 worldPos = u_workOrigin + v_uv * float(${WORK_RES}.0);
-  if (u_hasSelMask == 1 && !isWorldInsideSel(worldPos)) {
+  float selA = (u_hasSelMask == 1) ? getWorldSelAlpha(worldPos) : 1.0;
+  if (selA <= 0.004) {
     outSurf = surf;
     outSurfPig = surfPig;
     outVel = vel;
@@ -408,10 +417,10 @@ void main() {
   }
   vec4 stamp = texture(u_stamp, v_uv);
 
-  float totalInkAdd = stamp.r;
-  float totalWatAdd = stamp.g;
-  float totalContact = stamp.b;
-  float maxFalloff = stamp.a;
+  float totalInkAdd = stamp.r * selA;
+  float totalWatAdd = stamp.g * selA;
+  float totalContact = stamp.b * selA;
+  float maxFalloff = stamp.a * selA;
 
   if (totalContact <= 0.0005 && totalInkAdd <= 0.0005 && totalWatAdd <= 0.0005 && maxFalloff <= 0.0005) {
     outSurf = surf;
@@ -1653,7 +1662,8 @@ void main() {
   }
 
   vec2 worldPos = u_workOrigin + v_uv * float(${WORK_RES}.0);
-  if (u_hasSelMask == 1 && !isWorldInsideSel(worldPos)) {
+  float selA = (u_hasSelMask == 1) ? getWorldSelAlpha(worldPos) : 1.0;
+  if (selA <= 0.004) {
     outDry = dstDry;
     return;
   }
@@ -1677,7 +1687,7 @@ void main() {
   }
 
   // Smudge only deletes Sumi-e pores; touched areas become normal baseBg paint on next Sumi-e pass.
-  outDry = vec4(0.0);
+  outDry = mix(dstDry, vec4(0.0), selA);
 }`;
 
 const SEL_MASK_RECT_VS = `#version 300 es
@@ -1733,6 +1743,7 @@ uniform vec4 u_tileRect;
 uniform vec4 u_maskRect;
 uniform int u_hasBefore;
 uniform int u_isFloatDry;
+uniform int u_blendMask;
 out vec4 outColor;
 void main() {
   vec4 cur = texture(u_cur, v_uv);
@@ -1740,9 +1751,15 @@ void main() {
   vec2 world = u_tileRect.xy + v_uv * u_tileRect.zw;
   vec2 mUv = (world - u_maskRect.xy) / max(u_maskRect.zw, vec2(1.0));
   float m = (mUv.x >= 0.0 && mUv.x <= 1.0 && mUv.y >= 0.0 && mUv.y <= 1.0)
-    ? (texture(u_mask, mUv).a >= 0.5 ? 1.0 : 0.0)
+    ? texture(u_mask, mUv).a
     : 0.0;
-  outColor = (m >= 0.5) ? cur : bef;
+  if (u_blendMask == 1) {
+    outColor = mix(bef, cur, m);
+  } else if (u_blendMask == 2) {
+    outColor = (m >= 0.5) ? cur : bef;
+  } else {
+    outColor = (m >= 0.004) ? cur : bef;
+  }
 }`;
 
 const SEL_PIN_WARP_VS = `#version 300 es
@@ -1966,8 +1983,11 @@ export class GpuSumiSolver {
     this._selWarpVbo = null;
     this._selWarpVerts = null;
     this._selMaskTex = null;
+    this._emptySelMaskTex = null;
     this._selMaskVer = -1;
+    this._selMaskStencilVer = null;
     this._selMaskPathRef = null;
+    this._selMaskUnboundedKey = null;
     this._selMaskRect = [0, 0, 1, 1];
     this._selMaskCanvas = null;
     this._selMaskFloatTmp = null;
@@ -2265,7 +2285,7 @@ export class GpuSumiSolver {
         fs: SEL_TILE_MASK_FS,
         label: 'Sumi:selTileMask',
         tier: 'aux',
-        uniforms: ['u_cur', 'u_before', 'u_mask', 'u_tileRect', 'u_maskRect', 'u_hasBefore', 'u_isFloatDry']
+        uniforms: ['u_cur', 'u_before', 'u_mask', 'u_tileRect', 'u_maskRect', 'u_hasBefore', 'u_isFloatDry', 'u_blendMask']
       },
       {
         prop: 'progSelPinWarp',
@@ -3129,9 +3149,15 @@ export class GpuSumiSolver {
     if (this._selMaskTex && gl && !gl.isContextLost()) {
       gl.deleteTexture(this._selMaskTex);
     }
+    if (this._emptySelMaskTex && gl && !gl.isContextLost()) {
+      gl.deleteTexture(this._emptySelMaskTex);
+    }
     this._selMaskTex = null;
+    this._emptySelMaskTex = null;
     this._selMaskVer = -1;
+    this._selMaskStencilVer = null;
     this._selMaskPathRef = null;
+    this._selMaskUnboundedKey = null;
     this._selMaskRect = [0, 0, 1, 1];
     if (this._selMaskCanvas) {
       this._selMaskCanvas.width = 0;
@@ -3140,21 +3166,54 @@ export class GpuSumiSolver {
     }
   }
 
-  _ensureSelectionMaskTex(engine) {
+  _ensureSelectionMaskTex(engine, boxX = 0, boxY = 0, boxW = WORK_RES, boxH = WORK_RES) {
     const gl = this.gl;
-    const path = engine?.activeSelectionPath;
-    if (!gl || gl.isContextLost() || !path) return null;
+    if (!gl || gl.isContextLost() || !hasActivePaintMask(engine)) return null;
+    const path = engine.activeSelectionPath || null;
     const ver = engine._selectionVersion || 0;
-    if (this._selMaskTex && this._selMaskVer === ver && this._selMaskPathRef === path) {
+    const stVer = engine.stencilManager?.getMaskRevision?.() ?? engine.stencilManager?.getStateVersion?.() ?? 'off';
+    const bounds = getActivePaintMaskBounds(engine);
+    if (bounds && bounds.empty) {
+      if (!this._emptySelMaskTex) {
+        this._emptySelMaskTex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE9);
+        gl.bindTexture(gl.TEXTURE_2D, this._emptySelMaskTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+      return { tex: this._emptySelMaskTex, rect: [0, 0, 1, 1] };
+    }
+
+    let rx, ry, rw, rh, unboundedKey;
+    if (bounds && bounds.width > 0 && bounds.height > 0) {
+      const pad = 2;
+      rx = Math.floor(bounds.minX) - pad;
+      ry = Math.floor(bounds.minY) - pad;
+      rw = Math.max(1, Math.ceil(bounds.maxX) + pad - rx);
+      rh = Math.max(1, Math.ceil(bounds.maxY) + pad - ry);
+      unboundedKey = null;
+    } else {
+      rx = Math.floor(boxX);
+      ry = Math.floor(boxY);
+      rw = Math.max(1, Math.ceil(boxW));
+      rh = Math.max(1, Math.ceil(boxH));
+      unboundedKey = `${rx},${ry},${rw},${rh}`;
+    }
+
+    if (
+      this._selMaskTex &&
+      this._selMaskVer === ver &&
+      this._selMaskStencilVer === stVer &&
+      this._selMaskPathRef === path &&
+      this._selMaskUnboundedKey === unboundedKey
+    ) {
       return { tex: this._selMaskTex, rect: this._selMaskRect };
     }
-    const bounds = getSelectionBounds(path);
-    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return null;
-    const pad = 2;
-    const rx = Math.floor(bounds.minX) - pad;
-    const ry = Math.floor(bounds.minY) - pad;
-    const rw = Math.max(1, Math.ceil(bounds.maxX) + pad - rx);
-    const rh = Math.max(1, Math.ceil(bounds.maxY) + pad - ry);
+
     const scale = Math.min(1.0, 2048.0 / Math.max(rw, rh));
     const cw = Math.max(1, Math.round(rw * scale));
     const ch = Math.max(1, Math.round(rh * scale));
@@ -3165,30 +3224,28 @@ export class GpuSumiSolver {
     const ctx = c.getContext('2d', { willReadFrequently: true });
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
-    ctx.scale(cw / rw, ch / rh);
-    drawSelectionMask(ctx, path, rx, ry);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    const img = ctx.getImageData(0, 0, cw, ch);
-    const d = img.data;
-    for (let i = 0; i < d.length; i += 4) {
-      d[i + 3] = d[i + 3] >= 128 ? 255 : 0;
-    }
-    ctx.putImageData(img, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1.0;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, cw, ch);
+    applySelectionMaskToCtx(engine, ctx, rx, ry, 0, 0, cw, ch, cw / rw, 'destination-in');
 
     if (!this._selMaskTex) this._selMaskTex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE9);
     gl.bindTexture(gl.TEXTURE_2D, this._selMaskTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, c);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.bindTexture(gl.TEXTURE_2D, null);
     this._selMaskVer = ver;
+    this._selMaskStencilVer = stVer;
     this._selMaskPathRef = path;
+    this._selMaskUnboundedKey = unboundedKey;
     this._selMaskRect = [rx, ry, rw, rh];
     return { tex: this._selMaskTex, rect: this._selMaskRect };
   }
@@ -3199,8 +3256,8 @@ export class GpuSumiSolver {
     if (locs.u_workOrigin) gl.uniform2f(locs.u_workOrigin, workX, workY);
     let active = false;
     let info = null;
-    if (!forceOff && engine?.activeSelectionPath) {
-      info = this._ensureSelectionMaskTex(engine);
+    if (!forceOff && hasActivePaintMask(engine)) {
+      info = this._ensureSelectionMaskTex(engine, workX, workY, WORK_RES, WORK_RES);
       active = !!info;
     }
     if (locs.u_selMask) {
@@ -8331,10 +8388,30 @@ export class GpuSumiSolver {
   }
 
   _applySelectionMaskToActiveTiles(engine) {
-    if (!this.ready || !this.active || !engine || !engine.activeSelectionPath || this.activeTiles.size === 0) return;
+    if (!this.ready || !this.active || !hasActivePaintMask(engine) || this.activeTiles.size === 0) return;
     const gl = this.gl;
     if (!gl || gl.isContextLost()) return;
-    const maskInfo = this._ensureSelectionMaskTex(engine);
+
+    const dirtyTiles = [];
+    let uMinX = Infinity, uMinY = Infinity, uMaxX = -Infinity, uMaxY = -Infinity;
+    this.activeTiles.forEach((t) => {
+      if (t && (t.dirty || t.wetTicks > 0 || t.loadedFromPassive)) {
+        dirtyTiles.push(t);
+        if (t.wx < uMinX) uMinX = t.wx;
+        if (t.wy < uMinY) uMinY = t.wy;
+        if (t.wx + TILE_SIZE > uMaxX) uMaxX = t.wx + TILE_SIZE;
+        if (t.wy + TILE_SIZE > uMaxY) uMaxY = t.wy + TILE_SIZE;
+      }
+    });
+    if (dirtyTiles.length === 0) return;
+
+    const maskInfo = this._ensureSelectionMaskTex(
+      engine,
+      uMinX,
+      uMinY,
+      Math.max(1, uMaxX - uMinX),
+      Math.max(1, uMaxY - uMinY)
+    );
     if (!maskInfo) return;
 
     const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
@@ -8345,14 +8422,6 @@ export class GpuSumiSolver {
     const wr = this.workRes;
     const activeParams = this.lastParams || {};
     const subKey = this._getSubCacheKey(engine, activeParams);
-
-    const dirtyTiles = [];
-    this.activeTiles.forEach((t) => {
-      if (t && (t.dirty || t.wetTicks > 0 || t.loadedFromPassive)) {
-        dirtyTiles.push(t);
-      }
-    });
-    if (dirtyTiles.length === 0) return;
 
     if (!this._ensureAux('progSelTileMask')) return;
     this.flushPendingSyncs(engine);
@@ -8472,6 +8541,7 @@ export class GpuSumiSolver {
         );
         gl.uniform1i(this.locSelTileMask.u_hasBefore, 0);
         gl.uniform1i(this.locSelTileMask.u_isFloatDry, 0);
+        gl.uniform1i(this.locSelTileMask.u_blendMask, 0);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this._selMaskFloatTmp.tex);
         gl.uniform1i(this.locSelTileMask.u_cur, 0);
@@ -8504,6 +8574,7 @@ export class GpuSumiSolver {
       );
       gl.uniform1i(this.locSelTileMask.u_hasBefore, hasBefDry ? 1 : 0);
       gl.uniform1i(this.locSelTileMask.u_isFloatDry, 1);
+      gl.uniform1i(this.locSelTileMask.u_blendMask, 0);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this._selMaskFloatTmp.tex);
       gl.uniform1i(this.locSelTileMask.u_cur, 0);
@@ -8535,6 +8606,7 @@ export class GpuSumiSolver {
       );
       gl.uniform1i(this.locSelTileMask.u_hasBefore, hasBefBase ? 1 : 0);
       gl.uniform1i(this.locSelTileMask.u_isFloatDry, 0);
+      gl.uniform1i(this.locSelTileMask.u_blendMask, 0);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texTileUnpremult.tex);
       gl.uniform1i(this.locSelTileMask.u_cur, 0);
@@ -9591,7 +9663,7 @@ export class GpuSumiSolver {
     const layer = this._smudgeLayer;
     const pid = this._smudgeProjId;
     const tr = this.tileRes;
-    const hasSel = !!(engine.activeSelectionPath && engine.drawSelectionMask);
+    const hasSel = hasActivePaintMask(engine);
     let selCanvas = null;
     let selCtx = null;
     let selTex = null;
@@ -9606,8 +9678,8 @@ export class GpuSumiSolver {
       gl.bindTexture(gl.TEXTURE_2D, selTex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, TILE_SIZE, TILE_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       curDryCopy = this._makeTexFBO(tr, tr, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST);
     }
@@ -9618,14 +9690,13 @@ export class GpuSumiSolver {
       const pKey = this._getPassiveKey(pid, layer, t.tx, t.ty);
 
       if (hasSel && selCtx && selTex) {
+        selCtx.setTransform(1, 0, 0, 1, 0, 0);
         selCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
-        engine.drawSelectionMask(selCtx, engine.activeSelectionPath, t.wx, t.wy);
-        const mImg = selCtx.getImageData(0, 0, TILE_SIZE, TILE_SIZE);
-        const md = mImg.data;
-        for (let mi = 0; mi < md.length; mi += 4) {
-          md[mi + 3] = md[mi + 3] >= 128 ? 255 : 0;
-        }
-        selCtx.putImageData(mImg, 0, 0);
+        selCtx.globalCompositeOperation = 'source-over';
+        selCtx.globalAlpha = 1.0;
+        selCtx.fillStyle = '#ffffff';
+        selCtx.fillRect(0, 0, TILE_SIZE, TILE_SIZE);
+        applySelectionMaskToCtx(engine, selCtx, t.wx, t.wy, 0, 0, TILE_SIZE, TILE_SIZE, 1, 'destination-in');
         gl.bindTexture(gl.TEXTURE_2D, selTex);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -9656,6 +9727,7 @@ export class GpuSumiSolver {
         gl.uniform4f(this.locSelTileMask.u_tileRect, t.wx, t.wy, TILE_SIZE, TILE_SIZE);
         gl.uniform4f(this.locSelTileMask.u_maskRect, t.wx, t.wy, TILE_SIZE, TILE_SIZE);
         gl.uniform1i(this.locSelTileMask.u_hasBefore, hasBef ? 1 : 0);
+        gl.uniform1i(this.locSelTileMask.u_blendMask, 1);
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, selTex);
         gl.uniform1i(this.locSelTileMask.u_mask, 2);
@@ -9840,6 +9912,7 @@ export class GpuSumiSolver {
         gl.uniform4f(this.locSelTileMask.u_tileRect, wx, wy, TILE_SIZE, TILE_SIZE);
         gl.uniform4f(this.locSelTileMask.u_maskRect, fMinX, fMinY, width, height);
         gl.uniform1i(this.locSelTileMask.u_hasBefore, 1);
+        gl.uniform1i(this.locSelTileMask.u_blendMask, 2);
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, maskTex);
         gl.uniform1i(this.locSelTileMask.u_mask, 2);
@@ -11115,8 +11188,11 @@ export class GpuSumiSolver {
     this._reconcileSubTile = null;
     this._selMaskFloatTmp = null;
     this._selMaskTex = null;
+    this._emptySelMaskTex = null;
     this._selMaskVer = -1;
+    this._selMaskStencilVer = null;
     this._selMaskPathRef = null;
+    this._selMaskUnboundedKey = null;
     this._selMaskCanvas = null;
     this._smudgeTipTex = null;
     this._smudgeTipVer = -1;

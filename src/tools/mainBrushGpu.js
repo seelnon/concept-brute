@@ -11,8 +11,8 @@
  *   tile sub-rects to Canvas2D on endStroke() with backupChunkLayer undo fidelity.
  */
 
-import { backupChunkLayer } from '../engine/backupPool.js';
-import { getCachedSelectionBounds } from './selection.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { hasActivePaintMask, getActivePaintMaskBounds } from './selection.js';
 import {
   compileSpecsAsync,
   ensureSpecsSync,
@@ -179,17 +179,19 @@ float evalTexturePattern(vec2 wp, int shape, float dens, float gs) {
 }
 
 void main() {
+  float selA = 1.0;
   if (u_hasSelMask == 1) {
     vec2 mUv = (v_worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
     if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0) discard;
-    if (texture(u_selMask, mUv).a < 0.5) discard;
+    selA = texture(u_selMask, mUv).a;
+    if (selA <= 0.002) discard;
   }
 
   if (u_mode == 3) {
     float rA = (u_reliefIsHighlight == 1)
       ? texture(u_highlightTex, v_uv).a
       : texture(u_shadowTex, v_uv).a;
-    float a = clamp(rA * v_gain * u_reliefWeight, 0.0, 1.0);
+    float a = clamp(rA * v_gain * u_reliefWeight * selA, 0.0, 1.0);
     if (a <= 0.001) discard;
     if (u_reliefIsHighlight == 1) {
       outColor = vec4(a, a, a, a);
@@ -211,7 +213,7 @@ void main() {
     maskA = circA * patA;
   }
 
-  float a = clamp(maskA * v_gain, 0.0, 1.0);
+  float a = clamp(maskA * v_gain * selA, 0.0, 1.0);
   if (a <= 0.001) discard;
   outColor = vec4(v_color.rgb * a, a);
 }
@@ -891,11 +893,11 @@ export class GpuMainBrushSolver {
     return true;
   }
 
-  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false) {
+  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false, rectPx = null) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = touched ? touched.wasEmpty : wasEmptyOverride;
-    backupChunkLayer(engine, chunk, id, {
+    backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
       wasEmpty
@@ -1168,7 +1170,7 @@ export class GpuMainBrushSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxX) + 2 - workX));
     const boxH = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxY) + 2 - workY));
 
-    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+    const selInfo = (hasActivePaintMask(engine) && this.gpuRenderer?.prepareWorkSelectionMask)
       ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
       : { mode: 'none', tex: null, rect: null };
     if (selInfo.mode === 'allOutside') return;
@@ -1421,8 +1423,8 @@ export class GpuMainBrushSolver {
   stepStamps(engine, stamps, flow, brushOpacity, tipCanvas = null, tipKey = null, reliefOpts = null) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !stamps || stamps.length === 0) return;
 
-    const selBounds = engine.activeSelectionPath ? getCachedSelectionBounds(engine) : null;
-    if (engine.activeSelectionPath && !selBounds) return;
+    const selBounds = hasActivePaintMask(engine) ? getActivePaintMaskBounds(engine) : null;
+    if (selBounds && selBounds.empty) return;
 
     this.lastBrushOpacity = Math.max(0.0, Math.min(1.0, brushOpacity));
     const texMode = !!engine.textureModeEnabled;
@@ -1612,7 +1614,15 @@ export class GpuMainBrushSolver {
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
 
-          this._ensureChunkBackup(engine, chunk, cx, cy, !!(chunk.isEmpty && chunk.isEmpty[layer]));
+          const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+          const dirtyRectPx = {
+            x: (ox - lx) * scale,
+            y: (oy - ly) * scale,
+            w: ow * scale,
+            h: oh * scale
+          };
+
+          this._ensureChunkBackup(engine, chunk, cx, cy, !!(chunk.isEmpty && chunk.isEmpty[layer]), dirtyRectPx);
 
           const ctx = chunk.ctxs[layer];
           ctx.save();
@@ -1625,10 +1635,8 @@ export class GpuMainBrushSolver {
           ctx.restore();
 
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          engine._markDirty(`${cx},${cy}`, layer, false);
-          if (keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer] && chunk.gpuDirty) {
-            chunk.gpuDirty[layer] = false;
-          }
+          const keepGpuClean = !!(keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer]);
+          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
         }
       }
     });

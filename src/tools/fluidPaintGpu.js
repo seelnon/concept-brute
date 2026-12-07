@@ -11,10 +11,10 @@
  * - Canvas2D chunk synchronization runs once on endStroke() with full Undo & Selection fidelity.
  */
 
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect } from '../engine/backupPool.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
-import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
+import { hasActivePaintMask, doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
 import {
   compileSpecsAsync,
   ensureSpecsSync,
@@ -87,11 +87,15 @@ uniform vec4 u_selMaskRect;
 
 ${GLSL_RYB_MIX}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 out vec4 outCarried;
@@ -219,11 +223,15 @@ uniform vec4 u_selMaskRect;
 ${GLSL_RYB_MIX}
 ${GLSL_SURFACE_BIOME_SAMPLER}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 layout(location = 0) out vec4 outPaint;
@@ -234,7 +242,8 @@ void main() {
   vec4 srcS = texture(u_state, v_uv);
 
   vec2 worldPos = u_simOrigin + gl_FragCoord.xy;
-  if (!inSelWorld(worldPos)) {
+  float selA = selMaskAlpha(worldPos);
+  if (selA <= 0.004) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -331,14 +340,14 @@ void main() {
 
   float trailFade = proj >= 0.0 ? 1.0 : max(0.0, 1.0 + proj * u_trailFeatherInv);
   float activeTipDrive = 0.25 + 0.75 * maxTipA;
-  vec2 vel = sDir * (u_dragAmp * activeTipDrive * slipVelMult)
+  vec2 vel = (sDir * (u_dragAmp * activeTipDrive * slipVelMult)
            + vec2(-rVec.y, rVec.x) * (invR * u_swirlAmp * w * mix(0.75, 1.35, u_surfSlip))
            + vec2(curlVx, curlVy) * (u_curlAmp * w)
-           + grainPush;
+           + grainPush) * selA;
   float vLen = length(vel);
   if (vLen > 4.5) vel *= (4.5 / vLen);
 
-  float m = clamp(u_advMixBase * slipAdvMult, 0.0, 0.85) * w * trailFade;
+  float m = clamp(u_advMixBase * slipAdvMult, 0.0, 0.85) * w * trailFade * selA;
   vec4 wetP = srcP;
   float wetH = srcS.r;
 
@@ -380,6 +389,7 @@ void main() {
       smoothStrand = smoothStrand * smoothStrand * (3.0 - 2.0 * smoothStrand);
       strandCoverage = maxTipA * smoothStrand;
     }
+    strandCoverage *= selA;
 
     float localDist = u_prevDistTotal + u_safeDist * tSeg;
     float prevCov = (localDist - srcS.b >= 0.0 && localDist - srcS.b < u_coverWindow) ? srcS.g : 0.0;
@@ -479,11 +489,15 @@ uniform vec4 u_selMaskRect;
 
 ${GLSL_RYB_MIX}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 layout(location = 0) out vec4 outPaint;
@@ -493,7 +507,8 @@ void main() {
   vec4 srcP = texture(u_paint, v_uv);
   vec4 srcS = texture(u_state, v_uv);
   vec2 wp = u_simOrigin + gl_FragCoord.xy;
-  if (!inSelWorld(wp)) {
+  float selA = selMaskAlpha(wp);
+  if (selA <= 0.004) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -518,7 +533,7 @@ void main() {
     if (d >= dotR) continue;
 
     float falloff = 1.0 - d / dotR;
-    float sa = sc.a * falloff * 0.85;
+    float sa = sc.a * falloff * 0.85 * selA;
     if (sa <= 0.004) continue;
 
     if (a <= 0.002) {
@@ -584,11 +599,15 @@ out vec4 outLit;
 
 ${GLSL_SURFACE_BIOME_SAMPLER}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 float sampleSelHeight(vec2 uv, float fallbackH) {
@@ -1296,13 +1315,13 @@ export class GpuFluidSolver {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
   }
 
-  _ensureBackedUp(engine, chunk, cx, cy, wasEmptyOverride = undefined) {
+  _ensureBackedUp(engine, chunk, cx, cy, wasEmptyOverride = undefined, rectPx = null) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = wasEmptyOverride !== undefined
       ? wasEmptyOverride
       : (touched ? touched.wasEmpty : undefined);
-    backupChunkLayer(engine, chunk, id, {
+    backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
       wasEmpty
@@ -1527,7 +1546,7 @@ export class GpuFluidSolver {
         const ow = ox2 - ox;
         const oh = oy2 - oy;
         if (ow <= 0 || oh <= 0) continue;
-        if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+        if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
         if (!chunk.gpuTextures) chunk.gpuTextures = new Array(engine.layerSettings.length).fill(null);
         if (!chunk.gpuDirty) chunk.gpuDirty = new Array(engine.layerSettings.length).fill(true);
@@ -2076,7 +2095,7 @@ export class GpuFluidSolver {
           const ow = ox2 - ox;
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
-          if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+          if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
           const ctx = chunk.ctxs[layer];
           const pxMinX = Math.max(0, Math.floor((ox - lx) * scale));
@@ -2087,7 +2106,8 @@ export class GpuFluidSolver {
           const pxH = pxMaxY - pxMinY;
           if (pxW <= 0 || pxH <= 0) continue;
 
-          this._ensureBackedUp(engine, chunk, cx, cy);
+          const dirtyRectPx = { x: pxMinX, y: pxMinY, w: pxW, h: pxH };
+          this._ensureBackedUp(engine, chunk, cx, cy, undefined, dirtyRectPx);
 
           ctx.save();
           ctx.beginPath();
@@ -2107,7 +2127,7 @@ export class GpuFluidSolver {
           ctx.restore();
 
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          engine._markDirty(`${cx},${cy}`, layer, false);
+          engine._markDirty(`${cx},${cy}`, layer, false, false, false, false, dirtyRectPx);
         }
       }
     }

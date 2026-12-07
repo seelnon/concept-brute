@@ -1,5 +1,5 @@
 import { wasmCore } from '../wasm/wasmBridge.js';
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect, readBackupImageData } from '../engine/backupPool.js';
 import { GpuLiquifySolver } from './liquifyGpu.js';
 
 function getGpuLiquifySolver(engine, opts = {}) {
@@ -65,11 +65,11 @@ export function whenLiquifyCommitsDone(engine, cb) {
  * Specifying { willReadFrequently: true } guarantees software RAM backing in modern browsers,
  * preventing GPU pipeline flushes and readback stalls.
  */
-function _ensureChunkBackup(engine, cx, cy) {
+function _ensureChunkBackup(engine, cx, cy, rectPx = null) {
     const chunk = engine._getChunk(cx, cy);
     if (!chunk) return null;
     const id = `${cx},${cy}`;
-    const backupData = backupChunkLayer(engine, chunk, id, {
+    const backupData = backupChunkRect(engine, chunk, id, rectPx, {
         layer: engine.activeLayer,
         willReadFrequently: true,
         needCanvas: true
@@ -103,18 +103,19 @@ function _stampWorldRegion(engine, stroke, minWorldX, maxWorldX, minWorldY, maxW
             const clipMaxY = Math.min(cly + chunkH, maxWorldY);
 
             if (clipMaxX > clipMinX && clipMaxY > clipMinY) {
-                const entry = _ensureChunkBackup(engine, cx, cy);
-                const backupData = entry ? entry.backupData : null;
                 const srcX = Math.round(clipMinX - clx);
                 const srcY = Math.round(clipMinY - cly);
                 const stampW = Math.round(clipMaxX - clipMinX);
                 const stampH = Math.round(clipMaxY - clipMinY);
-                const dstX = Math.round(clipMinX - stroke.originX);
-                const dstY = Math.round(clipMinY - stroke.originY);
-
-                if (stampW > 0 && stampH > 0 && backupData && backupData.ctx) {
-                    const imgData = backupData.ctx.getImageData(srcX, srcY, stampW, stampH);
-                    wasmCore.liquifySessionStampSrc(imgData.data, stampW, stampH, dstX, dstY);
+                if (stampW > 0 && stampH > 0) {
+                    const entry = _ensureChunkBackup(engine, cx, cy, { x: srcX, y: srcY, w: stampW, h: stampH });
+                    const backupData = entry ? entry.backupData : null;
+                    const dstX = Math.round(clipMinX - stroke.originX);
+                    const dstY = Math.round(clipMinY - stroke.originY);
+                    const imgData = backupData ? readBackupImageData(backupData, srcX, srcY, stampW, stampH) : null;
+                    if (imgData) {
+                        wasmCore.liquifySessionStampSrc(imgData.data, stampW, stampH, dstX, dstY);
+                    }
                 }
             }
         }
@@ -535,10 +536,13 @@ export function endLiquifyStroke(engine) {
         return;
     }
 
-    // Synchronize chunk GPU state cleanly for subsequent tools
-    if (engine.gpuRenderer && engine.gpuRenderer.supported && engine.chunks) {
-        engine.chunks.forEach(chunk => {
-            engine.gpuRenderer.markChunkLayerDirty(chunk, engine.activeLayer);
+    // Synchronize only dirty touched chunks if their GPU texture is missing
+    if (engine.gpuRenderer && engine.gpuRenderer.supported && engine.currentStrokeDirtyChunks) {
+        engine.currentStrokeDirtyChunks.forEach((_, id) => {
+            const chunk = engine.chunks.get(id);
+            if (chunk && (!chunk.gpuTextures || !chunk.gpuTextures[engine.activeLayer])) {
+                engine.gpuRenderer.markChunkLayerDirty(chunk, engine.activeLayer);
+            }
         });
     }
 

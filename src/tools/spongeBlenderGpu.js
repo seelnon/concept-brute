@@ -15,7 +15,8 @@
 
 import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { GLSL_SURFACE_BIOME_SAMPLER } from '../engine/canvasSurfaceGpu.js';
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { hasActivePaintMask, fillSelectionMaskForRect } from './selection.js';
 
 export const SPONGE_GRID_N = 6;
 export const SPONGE_ZONES = SPONGE_GRID_N * SPONGE_GRID_N; // 36 spatial belly cells
@@ -129,11 +130,15 @@ uniform float u_prevDistTotal;
 
 ${GLSL_RYB_MIX}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 out vec4 outRes;
@@ -164,16 +169,15 @@ void main() {
     return;
   }
 
-  // Non-destructive capillary internal wicking across 6x6 neighboring foam zones:
-  // Loaded zones spread pigment and fluid into adjacent drier zones without letting
-  // empty rim zones erase stored belly paint.
+  // Conservative capillary internal wicking across 6x6 neighboring foam zones:
+  // Active valid tip neighbors share volume via discrete diffusion (total sponge mass conserved).
   int gx = idx % ${SPONGE_GRID_N};
   int gy = idx / ${SPONGE_GRID_N};
   float dampness = clamp(u_viscosity, 0.0, 1.0);
   float stepMove = (u_prevDistTotal <= 0.001)
-    ? 0.85
+    ? 0.50
     : clamp(u_safeDist / max(1.6, u_radius * 0.18), 0.10, 1.0);
-  float wickRate = clamp((0.06 + dampness * 0.24) * stepMove, 0.02, 0.34);
+  float wickRate = clamp(dampness * 0.14 * stepMove, 0.0, 0.16);
 
   vec4 wickWAccum = vec4(0.0);
   vec3 wickRAccum = vec3(0.0);
@@ -181,6 +185,7 @@ void main() {
   float wickVolSum = 0.0;
   float wickHSum = 0.0;
   float wickWetSum = 0.0;
+  float activeNbrW = 0.0;
   float loadedW = 0.0;
 
   ivec2 nOff[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
@@ -192,10 +197,13 @@ void main() {
     vec4 np = texelFetch(u_reservoirPrev, ivec2(nIdx, 0), 0);
     vec4 nz = texelFetch(u_reservoirPrev, ivec2(nIdx, 1), 0);
     float nw = clamp(texelFetch(u_clumpTex, ivec2(nIdx, 1), 0).x, 0.0, 1.0);
-    if (nw <= 0.015 || np.a <= 0.004) continue;
+    if (nw <= 0.015) continue;
+
+    activeNbrW += nw;
+    wickVolSum += np.a * nw;
+    if (np.a <= 0.004) continue;
 
     float cw = nw * (0.25 + 0.75 * np.a);
-    wickVolSum += np.a * cw;
     wickHSum += max(0.0, nz.r) * cw;
     wickWetSum += clamp(nz.g, 0.0, 1.0) * cw;
     loadedW += cw;
@@ -211,29 +219,36 @@ void main() {
     wickW += cColW;
   }
 
-  if (loadedW > 0.004 && wickW > 0.002) {
-    float avgNVol = wickVolSum / loadedW;
-    float avgNH = wickHSum / loadedW;
-    float avgNWet = wickWetSum / loadedW;
-    float invWickW = 1.0 / wickW;
-    vec3 avgNCol = (u_physicalMix == 1)
-      ? mixboxFromAccum(wickWAccum, wickRAccum, invWickW)
-      : clamp(wickRAccum * invWickW, 0.0, 1.0);
+  if (wickRate > 0.001 && activeNbrW > 0.004) {
+    float meanAllNbrVol = wickVolSum / activeNbrW;
+    float nextWickVol = mix(resVol, meanAllNbrVol, wickRate);
+    float volInflow = max(0.0, nextWickVol - resVol);
+    resVol = nextWickVol;
 
-    if (resVol <= 0.006) {
-      float inVol = avgNVol * wickRate * 0.85;
-      resVol = inVol;
-      resCol = avgNCol;
-      resH = avgNH * 0.85;
-      resWet = avgNWet * 0.85;
-    } else {
-      float volDiff = avgNVol - resVol;
-      float vMix = (volDiff > 0.0) ? (wickRate * 0.85) : (wickRate * 0.18);
-      resVol = mix(resVol, avgNVol, vMix);
-      resH = mix(resH, avgNH, wickRate * 0.45);
-      resWet = mix(resWet, avgNWet, wickRate * 0.55);
-      float cMix = wickRate * clamp(avgNVol / max(resVol + avgNVol, 0.001), 0.12, 0.82);
-      resCol = mixPaintCol(resCol, avgNCol, cMix, u_physicalMix);
+    if (loadedW > 0.004 && wickW > 0.002 && volInflow > 0.0002) {
+      float avgNH = wickHSum / loadedW;
+      float avgNWet = wickWetSum / loadedW;
+      float invWickW = 1.0 / wickW;
+      vec3 avgNCol = (u_physicalMix == 1)
+        ? mixboxFromAccum(wickWAccum, wickRAccum, invWickW)
+        : clamp(wickRAccum * invWickW, 0.0, 1.0);
+
+      if (resVol - volInflow <= 0.004) {
+        resCol = avgNCol;
+        resH = avgNH * 0.85;
+        resWet = avgNWet * 0.85;
+      } else {
+        float cMix = clamp(volInflow / max(resVol, 0.001), 0.0, 0.65);
+        resCol = mixPaintCol(resCol, avgNCol, cMix, u_physicalMix);
+        resH = mix(resH, avgNH, cMix * 0.75);
+        resWet = mix(resWet, avgNWet, cMix * 0.85);
+      }
+    }
+    if (resVol <= 0.002) {
+      resVol = 0.0;
+      resCol = vec3(0.0);
+      resH = 0.0;
+      resWet = 0.0;
     }
   }
 
@@ -282,16 +297,18 @@ void main() {
 
   float squish = clamp(u_pressure * (0.40 + 0.75 * u_pressureCrush), 0.0, 1.0);
   float travelRatio = (u_prevDistTotal <= 0.001)
-    ? 0.90
-    : clamp(u_safeDist / max(1.6, u_radius * 0.16), 0.14, 1.0);
+    ? 0.55
+    : clamp(u_safeDist / max(1.6, u_radius * 0.16), 0.12, 1.0);
   float meanA = sampleCount > 0.0 ? (pickA / sampleCount) : 0.0;
   float meanRealA = sampleCount > 0.0 ? (realPaintA / sampleCount) : 0.0;
   float absorbPower = clamp(
-    (0.28 + 0.68 * u_pickupRatio) * (0.45 + 0.55 * max(u_pressure, squish)) * (0.65 + 0.35 * dampness) * (0.35 + 0.65 * zoneWeight),
-    0.04,
-    0.94
+    u_pickupRatio * (0.28 + 0.62 * max(u_pressure, squish)) * (0.55 + 0.45 * dampness) * (0.35 + 0.65 * zoneWeight),
+    0.0,
+    0.72
   );
 
+  bool didAbsorbUp = false;
+  float capTarget = 0.0;
   if (pickW > 0.008 && meanA > 0.015 && u_pickupRatio > 0.005) {
     float invPickW = 1.0 / pickW;
     vec3 pickedCol = (u_physicalMix == 1)
@@ -299,30 +316,32 @@ void main() {
       : clamp(pickRAccum * invPickW, 0.0, 1.0);
     float avgCanvasH = pickA > 0.01 ? (pickH / pickA) : 0.0;
     float avgCanvasWet = pickA > 0.01 ? (pickWet / pickA) : 0.0;
-    float thickGain = (u_stackHeight == 1) ? clamp(avgCanvasH * 0.16, 0.0, 0.28) : 0.0;
+    float thickGain = (u_stackHeight == 1) ? clamp(avgCanvasH * 0.05, 0.0, 0.12) * meanA : 0.0;
 
-    float absorbStep = clamp(absorbPower * travelRatio, 0.05, 0.88);
-    float covFactor = smoothstep(0.015, 0.60, meanA);
-    float capTarget = clamp(covFactor * (0.68 + 0.32 * u_pickupRatio) + thickGain * u_pickupRatio, 0.0, 0.96);
+    float absorbStep = clamp(absorbPower * travelRatio, 0.02, 0.55);
+    float covFactor = clamp(meanA, 0.0, 1.0);
+    capTarget = clamp(covFactor * (0.35 + 0.65 * u_pickupRatio) + thickGain * u_pickupRatio, 0.0, 0.96);
 
-    float nextVol = (resVol < capTarget)
+    didAbsorbUp = resVol < capTarget;
+    float nextVol = didAbsorbUp
       ? mix(resVol, capTarget, absorbStep)
-      : mix(resVol, capTarget, absorbStep * 0.07);
+      : mix(resVol, capTarget, absorbStep * 0.15);
 
     if (resVol <= 0.012) {
       resCol = pickedCol;
       resH = avgCanvasH;
       resWet = max(avgCanvasWet, dampness * 0.35);
     } else {
-      float colTransfer = clamp(absorbStep * (0.42 + 0.58 * covFactor), 0.05, 0.84);
+      float colTransfer = clamp(absorbStep * (0.35 + 0.65 * covFactor), 0.03, 0.72);
       resCol = mixPaintCol(resCol, pickedCol, colTransfer, u_physicalMix);
-      resH = mix(resH, avgCanvasH, clamp(absorbStep * 0.62, 0.05, 0.72));
-      resWet = mix(resWet, max(avgCanvasWet, dampness * 0.35), clamp(absorbStep * 0.72, 0.05, 0.78));
+      resH = mix(resH, avgCanvasH, clamp(absorbStep * 0.58, 0.04, 0.65));
+      resWet = mix(resWet, max(avgCanvasWet, dampness * 0.35), clamp(absorbStep * 0.65, 0.04, 0.72));
     }
     resVol = clamp(nextVol, 0.0, 0.96);
-  } else if (resVol > 0.002 && u_depleteEnabled == 1) {
+  }
+  if (!didAbsorbUp && resVol > 0.002 && u_depleteEnabled == 1 && meanRealA < 0.45 && resVol > capTarget) {
     // Distance-consistent gentle release onto blank/thin canvas (soft knife carry span)
-    float emptyFrac = clamp(1.0 - meanRealA * 2.0, 0.0, 1.0);
+    float emptyFrac = clamp(1.0 - meanRealA * 2.2, 0.0, 1.0);
     float sizeScale = clamp((u_radius * 2.0) / 50.0, 0.45, 2.5);
     float carrySpan = max(85.0, max(120.0, u_loadSpan) * 0.42 * sizeScale * mix(0.60, 1.45, max(u_pickupRatio, dampness * 0.65)));
     float pressMult = 0.65 + 0.55 * max(u_pressure, squish);
@@ -415,11 +434,15 @@ uniform int u_nSteps;
 ${GLSL_RYB_MIX}
 ${GLSL_SURFACE_BIOME_SAMPLER}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 vec2 hash22(vec2 p) {
@@ -463,7 +486,8 @@ void main() {
   vec4 srcS = texture(u_state, v_uv);
 
   vec2 wp = u_simOrigin + gl_FragCoord.xy;
-  if (!inSelWorld(wp)) {
+  float selA = selMaskAlpha(wp);
+  if (selA <= 0.004) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -605,70 +629,19 @@ void main() {
     bellyWet /= wSum;
   }
 
-  // Global sponge mean across loaded zones (capillary sharing across the soft foam face)
-  vec4 meanBellyWAccum = vec4(0.0);
-  vec3 meanBellyRAccum = vec3(0.0);
-  float meanBellyW = 0.0;
-  float meanBellyVolSum = 0.0;
-  float meanBellyHSum = 0.0;
-  float meanBellyWetSum = 0.0;
-  float activeZones = 0.0;
-  float maxBellyVol = bellyVol;
-
-  for (int i = 0; i < ${SPONGE_ZONES}; i++) {
-    vec4 zr = texelFetch(u_reservoir, ivec2(i, 0), 0);
-    vec4 zz = texelFetch(u_reservoir, ivec2(i, 1), 0);
-    float zw = clamp(texelFetch(u_clumpTex, ivec2(i, 1), 0).x, 0.0, 1.0);
-    if (zw > 0.015) {
-      activeZones += zw;
-      meanBellyVolSum += zr.a * zw;
-    }
-    maxBellyVol = max(maxBellyVol, zr.a);
-    if (zr.a > 0.004) {
-      float cw = zr.a * max(0.2, zw);
-      if (u_physicalMix == 1) {
-        MixboxLatent lat = mixboxToLatent(zr.rgb);
-        meanBellyWAccum += lat.w * cw;
-        meanBellyRAccum += lat.r * cw;
-      } else {
-        meanBellyRAccum += zr.rgb * cw;
-      }
-      meanBellyW += cw;
-      meanBellyHSum += max(0.0, zz.r) * cw;
-      meanBellyWetSum += clamp(zz.g, 0.0, 1.0) * cw;
-    }
-  }
-
-  float meanBellyVol = activeZones > 0.01 ? clamp(meanBellyVolSum / activeZones, 0.0, 1.0) : bellyVol;
-  float meanBellyH = meanBellyW > 0.004 ? (meanBellyHSum / meanBellyW) : bellyH;
-  float meanBellyWet = meanBellyW > 0.004 ? (meanBellyWetSum / meanBellyW) : bellyWet;
-
   vec3 bellyCol = vec3(0.0);
-  bool hasBellyPaint = (localBellyW > 0.001) || (meanBellyW > 0.004);
-  if (localBellyW > 0.001) {
+  bool hasBellyPaint = (localBellyW > 0.001) && (bellyVol > 0.003);
+  if (hasBellyPaint) {
     float invLB = 1.0 / localBellyW;
     bellyCol = (u_physicalMix == 1)
       ? mixboxFromAccum(localBellyWAccum, localBellyRAccum, invLB)
       : clamp(localBellyRAccum * invLB, 0.0, 1.0);
   }
-  if (meanBellyW > 0.004) {
-    float invMB = 1.0 / meanBellyW;
-    vec3 gCol = (u_physicalMix == 1)
-      ? mixboxFromAccum(meanBellyWAccum, meanBellyRAccum, invMB)
-      : clamp(meanBellyRAccum * invMB, 0.0, 1.0);
-    if (localBellyW <= 0.001) {
-      bellyCol = gCol;
-    } else {
-      float dampMix = clamp(0.18 + 0.48 * u_viscosity, 0.18, 0.66);
-      bellyCol = mixPaintCol(bellyCol, gCol, dampMix, u_physicalMix);
-    }
-  }
 
   float dampness = clamp(u_viscosity, 0.0, 1.0);
-  float wickReach = mix(0.28, 0.64, dampness);
-  float effBellyVol = clamp(mix(bellyVol, max(bellyVol, meanBellyVol), wickReach), 0.0, 1.0);
-  float effBellyH = mix(bellyH, max(bellyH, meanBellyH), wickReach);
-  float effBellyWet = mix(bellyWet, max(bellyWet, meanBellyWet), wickReach);
+  float effBellyVol = clamp(bellyVol, 0.0, 1.0);
+  float effBellyH = bellyH;
+  float effBellyWet = bellyWet;
 
   // Motion & drag classification
   float strokeMotion = clamp(u_prevDistTotal / max(3.5, u_radius * 0.22), 0.0, 1.0);
@@ -808,7 +781,7 @@ void main() {
   float nbAvgH = nbCount > 0.001 ? max(0.0, nbHSum / nbCount) : max(0.0, srcS.r);
   float nbAvgWet = nbCount > 0.001 ? clamp(nbWetSum / nbCount, 0.0, 1.0) : srcS.g;
 
-  if (srcP.a <= 0.002 && nbAvgA <= 0.002 && advP.a <= 0.002 && effBellyVol <= 0.003 && maxBellyVol <= 0.003) {
+  if (srcP.a <= 0.002 && nbAvgA <= 0.002 && advP.a <= 0.002 && effBellyVol <= 0.003) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -834,7 +807,7 @@ void main() {
     ? mix(1.0, mix(0.28, 1.0, toothPass), clamp(resistVal * u_surfToothWeight * surfExpose, 0.0, 0.90))
     : 1.0;
 
-  float effContact = clamp(contactW * toothCatch, 0.0, 1.0);
+  float effContact = clamp(contactW * toothCatch * selA, 0.0, 1.0);
 
   // Fuse dragged upstream foam paint (advP), local radial average (nbCol), and carried sponge belly color
   bool hasNbCol = (nbColW > 0.002) || (srcP.a > 0.012);
@@ -868,12 +841,12 @@ void main() {
     ? mixPaintCol(nbCol, bellyCol, mix(1.0, bellyRatio, canvasColorTrust), u_physicalMix)
     : nbCol;
 
-  // Soft-knife homogenization rate + gentle carried belly film target for empty canvas distribution
+  // Soft-knife homogenization rate + proportional carried belly film target for empty canvas distribution
   float homogenizeRate = clamp(effContact * wakeRate * (0.38 + 0.56 * dampness) * (0.62 + 0.38 * squish), 0.0, 0.92);
-  float bellyStrength = smoothstep(0.005, 0.055, effBellyVol) * mix(0.28, 0.90, pow(effBellyVol, 0.62));
-  float softKnifeFilm = bellyStrength * (0.58 + 0.42 * max(u_pressure, squish)) * (0.45 + 0.55 * u_pickupRatio);
+  float bellyStrength = smoothstep(0.004, 0.030, effBellyVol) * clamp(effBellyVol * 0.92, 0.0, 0.92);
+  float softKnifeFilm = bellyStrength * (0.45 + 0.55 * max(u_pressure, squish)) * (0.35 + 0.65 * u_pickupRatio);
   float movedSrcA = mix(nbAvgA, max(nbAvgA, advP.a), advShare);
-  float dragEdgeCarry = clamp(movedSrcA * (0.48 + 0.46 * max(dampness, dragWeight * 0.55)), 0.0, 0.88);
+  float dragEdgeCarry = clamp(min(movedSrcA * (0.45 + 0.45 * max(dampness, dragWeight * 0.55)), max(nbAvgA, advP.a) * 0.92), 0.0, 0.88);
   float targetCoatA = clamp(max(softKnifeFilm, dragEdgeCarry) * effContact, 0.0, 0.94);
 
   vec4 finalP = srcP;
@@ -915,7 +888,7 @@ void main() {
 
     float wallPeak = (rawFoam - 0.52) * 2.0;
     float stippleDepth = clamp(u_poreDepth, 0.0, 1.0);
-    float poreHMod = tipCov * wakeRate * toothCatch;
+    float poreHMod = tipCov * wakeRate * toothCatch * selA;
     float baseDab = (eqH > 0.04)
       ? (wallPeak * stippleDepth * 0.10 * poreHMod * min(1.0, eqH * 0.35) * (1.0 - dragWeight * 0.85))
       : 0.0;
@@ -1072,6 +1045,7 @@ export function runCpuSpongeFallbackStep(engine, to, radius, opacity, pressureCr
   const minY = Math.floor(to.y - r);
   const maxX = Math.ceil(to.x + r);
   const maxY = Math.ceil(to.y + r);
+  const hasMask = hasActivePaintMask(engine);
   const sCX = engine.isStatic ? 0 : Math.floor(minX / engine.chunkSize);
   const eCX = engine.isStatic ? 0 : Math.floor(maxX / engine.chunkSize);
   const sCY = engine.isStatic ? 0 : Math.floor(minY / engine.chunkSize);
@@ -1085,7 +1059,6 @@ export function runCpuSpongeFallbackStep(engine, to, radius, opacity, pressureCr
     for (let cy = sCY; cy <= eCY; cy++) {
       const chunk = engine._getChunk(cx, cy);
       if (!chunk || !chunk.ctxs || !chunk.ctxs[layer]) continue;
-      backupChunkLayer(engine, chunk, `${cx},${cy}`, { layer, dirtyIsEmpty: false });
       const ctx = chunk.ctxs[layer];
       const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
       const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
@@ -1098,6 +1071,15 @@ export function runCpuSpongeFallbackStep(engine, to, radius, opacity, pressureCr
       const bh = y1 - y0;
       if (bw <= 2 || bh <= 2) continue;
 
+      let maskArr = null;
+      if (hasMask) {
+        maskArr = new Float32Array(bw * bh);
+        const anyInside = fillSelectionMaskForRect(engine, x0 + lx, y0 + ly, bw, bh, maskArr);
+        if (!anyInside) continue;
+      }
+
+      const dirtyRectPx = { x: x0, y: y0, w: bw, h: bh };
+      backupChunkRect(engine, chunk, `${cx},${cy}`, dirtyRectPx, { layer, dirtyIsEmpty: false });
       const img = ctx.getImageData(x0, y0, bw, bh);
       const src = new Uint8ClampedArray(img.data);
       const dst = img.data;
@@ -1107,6 +1089,8 @@ export function runCpuSpongeFallbackStep(engine, to, radius, opacity, pressureCr
         const wy = y0 + py + ly;
         const dy = wy - to.y;
         for (let px = 0; px < bw; px++) {
+          const selM = maskArr ? maskArr[py * bw + px] : 1.0;
+          if (selM <= 0.004) continue;
           const wx = x0 + px + lx;
           const dx = wx - to.x;
           const dist = Math.hypot(dx, dy);
@@ -1115,7 +1099,7 @@ export function runCpuSpongeFallbackStep(engine, to, radius, opacity, pressureCr
           const fall = 1.0 - dist / r;
           const h = hash2dJs(Math.floor(wx / 3), Math.floor(wy / 3));
           const pore = 1.0 - poreContrast * (h > 0.65 ? 0.85 : 0.0);
-          const w = fall * pore * mixRate;
+          const w = fall * pore * mixRate * selM;
           if (w <= 0.01) continue;
 
           let accR = 0;
@@ -1151,7 +1135,7 @@ export function runCpuSpongeFallbackStep(engine, to, radius, opacity, pressureCr
       }
       ctx.putImageData(img, x0, y0);
       if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-      engine._markDirty(`${cx},${cy}`, layer, false);
+      engine._markDirty(`${cx},${cy}`, layer, false, false, false, false, dirtyRectPx);
     }
   }
 }

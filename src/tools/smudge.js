@@ -1,6 +1,6 @@
 import { isMobileDevice, mixRgb255Ryb } from '../colorUtils.js';
 import { GpuSmudgeSolver } from './smudgeGpu.js';
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect } from '../engine/backupPool.js';
 import {
   paintSmudgeOnChunks as paintBruteSmudgeChunks,
   startSmudgeStroke as startBruteSmudgeStroke
@@ -226,9 +226,9 @@ function sampleTipMask(fx, fy) {
   return v0 * (1.0 - ty) + v1 * ty;
 }
 
-function ensureChunkBackup(engine, chunk, cx, cy) {
+function ensureChunkBackup(engine, chunk, cx, cy, rectPx = null) {
   const id = `${cx},${cy}`;
-  backupChunkLayer(engine, chunk, id, { layer: engine.activeLayer, dirtyIsEmpty: false });
+  backupChunkRect(engine, chunk, id, rectPx, { layer: engine.activeLayer, dirtyIsEmpty: false });
 }
 
 function ensureSmudgeTile(engine, tx, ty) {
@@ -475,7 +475,6 @@ function writePatch(engine, boxX, boxY, boxW, boxH, alphaLock) {
     for (let cy = sCY; cy <= eCY; cy++) {
       const chunk = engine._getChunk(cx, cy);
       if (!chunk) continue;
-      ensureChunkBackup(engine, chunk, cx, cy);
 
       const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
       const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
@@ -486,6 +485,14 @@ function writePatch(engine, boxX, boxY, boxW, boxH, alphaLock) {
       const ow = ox2 - ox;
       const oh = oy2 - oy;
       if (ow <= 0 || oh <= 0) continue;
+
+      const scale = engine.isStatic ? (engine.dpiScale || 1.0) : 1.0;
+      const pxX = Math.max(0, Math.floor((ox - lx) * scale));
+      const pxY = Math.max(0, Math.floor((oy - ly) * scale));
+      const pxW = Math.min(chunk.canvases[layer].width - pxX, Math.ceil(ow * scale));
+      const pxH = Math.min(chunk.canvases[layer].height - pxY, Math.ceil(oh * scale));
+      const dirtyRectPx = (pxW > 0 && pxH > 0) ? { x: pxX, y: pxY, w: pxW, h: pxH } : null;
+      ensureChunkBackup(engine, chunk, cx, cy, dirtyRectPx);
 
       const srcX = ox - boxX;
       const srcY = oy - boxY;
@@ -508,21 +515,16 @@ function writePatch(engine, boxX, boxY, boxW, boxH, alphaLock) {
 
       if (chunk.isEmpty) chunk.isEmpty[layer] = false;
       const id = `${cx},${cy}`;
-      engine._markDirty(id, layer, false);
+      engine._markDirty(id, layer, false, false, false, false, dirtyRectPx);
 
       if (engine.gpuRenderer) {
         if (typeof engine.gpuRenderer.updateChunkTextureSubRegion === 'function') {
-          const scale = engine.isStatic ? (engine.dpiScale || 1.0) : 1.0;
-          const pxX = Math.max(0, Math.floor(dstX * scale));
-          const pxY = Math.max(0, Math.floor(dstY * scale));
-          const pxW = Math.min(chunk.canvases[layer].width - pxX, Math.ceil(ow * scale));
-          const pxH = Math.min(chunk.canvases[layer].height - pxY, Math.ceil(oh * scale));
           if (pxW > 0 && pxH > 0) {
             const subImg = lCtx.getImageData(pxX, pxY, pxW, pxH);
             engine.gpuRenderer.updateChunkTextureSubRegion(chunk, layer, pxX, pxY, pxW, pxH, subImg);
           }
         } else {
-          engine.gpuRenderer.markChunkLayerDirty(chunk, layer);
+          engine.gpuRenderer.markChunkLayerDirty(chunk, layer, dirtyRectPx);
         }
       }
     }

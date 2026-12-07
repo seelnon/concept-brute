@@ -1,6 +1,6 @@
 import { GpuDryBrushSolver } from './dryBrushGpu.js';
-import { backupChunkLayer } from '../engine/backupPool.js';
-import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { doesBoxIntersectSelection, applySelectionMaskToCtx, hasActivePaintMask } from './selection.js';
 import { TOOLS } from '../constants.js';
 import { FollowStrokeAngleTracker } from './followAngle.js';
 
@@ -1254,6 +1254,9 @@ function _paintCpuFallback(engine, segments, colorHex) {
   const sCY = engine.isStatic ? 0 : Math.floor(minY / engine.chunkSize);
   const eCY = engine.isStatic ? 0 : Math.floor(maxY / engine.chunkSize);
 
+  const hasMask = hasActivePaintMask(engine);
+  const scale = engine.isStatic ? (engine.dpiScale || 1.0) : 1.0;
+
   for (let cx = sCX; cx <= eCX; cx++) {
     for (let cy = sCY; cy <= eCY; cy++) {
       const chunk = engine._getChunk(cx, cy);
@@ -1262,46 +1265,87 @@ function _paintCpuFallback(engine, segments, colorHex) {
 
       const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
       const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
-      if (!doesBoxIntersectSelection(engine, lx, ly, chunk.width, chunk.height)) continue;
+      if (hasMask && !doesBoxIntersectSelection(engine, lx, ly, lx + chunk.width, ly + chunk.height)) continue;
 
-      backupChunkLayer(engine, chunk, `${cx},${cy}`, { layer, dirtyIsEmpty: false });
+      const ox = Math.max(lx, minX);
+      const oy = Math.max(ly, minY);
+      const ox2 = Math.min(lx + chunk.width, maxX);
+      const oy2 = Math.min(ly + chunk.height, maxY);
+      const dirtyRectPx = (ox2 > ox && oy2 > oy)
+        ? { x: (ox - lx) * scale, y: (oy - ly) * scale, w: (ox2 - ox) * scale, h: (oy2 - oy) * scale }
+        : null;
+
+      backupChunkRect(engine, chunk, `${cx},${cy}`, dirtyRectPx, { layer, dirtyIsEmpty: false });
       const ctx = chunk.ctxs[layer];
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, chunk.width, chunk.height);
-      ctx.clip();
-      applySelectionMaskToCtx(engine, ctx, lx, ly);
-      ctx.globalCompositeOperation = isEraser ? 'destination-out' : (alphaLock ? 'source-atop' : 'source-over');
-      ctx.fillStyle = isEraser ? '#000000' : (colorHex || engine.brush?.color || '#1c1c1c');
+      let targetCtx = ctx;
+      let scCanvas = null;
+      const cwPx = chunk.canvases[layer]?.width || Math.round(chunk.width * scale);
+      const chPx = chunk.canvases[layer]?.height || Math.round(chunk.height * scale);
+
+      if (hasMask) {
+        if (!engine._dryBrushCpuMaskScratch) {
+          engine._dryBrushCpuMaskScratch = document.createElement('canvas');
+        }
+        scCanvas = engine._dryBrushCpuMaskScratch;
+        if (scCanvas.width !== cwPx || scCanvas.height !== chPx) {
+          scCanvas.width = cwPx;
+          scCanvas.height = chPx;
+        }
+        targetCtx = scCanvas.getContext('2d', { alpha: true });
+        targetCtx.save();
+        targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+        targetCtx.clearRect(0, 0, cwPx, chPx);
+        targetCtx.setTransform(scale, 0, 0, scale, 0, 0);
+        targetCtx.globalCompositeOperation = 'source-over';
+        targetCtx.fillStyle = isEraser ? '#000000' : (colorHex || engine.brush?.color || '#1c1c1c');
+      } else {
+        targetCtx.save();
+        targetCtx.beginPath();
+        targetCtx.rect(0, 0, chunk.width, chunk.height);
+        targetCtx.clip();
+        targetCtx.globalCompositeOperation = isEraser ? 'destination-out' : (alphaLock ? 'source-atop' : 'source-over');
+        targetCtx.fillStyle = isEraser ? '#000000' : (colorHex || engine.brush?.color || '#1c1c1c');
+      }
 
       for (let i = 0; i < segments.length; i++) {
         const s = segments[i];
         const effTooth = Math.min(1.0, tooth * (0.42 + 0.58 * s.pressure) + s.pressure * 0.28);
         const peakProb = Math.min(1.0, (0.30 + 0.70 * s.pressure) * (0.48 + 0.52 * effTooth) * (0.72 + 0.28 * wax));
         if (s.shapeMode === 3 && ((i + Math.floor(s.seed * 13)) % 2 === 1)) continue;
-        ctx.globalAlpha = isEraser
+        targetCtx.globalAlpha = isEraser
           ? Math.max(0.08, Math.min(0.85, s.gain * (0.35 + 0.65 * s.pressure) * 0.65))
           : Math.max(0.05, Math.min(0.95, s.gain * (0.28 + 0.72 * Math.pow(softDoubled * 0.65, 0.75)) * peakProb * 0.58));
-        ctx.save();
-        ctx.translate(s.x1 - lx, s.y1 - ly);
-        ctx.rotate(s.angleRad);
+        targetCtx.save();
+        targetCtx.translate(s.x1 - lx, s.y1 - ly);
+        targetCtx.rotate(s.angleRad);
         const hw = s.halfW * (1 + s.wearFlat * 0.65);
         const hh = s.halfH * (1 - s.wearFlat * 0.15);
         if (s.shapeMode === 1) {
-          ctx.beginPath();
-          ctx.moveTo(0, -hh);
-          ctx.lineTo(hw, hh);
-          ctx.lineTo(-hw, hh);
-          ctx.closePath();
-          ctx.fill();
+          targetCtx.beginPath();
+          targetCtx.moveTo(0, -hh);
+          targetCtx.lineTo(hw, hh);
+          targetCtx.lineTo(-hw, hh);
+          targetCtx.closePath();
+          targetCtx.fill();
         } else {
-          ctx.fillRect(-hw, -hh, hw * 2, hh * 2);
+          targetCtx.fillRect(-hw, -hh, hw * 2, hh * 2);
         }
+        targetCtx.restore();
+      }
+      targetCtx.restore();
+
+      if (hasMask && scCanvas) {
+        const anyInside = applySelectionMaskToCtx(engine, targetCtx, lx, ly, 0, 0, cwPx, chPx, scale, 'destination-in');
+        if (!anyInside) continue;
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1.0;
+        ctx.globalCompositeOperation = isEraser ? 'destination-out' : (alphaLock ? 'source-atop' : 'source-over');
+        ctx.drawImage(scCanvas, 0, 0);
         ctx.restore();
       }
-      ctx.restore();
       if (!isEraser && chunk.isEmpty) chunk.isEmpty[layer] = false;
-      engine._markDirty(`${cx},${cy}`, layer);
+      engine._markDirty(`${cx},${cy}`, layer, false, false, false, false, dirtyRectPx);
     }
   }
 }

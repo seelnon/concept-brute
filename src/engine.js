@@ -34,7 +34,7 @@ import { endEraserStroke, cancelEraserStroke, flushEraserCaches } from './tools/
 import { endMainBrushStroke, cancelMainBrushStroke, flushMainBrushCaches } from './tools/mainBrushGpu.js';
 import { isMobileDevice, hexToRgb } from './colorUtils.js';
 import {
-  backupChunkLayer,
+  backupChunkRect,
   captureLayerSnapshot,
   restoreBackupToLayer,
   releaseBackupCanvas,
@@ -897,7 +897,7 @@ export class Engine {
   _initEvents() {
     const isUiElement = (el) => {
         if (!(el instanceof Element)) return false;
-        return Boolean(el.closest('.ui-panel, .tool-btn, .brutal-btn, .dots-btn, #top-bar, #top-bar-ref, #selection-mode-toolbar, .brutal-range, button, input, select, textarea, #recording-selection-box, .rec-handle, #modal-new-project, #modal-export, #modal-ref-editor, #modal-surface-creator, #modal-color-studio, #modal-layer-color, #modal-layer-branches'));
+        return Boolean(el.closest('.ui-panel, .tool-btn, .brutal-btn, .dots-btn, #top-bar, #top-bar-ref, #selection-mode-toolbar, #stencil-top-handle-bar, .stencil-corner-handle, .brutal-range, button, input, select, textarea, #recording-selection-box, .rec-handle, #modal-new-project, #modal-export, #modal-ref-editor, #modal-surface-creator, #modal-color-studio, #modal-layer-color, #modal-layer-branches'));
     };
 
     const countTouchPointers = () => {
@@ -1060,6 +1060,7 @@ export class Engine {
             this._hideLiquifyCursor();
             this._hideGpuBrushCursor();
             clearGizmoHoverUI(this);
+            this.stencilManager?.clearHoverUI?.();
         }
     });
 
@@ -1637,7 +1638,8 @@ export class Engine {
             );
         } else if (!this.floatingSelection && this.lastMousePos && (
             (this.brush.type === TOOLS.LASSO && (key === 'alt' || key === 'shift' || key === 'control' || key === 'meta')) ||
-            (this.activeSelectionPath && (key === 'control' || key === 'meta'))
+            (this.activeSelectionPath && (key === 'control' || key === 'meta')) ||
+            (this.stencilManager?.state?.overlayVisible && (key === 'control' || key === 'meta'))
         )) {
             this._updateBrushCursor();
         }
@@ -1666,7 +1668,8 @@ export class Engine {
             );
         } else if (!this.floatingSelection && this.lastMousePos && (
             (this.brush.type === TOOLS.LASSO && (key === 'alt' || key === 'shift' || key === 'control' || key === 'meta')) ||
-            (this.activeSelectionPath && (key === 'control' || key === 'meta'))
+            (this.activeSelectionPath && (key === 'control' || key === 'meta')) ||
+            (this.stencilManager?.state?.overlayVisible && (key === 'control' || key === 'meta'))
         )) {
             this._updateBrushCursor();
         }
@@ -1745,18 +1748,43 @@ export class Engine {
         nextCursor = 'zoom-in';
     } else if (this.floatingSelection && this._gizmoCursor) {
         nextCursor = this._gizmoCursor;
+    } else if (!this.floatingSelection && this.stencilManager?._hoverCursor) {
+        nextCursor = this.stencilManager._hoverCursor;
     } else if (this.isDrawing) {
         nextCursor = 'none';
     }
     this._setContainerCursor(nextCursor);
   }
 
-  _markDirty(id, layer, isEmpty = false, fromSumi = false, fromOil = false, keepGpuClean = false) {
+  _markDirty(id, layer, isEmpty = false, fromSumi = false, fromOil = false, keepGpuClean = false, dirtyRect = null) {
       if (this.chunks.has(id)) {
           const chunk = this.chunks.get(id);
           if (chunk.isEmpty) chunk.isEmpty[layer] = isEmpty;
+          if (!chunk.gpuDirtyRects) chunk.gpuDirtyRects = new Array(LAYERS_COUNT).fill(null);
           if (chunk.gpuDirty && (!keepGpuClean || !chunk.gpuTextures || !chunk.gpuTextures[layer])) {
+              const wasAlreadyDirty = !!chunk.gpuDirty[layer];
               chunk.gpuDirty[layer] = true;
+              if (isEmpty || !dirtyRect) {
+                  chunk.gpuDirtyRects[layer] = null;
+              } else if (!wasAlreadyDirty || chunk.gpuDirtyRects[layer]) {
+                  const rx0 = Math.floor(dirtyRect.x !== undefined ? dirtyRect.x : (dirtyRect.minX || 0));
+                  const ry0 = Math.floor(dirtyRect.y !== undefined ? dirtyRect.y : (dirtyRect.minY || 0));
+                  const rx1 = Math.ceil(dirtyRect.w !== undefined ? (rx0 + dirtyRect.w) : (dirtyRect.maxX || 0));
+                  const ry1 = Math.ceil(dirtyRect.h !== undefined ? (ry0 + dirtyRect.h) : (dirtyRect.maxY || 0));
+                  if (rx1 > rx0 && ry1 > ry0) {
+                      const prev = chunk.gpuDirtyRects[layer];
+                      if (!prev) {
+                          chunk.gpuDirtyRects[layer] = { minX: rx0, minY: ry0, maxX: rx1, maxY: ry1 };
+                      } else {
+                          if (rx0 < prev.minX) prev.minX = rx0;
+                          if (ry0 < prev.minY) prev.minY = ry0;
+                          if (rx1 > prev.maxX) prev.maxX = rx1;
+                          if (ry1 > prev.maxY) prev.maxY = ry1;
+                      }
+                  }
+              }
+          } else if (isEmpty && chunk.gpuDirtyRects) {
+              chunk.gpuDirtyRects[layer] = null;
           }
           if (!chunk.layerRev) chunk.layerRev = [];
           chunk.layerRev[layer] = (chunk.layerRev[layer] || 0) + 1;
@@ -1879,6 +1907,7 @@ export class Engine {
       isEmpty: new Array(LAYERS_COUNT).fill(true),
       gpuTextures: new Array(LAYERS_COUNT).fill(null),
       gpuDirty: new Array(LAYERS_COUNT).fill(false),
+      gpuDirtyRects: new Array(LAYERS_COUNT).fill(null),
       gpuStrokeTexture: null,
       gpuStrokeDirty: false,
       gpuStrokeActive: false,
@@ -2252,6 +2281,9 @@ export class Engine {
   }
 
   refreshTransforms(options = {}) {
+    if (this.stencilManager && this.stencilManager.state?.overlayVisible) {
+        this.stencilManager.updateOverlayUI();
+    }
     if (this.gpuRenderer && this.gpuRenderer.supported) {
         const allowImmediate = !!(options && options.immediate);
         if ((allowImmediate || this._inActiveMoveRaf) && !this.gpuRenderer.isGpuBackpressured(2)) {
@@ -2324,6 +2356,7 @@ export class Engine {
     this._drawSelectionViz();
     this._updateSelectionPreview();
     this._updateWireframeOverlay();
+    this.stencilManager?.updateOverlayUI?.();
   }
 
   _worldToScreen(wx, wy) {
@@ -3659,6 +3692,7 @@ export class Engine {
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
         clearGizmoHoverUI(this);
+        this.stencilManager?.clearHoverUI?.();
         return;
     }
 
@@ -3674,13 +3708,14 @@ export class Engine {
         targetEl !== this.uiLayer &&
         targetEl !== this.selectionViz &&
         targetEl !== this.canvasWrapper &&
-        targetEl.closest('.ui-panel, #selection-mode-toolbar, button, input, select, textarea, #top-bar, #top-bar-ref')
+        targetEl.closest('.ui-panel, #selection-mode-toolbar, #stencil-top-handle-bar, .stencil-corner-handle, button, input, select, textarea, #top-bar, #top-bar-ref')
     ) {
         if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
         clearGizmoHoverUI(this);
+        this.stencilManager?.clearHoverUI?.();
         this._setContainerCursor('default');
         return;
     }
@@ -3695,6 +3730,7 @@ export class Engine {
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
         clearGizmoHoverUI(this);
+        this.stencilManager?.clearHoverUI?.();
         return;
     }
 
@@ -3704,6 +3740,7 @@ export class Engine {
         if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
+        this.stencilManager?.clearHoverUI?.();
         const isAltDown = Boolean((e && e.altKey) || this.keys['alt']);
         updateGizmoHoverUI(
             this,
@@ -3716,6 +3753,24 @@ export class Engine {
     } else {
         clearGizmoHoverUI(this);
     }
+
+    // Stencil outward yellow-outline move, outside-box rotate, or Ctrl+Drag move cursor
+    const isCtrlStencil = Boolean((e && (e.ctrlKey || e.metaKey)) || this.keys['control'] || this.keys['meta']);
+    const activeStencilDrag = (this._stencilGizmoDrag && this.stencilManager?._drag)
+        ? { zone: this.stencilManager._drag.mode, cursor: this.stencilManager._hoverCursor }
+        : null;
+    const stencilHover = (!this.isExportMode && this.stencilManager?.state?.overlayVisible)
+        ? this.stencilManager.updateHoverUI(mouseX, mouseY, isCtrlStencil && !this.activeSelectionPath, activeStencilDrag)
+        : (this.stencilManager?.clearHoverUI?.(), null);
+    if (stencilHover) {
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
+        this._hideLiquifyCursor();
+        this._hideGpuBrushCursor();
+        this._updateCursor();
+        return;
+    }
+    this._updateCursor();
 
     // Dedicated 2D canvas overlay dual-ring dotted cursor for Liquify (zero DOM lag & zero WebGL scene re-render)
     if (
@@ -4924,13 +4979,23 @@ export class Engine {
         const sCY = this.isStatic ? 0 : Math.floor((s.y - sR) / this.chunkSize);
         const eCY = this.isStatic ? 0 : Math.floor((s.y + sR) / this.chunkSize);
 
+        const sMinX = s.x - sR - 2;
+        const sMaxX = s.x + sR + 2;
+        const sMinY = s.y - sR - 2;
+        const sMaxY = s.y + sR + 2;
+
         for (let cx = sCX; cx <= eCX; cx++) {
             for (let cy = sCY; cy <= eCY; cy++) {
                 const id = `${cx},${cy}`;
                 let group = affectedChunks.get(id);
                 if (!group) {
-                    group = { cx, cy, stamps: [] };
+                    group = { cx, cy, stamps: [], minX: sMinX, maxX: sMaxX, minY: sMinY, maxY: sMaxY };
                     affectedChunks.set(id, group);
+                } else {
+                    if (sMinX < group.minX) group.minX = sMinX;
+                    if (sMaxX > group.maxX) group.maxX = sMaxX;
+                    if (sMinY < group.minY) group.minY = sMinY;
+                    if (sMaxY > group.maxY) group.maxY = sMaxY;
                 }
                 group.stamps.push(s);
             }
@@ -4952,8 +5017,19 @@ export class Engine {
         const chunk = this._getChunk(group.cx, group.cy);
         if (!chunk) return;
 
-        if (this.isDrawing && !this.currentStrokeDirtyChunks.has(id)) {
-            backupChunkLayer(this, chunk, id, {
+        const lx = this.isStatic ? -this.staticWidth / 2 : group.cx * this.chunkSize;
+        const ly = this.isStatic ? -this.staticHeight / 2 : group.cy * this.chunkSize;
+        const scale = this.isStatic ? this.dpiScale : 1;
+        const maxPxW = chunk.canvases?.[this.activeLayer]?.width || Math.round(chunk.width * scale);
+        const maxPxH = chunk.canvases?.[this.activeLayer]?.height || Math.round(chunk.height * scale);
+        const px0 = Math.max(0, Math.floor((group.minX - lx) * scale));
+        const py0 = Math.max(0, Math.floor((group.minY - ly) * scale));
+        const px1 = Math.min(maxPxW, Math.ceil((group.maxX - lx) * scale));
+        const py1 = Math.min(maxPxH, Math.ceil((group.maxY - ly) * scale));
+        const rectPx = (px1 > px0 && py1 > py0) ? { x: px0, y: py0, w: px1 - px0, h: py1 - py0 } : null;
+
+        if (this.isDrawing) {
+            backupChunkRect(this, chunk, id, rectPx, {
                 layer: this.activeLayer,
                 willReadFrequently: (this.brush.type === TOOLS.LIQUIFY)
             });
@@ -4967,9 +5043,6 @@ export class Engine {
             }
         }
         const ctx = isEraser ? chunk.ctxs[this.activeLayer] : chunk.strokeCtx;
-
-        const lx = this.isStatic ? -this.staticWidth / 2 : group.cx * this.chunkSize;
-        const ly = this.isStatic ? -this.staticHeight / 2 : group.cy * this.chunkSize;
 
         ctx.save();
         
@@ -5126,9 +5199,9 @@ export class Engine {
         ctx.restore();
         if (this.gpuRenderer) {
             if (isEraser) {
-                this.gpuRenderer.markChunkLayerDirty(chunk, this.activeLayer);
+                this.gpuRenderer.markChunkLayerDirty(chunk, this.activeLayer, rectPx);
             } else {
-                this.gpuRenderer.markChunkStrokeDirty(chunk, true);
+                this.gpuRenderer.markChunkStrokeDirty(chunk, true, rectPx);
             }
         }
     });
@@ -5478,21 +5551,25 @@ export class Engine {
     const wy = y !== null ? y : (-this.pan.y) / this.zoom;
 
     // Downsample massive reference images to avoid GPU memory overflow and slow performance
-    const maxDim = 1200;
+    const maxDim = config.maxDim || 1200;
     let finalImg = img;
+    let extraScale = 1.0;
     if (img.width > maxDim || img.height > maxDim) {
          const scale = Math.min(maxDim / img.width, maxDim / img.height);
          const canvas = document.createElement('canvas');
-         canvas.width = Math.round(img.width * scale);
-         canvas.height = Math.round(img.height * scale);
+         canvas.width = Math.max(1, Math.round(img.width * scale));
+         canvas.height = Math.max(1, Math.round(img.height * scale));
          const ctx = canvas.getContext('2d');
          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
          
          const newImg = new Image();
-         newImg.src = canvas.toDataURL('image/jpeg', 0.85); // High quality compact compression
+         newImg.src = config.preserveAlpha
+           ? canvas.toDataURL('image/png')
+           : canvas.toDataURL('image/jpeg', 0.85);
          newImg.width = canvas.width;
          newImg.height = canvas.height;
          finalImg = newImg;
+         extraScale = img.width / Math.max(1, canvas.width);
     }
 
     const el = document.createElement('img');
@@ -5511,7 +5588,7 @@ export class Engine {
       x: wx,
       y: wy,
       rotation: config.rotation || 0,
-      scale: config.scale || 1.0,
+      scale: (config.scale || 1.0) * extraScale,
       opacity: config.opacity !== undefined ? config.opacity : 1.0,
       mirrorX: config.mirrorX || false,
       mirrorY: config.mirrorY || false,
@@ -5568,6 +5645,85 @@ export class Engine {
         }
     }
     return false;
+  }
+
+  _isReferenceOutsideStaticCanvas(ref) {
+    if (!this.isStatic || !ref || !ref.img || !ref.img.width || !ref.img.height) return false;
+    const cHalfW = (this.staticWidth || 0) * 0.5;
+    const cHalfH = (this.staticHeight || 0) * 0.5;
+    if (cHalfW <= 0 || cHalfH <= 0) return false;
+
+    const sc = ref.scale || 1;
+    const refHalfW = ref.img.width * sc * 0.5;
+    const refHalfH = ref.img.height * sc * 0.5;
+    const rot = ref.rotation || 0;
+    const absCos = Math.abs(Math.cos(rot));
+    const absSin = Math.abs(Math.sin(rot));
+    const aabbHalfW = refHalfW * absCos + refHalfH * absSin;
+    const aabbHalfH = refHalfW * absSin + refHalfH * absCos;
+
+    if (
+      ref.x + aabbHalfW <= -cHalfW ||
+      ref.x - aabbHalfW >= cHalfW ||
+      ref.y + aabbHalfH <= -cHalfH ||
+      ref.y - aabbHalfH >= cHalfH
+    ) {
+      return true;
+    }
+
+    const negRot = -rot;
+    const cos = Math.cos(negRot);
+    const sin = Math.sin(negRot);
+    const cx = ref.x;
+    const cy = ref.y;
+    const corners = [
+      [-cHalfW, -cHalfH],
+      [cHalfW, -cHalfH],
+      [cHalfW, cHalfH],
+      [-cHalfW, cHalfH]
+    ];
+    let minRx = Infinity, maxRx = -Infinity, minRy = Infinity, maxRy = -Infinity;
+    for (let i = 0; i < 4; i++) {
+      const dx = corners[i][0] - cx;
+      const dy = corners[i][1] - cy;
+      const rx = dx * cos - dy * sin;
+      const ry = dx * sin + dy * cos;
+      if (rx < minRx) minRx = rx;
+      if (rx > maxRx) maxRx = rx;
+      if (ry < minRy) minRy = ry;
+      if (ry > maxRy) maxRy = ry;
+    }
+    return maxRx <= -refHalfW || minRx >= refHalfW || maxRy <= -refHalfH || minRy >= refHalfH;
+  }
+
+  findOutsideReferenceAt(wx, wy) {
+    if (!this.isStatic || this.activeLayer <= 0) return -1;
+    if (this.layerSettings[0] && !this.layerSettings[0].visible) return -1;
+    const cHalfW = (this.staticWidth || 0) * 0.5;
+    const cHalfH = (this.staticHeight || 0) * 0.5;
+    if (cHalfW <= 0 || cHalfH <= 0) return -1;
+    if (wx >= -cHalfW && wx <= cHalfW && wy >= -cHalfH && wy <= cHalfH) return -1;
+    if (!this.referenceImages || this.referenceImages.length === 0) return -1;
+
+    for (let i = this.referenceImages.length - 1; i >= 0; i--) {
+      const ref = this.referenceImages[i];
+      if (!ref || !ref.img || !ref.img.width || !ref.img.height) continue;
+      const sc = ref.scale || 1;
+      const dx = wx - ref.x;
+      const dy = wy - ref.y;
+      const cos = Math.cos(-(ref.rotation || 0));
+      const sin = Math.sin(-(ref.rotation || 0));
+      let lx = (dx * cos - dy * sin) / sc;
+      let ly = (dx * sin + dy * cos) / sc;
+      if (ref.mirrorX) lx = -lx;
+      if (ref.mirrorY) ly = -ly;
+
+      if (lx >= -ref.img.width * 0.5 && lx <= ref.img.width * 0.5 &&
+          ly >= -ref.img.height * 0.5 && ly <= ref.img.height * 0.5) {
+        return this._isReferenceOutsideStaticCanvas(ref) ? i : -1;
+      }
+    }
+    return -1;
   }
 
   importImage(img) {

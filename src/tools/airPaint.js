@@ -1,8 +1,8 @@
 import { TOOLS } from '../constants.js';
 import { hexToRgb, rgbToHsl, hslToRgb, mixRgb255Ryb } from '../colorUtils.js';
 import { GpuWatercolorSolver } from './airWatercolorGpu.js';
-import { backupChunkLayer } from '../engine/backupPool.js';
-import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx } from './selection.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx, hasActivePaintMask } from './selection.js';
 import { FollowStrokeAngleTracker } from './followAngle.js';
 
 const _airMixTmp = new Float32Array(4);
@@ -354,9 +354,9 @@ function samplePaperTooth(wx, wy) {
 // ----------------------------------------------------
 // SPARSE 256x256 TILE STORAGE + WET-ON-WET FILM CACHE
 // ----------------------------------------------------
-function ensureChunkBackup(engine, chunk, cx, cy) {
+function ensureChunkBackup(engine, chunk, cx, cy, rectPx = null) {
   const id = `${cx},${cy}`;
-  backupChunkLayer(engine, chunk, id, { layer: engine.activeLayer, dirtyIsEmpty: false });
+  backupChunkRect(engine, chunk, id, rectPx, { layer: engine.activeLayer, dirtyIsEmpty: false });
 }
 
 function getWetCacheKey(engine, tx, ty) {
@@ -404,8 +404,14 @@ function ensureAirTile(engine, ab, tx, ty) {
       const ow = ox2 - ox;
       const oh = oy2 - oy;
       if (ow > 0 && oh > 0) {
-        if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
-          ensureChunkBackup(engine, chunk, 0, 0);
+        if (!hasActivePaintMask(engine) || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
+          const scale = engine.dpiScale || 1;
+          ensureChunkBackup(engine, chunk, 0, 0, {
+            x: (ox - lx) * scale,
+            y: (oy - ly) * scale,
+            w: ow * scale,
+            h: oh * scale
+          });
         }
         if (!chunk.isEmpty || !chunk.isEmpty[layer]) {
           _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
@@ -431,8 +437,13 @@ function ensureAirTile(engine, ab, tx, ty) {
         const ow = ox2 - ox;
         const oh = oy2 - oy;
         if (ow <= 0 || oh <= 0) continue;
-        if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
-          ensureChunkBackup(engine, chunk, cx, cy);
+        if (!hasActivePaintMask(engine) || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
+          ensureChunkBackup(engine, chunk, cx, cy, {
+            x: ox - lx,
+            y: oy - ly,
+            w: ow,
+            h: oh
+          });
         }
         if (chunk.isEmpty && chunk.isEmpty[layer]) continue;
         _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
@@ -552,7 +563,8 @@ function writePatchToTilesAndChunks(engine, ab, boxX, boxY, boxW, boxH) {
 
   const commitX = boxX + apron;
   const commitY = boxY + apron;
-  if (engine.activeSelectionPath) {
+  const hasMask = hasActivePaintMask(engine);
+  if (hasMask) {
     const hasInside = applySelectionMaskToCtx(engine, _outCtx, commitX, commitY, apron, apron, innerW, innerH, 1, 'destination-in');
     if (!hasInside) return;
   }
@@ -582,7 +594,7 @@ function writePatchToTilesAndChunks(engine, ab, boxX, boxY, boxW, boxH) {
       const ow = ox2 - ox;
       const oh = oy2 - oy;
       if (ow <= 0 || oh <= 0) continue;
-      if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+      if (hasMask && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
       const srcX = ox - boxX;
       const srcY = oy - boxY;
@@ -603,7 +615,7 @@ function writePatchToTilesAndChunks(engine, ab, boxX, boxY, boxW, boxH) {
       if (alphaLock) {
         ctx.globalCompositeOperation = 'source-atop';
       } else {
-        if (engine.activeSelectionPath) {
+        if (hasMask) {
           applySelectionMaskToCtx(engine, ctx, lx + pxX / scale, ly + pxY / scale, pxX, pxY, pxW, pxH, scale, 'destination-out');
         } else {
           ctx.clearRect(dstX, dstY, ow, oh);
@@ -615,9 +627,10 @@ function writePatchToTilesAndChunks(engine, ab, boxX, boxY, boxW, boxH) {
 
       if (chunk.isEmpty) chunk.isEmpty[layer] = false;
       const id = `${cx},${cy}`;
-      engine._markDirty(id, layer, false);
+      const dirtyRectPx = { x: pxX, y: pxY, w: pxW, h: pxH };
+      engine._markDirty(id, layer, false, false, false, false, dirtyRectPx);
       if (engine.gpuRenderer) {
-        engine.gpuRenderer.markChunkLayerDirty(chunk, layer);
+        engine.gpuRenderer.markChunkLayerDirty(chunk, layer, dirtyRectPx);
       }
     }
   }
@@ -980,7 +993,7 @@ function runAirStep(engine, ab, from, to, radius, opacity, baseColor, pressure, 
   const boxW = Math.max(16, (rawX1 - rawX0) + apron * 2);
   const boxH = Math.max(16, (rawY1 - rawY0) + apron * 2);
 
-  const hasSel = !!(engine && engine.activeSelectionPath);
+  const hasSel = hasActivePaintMask(engine);
   if (hasSel && !doesBoxIntersectSelection(engine, boxX, boxY, boxX + boxW, boxY + boxH)) {
     ab.prevDir = { x: dirX, y: dirY };
     return;

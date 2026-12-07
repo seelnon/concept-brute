@@ -10,8 +10,8 @@
  *   live compositing into chunk.gpuTextures[layer], and Canvas2D commit on endStroke().
  */
 
-import { backupChunkLayer } from '../engine/backupPool.js';
-import { getCachedSelectionBounds } from './selection.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { hasActivePaintMask, getActivePaintMaskBounds } from './selection.js';
 import {
   compileSpecsAsync,
   ensureSpecsSync,
@@ -86,9 +86,15 @@ void main() {
   vec4 prev = texture(u_prevInk, v_uv);
   vec2 worldPos = u_workOrigin + v_uv * u_workSize;
 
+  float selA = 1.0;
   if (u_hasSelMask == 1) {
     vec2 mUv = (worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
-    if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0 || texture(u_selMask, mUv).a < 0.5) {
+    if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0) {
+      outColor = prev;
+      return;
+    }
+    selA = texture(u_selMask, mUv).a;
+    if (selA <= 0.002) {
       outColor = prev;
       return;
     }
@@ -123,7 +129,7 @@ void main() {
         cov *= max(0.05, r * 2.0);
       }
       float baseA = mix(s0.w, s1.w, t);
-      float targetA = clamp(cov * baseA, 0.0, 1.0);
+      float targetA = clamp(cov * baseA * selA, 0.0, 1.0);
       if (targetA > 0.001 && (targetA > bestA || (cov >= 0.99 && targetA >= bestA && lenSq > 0.0))) {
         bestRgb = mix(u_segCol0[i].rgb, u_segCol1[i].rgb, t);
         bestA = targetA;
@@ -194,10 +200,12 @@ uniform vec4 u_selMaskRect;
 out vec4 outColor;
 
 void main() {
+  float selA = 1.0;
   if (u_hasSelMask == 1) {
     vec2 mUv = (v_worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
     if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0) discard;
-    if (texture(u_selMask, mUv).a < 0.5) discard;
+    selA = texture(u_selMask, mUv).a;
+    if (selA <= 0.002) discard;
   }
 
   vec2 dxy = v_p1 - v_p0;
@@ -212,7 +220,7 @@ void main() {
   if (v_radius < 0.5) {
     cov *= max(0.1, v_radius * 2.0);
   }
-  float a = clamp(cov * v_alpha, 0.0, 1.0);
+  float a = clamp(cov * v_alpha * selA, 0.0, 1.0);
   if (a <= 0.001) discard;
   outColor = vec4(v_rgb * a, a);
 }
@@ -774,11 +782,11 @@ export class GpuWireframeSolver {
     this.activeTiles.clear();
   }
 
-  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false) {
+  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false, rectPx = null) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = touched ? touched.wasEmpty : wasEmptyOverride;
-    backupChunkLayer(engine, chunk, id, {
+    backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
       wasEmpty
@@ -1065,7 +1073,7 @@ export class GpuWireframeSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxX) + 2 - workX));
     const boxH = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxY) + 2 - workY));
 
-    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+    const selInfo = (hasActivePaintMask(engine) && this.gpuRenderer?.prepareWorkSelectionMask)
       ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
       : { mode: 'none', tex: null, rect: null };
     if (selInfo.mode === 'allOutside') return;
@@ -1245,8 +1253,8 @@ export class GpuWireframeSolver {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost()) return;
     if ((!inkSegs || inkSegs.length === 0) && (!webSegs || webSegs.length === 0)) return;
 
-    const selBounds = engine.activeSelectionPath ? getCachedSelectionBounds(engine) : null;
-    if (engine.activeSelectionPath && !selBounds) return;
+    const selBounds = hasActivePaintMask(engine) ? getActivePaintMaskBounds(engine) : null;
+    if (selBounds && selBounds.empty) return;
 
     this.lastBrushOpacity = Math.max(0.0, Math.min(1.0, brushOpacity));
     const staticHalfW = engine.isStatic ? engine.staticWidth * 0.5 : 0;
@@ -1427,7 +1435,15 @@ export class GpuWireframeSolver {
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
 
-          this._ensureChunkBackup(engine, chunk, cx, cy, !!(chunk.isEmpty && chunk.isEmpty[layer]));
+          const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+          const dirtyRectPx = {
+            x: (ox - lx) * scale,
+            y: (oy - ly) * scale,
+            w: ow * scale,
+            h: oh * scale
+          };
+
+          this._ensureChunkBackup(engine, chunk, cx, cy, !!(chunk.isEmpty && chunk.isEmpty[layer]), dirtyRectPx);
 
           const ctx = chunk.ctxs[layer];
           ctx.save();
@@ -1440,10 +1456,8 @@ export class GpuWireframeSolver {
           ctx.restore();
 
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          engine._markDirty(`${cx},${cy}`, layer, false);
-          if (keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer] && chunk.gpuDirty) {
-            chunk.gpuDirty[layer] = false;
-          }
+          const keepGpuClean = !!(keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer]);
+          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
         }
       }
     });

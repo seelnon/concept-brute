@@ -11,10 +11,10 @@
  * - End-of-stroke DRY_SHARPEN_FS and Canvas2D synchronization run once on endStroke() with Undo & Selection fidelity.
  */
 
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect } from '../engine/backupPool.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
-import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
+import { hasActivePaintMask, doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
 import {
   ensureSpecsSync,
   compileSpecsAsync,
@@ -218,11 +218,15 @@ ${WATERCOLOR_GLSL_COMMON}
 ${GLSL_RYB_MIX}
 ${GLSL_SURFACE_BIOME_SAMPLER}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 void main() {
@@ -234,7 +238,8 @@ void main() {
   float prevCov = vTex.w;
 
   vec2 worldPos = u_simOrigin + gl_FragCoord.xy;
-  if (!inSelWorld(worldPos)) {
+  float selA = selMaskAlpha(worldPos);
+  if (selA <= 0.004) {
     outPigment = pig;
     outVel = vTex;
     return;
@@ -372,7 +377,7 @@ void main() {
   vec2 surfChannelPush = (u_hasSurface == 1)
     ? (surfSlope * (-0.50 - 1.45 * u_surfChannel) * (0.35 + 0.65 * u_wetness) * prox)
     : vec2(0.0);
-  vel += (u_dir * pushAmp * prox * prox + curl * curlAmp * prox + tipPourPush) * slipVelMult + surfChannelPush;
+  vel += ((u_dir * pushAmp * prox * prox + curl * curlAmp * prox + tipPourPush) * slipVelMult + surfChannelPush) * selA;
   vel = clamp(vel, vec2(-u_maxVel), vec2(u_maxVel));
 
   float meniscus;
@@ -397,7 +402,7 @@ void main() {
 
     float waterScale = ((u_hasTip == 1) ? mix(0.24, 1.0, u_tipPour) : 1.0) * (0.35 + 0.65 * toothCatch);
     float tipWaterMass = (u_hasTip == 1) ? mix(maxTipA, max(maxTipA * 0.6, maxTipBump), u_tipPour) : meniscus;
-    float baseInjW = clamp(tipWaterMass * (0.24 + 0.56 * u_wetness) * (0.48 + 0.52 * u_flow) * waterScale, 0.0, 0.78);
+    float baseInjW = clamp(tipWaterMass * (0.24 + 0.56 * u_wetness) * (0.48 + 0.52 * u_flow) * waterScale * selA, 0.0, 0.78);
     float rewetRoom = 1.0 - 0.65 * smoothstep(0.10, 0.65, prevCov);
     float accumW = (water > 0.05) ? min(1.0, water + baseInjW * 0.24 * rewetRoom * u_wetness) : baseInjW;
     water = max(water, max(baseInjW, accumW));
@@ -420,7 +425,7 @@ void main() {
     float granEff = u_granulation + ((u_hasSurface == 1) ? u_surfRelief * 0.18 : 0.0);
     float gran = clamp(1.0 - granEff * (0.24 * tooth + 0.16 * (1.0 - surfCavity)), 0.45, 1.05);
 
-    float targetA = clamp(meniscus * u_opacity * u_flow * centerThin * rimBoost * ribbon * gran * toothCatch, 0.0, 1.0);
+    float targetA = clamp(meniscus * u_opacity * u_flow * centerThin * rimBoost * ribbon * gran * toothCatch * selA, 0.0, 1.0);
     float stepA = (targetA > prevCov && prevCov < 0.992)
       ? clamp((targetA - prevCov) / (1.0 - prevCov), 0.0, 1.0)
       : 0.0;
@@ -629,11 +634,15 @@ ${WATERCOLOR_GLSL_COMMON}
 ${GLSL_RYB_MIX}
 ${GLSL_SURFACE_BIOME_SAMPLER}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 // Evaluate discrete least-resistance paper/layer channels (fixed line width, analytical meander slope, threshold & funnel target)
@@ -1553,11 +1562,15 @@ layout(location = 1) out vec4 outVel;
 
 ${WATERCOLOR_GLSL_COMMON}
 
-bool inSelWorld(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
 }
 
 void main() {
@@ -2436,13 +2449,13 @@ export class GpuWatercolorSolver {
     this.hasTip = true;
   }
 
-  _ensureBackedUp(engine, chunk, cx, cy, wasEmptyOverride = undefined) {
+  _ensureBackedUp(engine, chunk, cx, cy, wasEmptyOverride = undefined, rectPx = null) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = wasEmptyOverride !== undefined
       ? wasEmptyOverride
       : (touched ? touched.wasEmpty : undefined);
-    backupChunkLayer(engine, chunk, id, {
+    backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
       wasEmpty
@@ -2669,7 +2682,7 @@ export class GpuWatercolorSolver {
         const ow = ox2 - ox;
         const oh = oy2 - oy;
         if (ow <= 0 || oh <= 0) continue;
-        if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+        if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
         if (!chunk.gpuTextures) chunk.gpuTextures = new Array(engine.layerSettings.length).fill(null);
         if (!chunk.gpuDirty) chunk.gpuDirty = new Array(engine.layerSettings.length).fill(true);
@@ -3308,7 +3321,7 @@ export class GpuWatercolorSolver {
           const ow = ox2 - ox;
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
-          if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+          if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
           const ctx = chunk.ctxs[layer];
           const pxMinX = Math.max(0, Math.floor((ox - lx) * scale));
@@ -3319,9 +3332,11 @@ export class GpuWatercolorSolver {
           const pxH = pxMaxY - pxMinY;
           if (pxW <= 0 || pxH <= 0) continue;
 
-          this._ensureBackedUp(engine, chunk, cx, cy);
+          const dirtyRectPx = { x: pxMinX, y: pxMinY, w: pxW, h: pxH };
+          this._ensureBackedUp(engine, chunk, cx, cy, undefined, dirtyRectPx);
 
           // Sync live GPU chunk texture with sharpened edge finish
+          let blittedGpuTex = false;
           if (chunk.gpuTextures && chunk.gpuTextures[layer]) {
             const texW = chunk.canvases[layer].width;
             const texH = chunk.canvases[layer].height;
@@ -3352,6 +3367,7 @@ export class GpuWatercolorSolver {
               gl.enable(gl.SCISSOR_TEST);
               gl.scissor(sx, sy, sw, sh);
               gl.drawArrays(gl.TRIANGLES, 0, 6);
+              blittedGpuTex = true;
             }
           }
 
@@ -3373,7 +3389,8 @@ export class GpuWatercolorSolver {
           ctx.restore();
 
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          engine._markDirty(`${cx},${cy}`, layer, false);
+          const keepGpuClean = !!(blittedGpuTex && !alphaLock && !engine.activeSelectionPath);
+          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
         }
       }
     }

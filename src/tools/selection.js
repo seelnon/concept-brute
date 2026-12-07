@@ -23,6 +23,33 @@ export function bumpSelectionVersion(engine) {
     return engine._selectionVersion;
 }
 
+export function hasActivePaintMask(engine) {
+    return Boolean(engine && (engine.activeSelectionPath || engine.stencilManager?.isMaskActive?.()));
+}
+
+export function getActivePaintMaskBounds(engine) {
+    if (!engine) return null;
+    const hasSel = !!engine.activeSelectionPath;
+    const selB = hasSel ? getCachedSelectionBounds(engine) : null;
+    if (hasSel && !selB) return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0, empty: true };
+    const stMgr = engine.stencilManager;
+    const stActive = !!(stMgr && stMgr.isMaskActive && stMgr.isMaskActive());
+    const stB = stActive ? stMgr.getMaskWorldBounds() : null;
+    if (selB && stB) {
+        const minX = Math.max(selB.minX, stB.minX);
+        const minY = Math.max(selB.minY, stB.minY);
+        const maxX = Math.min(selB.maxX, stB.maxX);
+        const maxY = Math.min(selB.maxY, stB.maxY);
+        if (maxX <= minX || maxY <= minY) {
+            return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0, empty: true };
+        }
+        return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+    }
+    if (selB) return selB;
+    if (stB) return stB;
+    return null;
+}
+
 const SEL_MASK_TILE_SIZE = 256;
 const _EMPTY_MASK_TILE = {
     allOutside: true,
@@ -201,7 +228,12 @@ export function getCachedSelectionMaskTile(engine, tx, ty, pixelScale = 1) {
 }
 
 export function doesBoxIntersectSelection(engine, minX, minY, maxX, maxY, _pixelScale = 1) {
-    if (!engine || !engine.activeSelectionPath) return true;
+    if (!engine) return true;
+    const stMgr = engine.stencilManager;
+    if (stMgr && stMgr.isMaskActive && stMgr.isMaskActive()) {
+        if (!stMgr.doesBoxIntersectMask(minX, minY, maxX, maxY)) return false;
+    }
+    if (!engine.activeSelectionPath) return true;
     const b = getCachedSelectionBounds(engine);
     if (!b) return false;
     if (maxX <= b.minX || minX >= b.maxX || maxY <= b.minY || minY >= b.maxY) {
@@ -224,7 +256,12 @@ export function doesBoxIntersectSelection(engine, minX, minY, maxX, maxY, _pixel
 }
 
 export function isWorldPixelInSelection(engine, ix, iy) {
-    if (!engine || !engine.activeSelectionPath) return true;
+    if (!engine) return true;
+    const stMgr = engine.stencilManager;
+    if (stMgr && stMgr.isMaskActive && stMgr.isMaskActive()) {
+        if (stMgr.sampleMaskAlphaAtWorld(ix + 0.5, iy + 0.5) <= 0.008) return false;
+    }
+    if (!engine.activeSelectionPath) return true;
     const b = getCachedSelectionBounds(engine);
     if (!b || ix + 1 <= b.minX || ix >= b.maxX || iy + 1 <= b.minY || iy >= b.maxY) {
         return false;
@@ -242,7 +279,12 @@ export function isWorldPixelInSelection(engine, ix, iy) {
 export function fillSelectionMaskForRect(engine, boxX, boxY, boxW, boxH, outArr) {
     if (!outArr || boxW <= 0 || boxH <= 0) return false;
     const total = boxW * boxH;
+    const stMgr = engine?.stencilManager;
+    const stActive = !!(stMgr && stMgr.isMaskActive && stMgr.isMaskActive());
     if (!engine || !engine.activeSelectionPath) {
+        if (stActive) {
+            return stMgr.fillStencilMaskArrayForRect(boxX, boxY, boxW, boxH, outArr, false);
+        }
         outArr.fill(1, 0, total);
         return true;
     }
@@ -299,10 +341,15 @@ export function fillSelectionMaskForRect(engine, boxX, boxY, boxW, boxH, outArr)
             }
         }
     }
+    if (stActive && anyInside) {
+        return stMgr.fillStencilMaskArrayForRect(boxX, boxY, boxW, boxH, outArr, true);
+    }
     return anyInside;
 }
 
-export function applySelectionMaskToCtx(engine, dstCtx, worldX, worldY, dstX, dstY, width, height, pixelScale = 1, op = 'destination-in') {
+let _combinedMaskScratch = null;
+
+function _applyPathSelectionMaskOnly(engine, dstCtx, worldX, worldY, dstX, dstY, width, height, pixelScale = 1, op = 'destination-in') {
     if (!engine || !engine.activeSelectionPath || !dstCtx || width <= 0 || height <= 0) {
         return true;
     }
@@ -400,6 +447,57 @@ export function applySelectionMaskToCtx(engine, dstCtx, worldX, worldY, dstX, ds
 
     dstCtx.restore();
     return anyInside;
+}
+
+export function applySelectionMaskToCtx(engine, dstCtx, worldX, worldY, dstX, dstY, width, height, pixelScale = 1, op = 'destination-in') {
+    if (!engine || !dstCtx || width <= 0 || height <= 0) {
+        return true;
+    }
+    const hasPath = !!engine.activeSelectionPath;
+    const stMgr = engine.stencilManager;
+    const hasStencil = !!(stMgr && stMgr.isMaskActive && stMgr.isMaskActive());
+    if (!hasPath && !hasStencil) {
+        return true;
+    }
+    if (hasPath && !hasStencil) {
+        return _applyPathSelectionMaskOnly(engine, dstCtx, worldX, worldY, dstX, dstY, width, height, pixelScale, op);
+    }
+    if (!hasPath && hasStencil) {
+        return stMgr.applyStencilMaskTo2DCtx(dstCtx, worldX, worldY, dstX, dstY, width, height, pixelScale, op);
+    }
+    // Both activeSelectionPath AND active stencil mask
+    if (op === 'destination-in') {
+        const insidePath = _applyPathSelectionMaskOnly(engine, dstCtx, worldX, worldY, dstX, dstY, width, height, pixelScale, 'destination-in');
+        if (!insidePath) return false;
+        return stMgr.applyStencilMaskTo2DCtx(dstCtx, worldX, worldY, dstX, dstY, width, height, pixelScale, 'destination-in');
+    }
+    // op === 'destination-out': intersect path and stencil into scratch canvas, then punch out union of active mask
+    if (!_combinedMaskScratch || _combinedMaskScratch.width !== width || _combinedMaskScratch.height !== height) {
+        _combinedMaskScratch = document.createElement('canvas');
+        _combinedMaskScratch.width = width;
+        _combinedMaskScratch.height = height;
+    }
+    const mCtx = _combinedMaskScratch.getContext('2d');
+    mCtx.save();
+    mCtx.setTransform(1, 0, 0, 1, 0, 0);
+    mCtx.globalCompositeOperation = 'source-over';
+    mCtx.clearRect(0, 0, width, height);
+    mCtx.fillStyle = '#ffffff';
+    mCtx.fillRect(0, 0, width, height);
+    mCtx.restore();
+    const inPath = _applyPathSelectionMaskOnly(engine, mCtx, worldX, worldY, 0, 0, width, height, pixelScale, 'destination-in');
+    if (!inPath) return false;
+    const inStencil = stMgr.applyStencilMaskTo2DCtx(mCtx, worldX, worldY, 0, 0, width, height, pixelScale, 'destination-in');
+    if (!inStencil) return false;
+    dstCtx.save();
+    dstCtx.setTransform(1, 0, 0, 1, 0, 0);
+    dstCtx.beginPath();
+    dstCtx.rect(dstX, dstY, width, height);
+    dstCtx.clip();
+    dstCtx.globalCompositeOperation = 'destination-out';
+    dstCtx.drawImage(_combinedMaskScratch, 0, 0, width, height, dstX, dstY, width, height);
+    dstCtx.restore();
+    return true;
 }
 
 export function getCachedGpuSelectionMask(engine, maxDim = 2048) {
@@ -527,7 +625,7 @@ function _getPerspectiveCornerCursor() {
     );
 }
 
-function _getRotateCursor(tangentAngleRad) {
+export function getRotateCursor(tangentAngleRad) {
     const deg = Math.round((tangentAngleRad * 180) / Math.PI);
     const qDeg = Math.round(deg / 5) * 5;
     return _makeSvgCursor(
@@ -540,13 +638,15 @@ function _getRotateCursor(tangentAngleRad) {
         12, 12, 'grab'
     );
 }
+const _getRotateCursor = getRotateCursor;
 
-function _getMoveCursor() {
+export function getMoveCursor() {
     return _makeSvgCursor(
         `<path d="M12 2 L15 5.5 L13.2 5.5 L13.2 10.8 L18.5 10.8 L18.5 9 L22 12 L18.5 15 L18.5 13.2 L13.2 13.2 L13.2 18.5 L15 18.5 L12 22 L9 18.5 L10.8 18.5 L10.8 13.2 L5.5 13.2 L5.5 15 L2 12 L5.5 9 L5.5 10.8 L10.8 10.8 L10.8 5.5 L9 5.5 Z" fill="#ffffff" stroke="#000000" stroke-width="1.3" stroke-linejoin="round"/>`,
         12, 12, 'move'
     );
 }
+const _getMoveCursor = getMoveCursor;
 
 export function isUnifiedTransformMode(mode) {
     return !mode || mode === 'move' || mode === 'transform' || mode === 'scale' || mode === 'rotate';
@@ -1228,7 +1328,7 @@ export function cloneSelectionPath(path) {
             };
         }
         return {
-            points: (sub && sub.points) ? sub.points.map(pt => ({ x: pt.x, y: pt.y })) : [],
+            points: (sub && Array.isArray(sub.points)) ? sub.points.map(pt => ({ x: pt.x, y: pt.y })) : [],
             type: (sub && sub.type) || 'add'
         };
     });
@@ -2858,6 +2958,15 @@ export function updateSelectionPreview(engine) {
         };
         modesContainer.appendChild(mirrorBtn);
 
+        const stencilBtn = makeToolbarBtn('STENCIL');
+        stencilBtn.title = 'Save active transform to Stencil Library';
+        stencilBtn.onclick = (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            engine.stencilManager?.saveFromActiveTransform?.();
+        };
+        modesContainer.appendChild(stencilBtn);
+
         const applyBtn = makeToolbarBtn('APPLY');
         applyBtn.onclick = (e) => {
             e.stopPropagation();
@@ -2868,7 +2977,7 @@ export function updateSelectionPreview(engine) {
 
         toolbar.appendChild(modesContainer);
         engine.uiLayer.appendChild(toolbar);
-        toolbar._cachedW = toolbar.offsetWidth || 320;
+        toolbar._cachedW = toolbar.offsetWidth || 380;
         toolbar._cachedH = toolbar.offsetHeight || 28;
     }
 
@@ -2915,6 +3024,12 @@ export function updateSelectionPreview(engine) {
 
 export function normalizeSelectionPath(path) {
     if (!path) return null;
+    if (!Array.isArray(path)) {
+        if (Array.isArray(path.subpaths)) {
+            return normalizeSelectionPath(path.subpaths);
+        }
+        return null;
+    }
     if (path.length === 0) return [];
     if (path[0] && (Array.isArray(path[0].points) || path[0].kind === 'mask')) {
         return path;
@@ -3499,6 +3614,97 @@ export function invertSelection(engine) {
     return true;
 }
 
+export function bakeFloatingSelectionToCanvas(engine, sel) {
+    if (!sel || !(sel.originalCanvas || sel.canvas)) return null;
+    const selGpu = engine?.gpuRenderer && engine.gpuRenderer.selectionGpu;
+    if (selGpu) {
+        const baked = selGpu.bakeSelectionWorldCanvas(engine, sel);
+        if (baked && baked.canvas) return baked;
+    }
+
+    const srcC = sel.originalCanvas || sel.canvas;
+    const wb = computeFloatingSelectionWorldBounds(sel);
+    const worldX = Math.floor(wb.minX) - 2;
+    const worldY = Math.floor(wb.minY) - 2;
+    const worldW = Math.max(1, Math.ceil(wb.maxX) + 2 - worldX);
+    const worldH = Math.max(1, Math.ceil(wb.maxY) + 2 - worldY);
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = worldW;
+    outCanvas.height = worldH;
+    const ctx = outCanvas.getContext('2d');
+    const op = sel.opacity !== undefined ? sel.opacity : 1;
+    const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
+    const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
+    const skewX = sel.skewX || 0;
+    const skewY = sel.skewY || 0;
+    const rot = sel.rotation || 0;
+    const selW = sel.width || srcC.width;
+    const selH = sel.height || srcC.height;
+    const hasPersp = hasSelectionPerspective(sel);
+    const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
+
+    ctx.save();
+    ctx.globalAlpha = op;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (hasBaseOps) {
+        ctx.translate(-worldX, -worldY);
+        _drawCanvasSelectionMesh(ctx, srcC, sel, 20);
+    } else if (hasPersp) {
+        ctx.translate(-worldX, -worldY);
+        _drawCanvasQuadPerspective(ctx, sel.canvas || srcC, sel, sel.x + selW * 0.5, sel.y + selH * 0.5);
+    } else {
+        const worldPivotX = sel.x + selW * 0.5;
+        const worldPivotY = sel.y + selH * 0.5;
+        ctx.translate(worldPivotX - worldX, worldPivotY - worldY);
+        if (rot) ctx.rotate(rot);
+        if (skewX || skewY) ctx.transform(1, skewY, skewX, 1, 0, 0);
+        ctx.scale(scX * (sel.mirrorX ? -1 : 1), scY * (sel.mirrorY ? -1 : 1));
+        const drawC = sel.canvas || srcC;
+        ctx.drawImage(drawC, -drawC.width * 0.5, -drawC.height * 0.5);
+    }
+    ctx.restore();
+
+    return { canvas: outCanvas, worldX, worldY, worldW, worldH };
+}
+
+function _trimTransparentCanvasMargins(srcCanvas, worldX, worldY) {
+    const w = srcCanvas.width;
+    const h = srcCanvas.height;
+    const ctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+    const d = ctx.getImageData(0, 0, w, h).data;
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++) {
+        const rowOff = y * w * 4;
+        for (let x = 0; x < w; x++) {
+            if (d[rowOff + x * 4 + 3] > 0) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    if (maxX < minX || maxY < minY) {
+        return { canvas: srcCanvas, worldX, worldY, worldW: w, worldH: h, empty: true };
+    }
+    const tw = maxX - minX + 1;
+    const th = maxY - minY + 1;
+    const trimmed = document.createElement('canvas');
+    trimmed.width = tw;
+    trimmed.height = th;
+    trimmed.getContext('2d').drawImage(srcCanvas, minX, minY, tw, th, 0, 0, tw, th);
+    return {
+        canvas: trimmed,
+        worldX: worldX + minX,
+        worldY: worldY + minY,
+        worldW: tw,
+        worldH: th,
+        empty: false
+    };
+}
+
 export function applySelection(engine) {
     if (!engine.floatingSelection) return;
     if (engine.flushPendingGpuCommits) engine.flushPendingGpuCommits();
@@ -3514,6 +3720,84 @@ export function applySelection(engine) {
     const op = sel.opacity !== undefined ? sel.opacity : 1;
     const selW = sel.width || srcC.width;
     const selH = sel.height || srcC.height;
+
+    // Static board: if floating selection was moved completely outside canvas bounds, promote it into IMG REF layer
+    if (engine.isStatic) {
+        const hw = (engine.staticWidth || 2400) * 0.5;
+        const hh = (engine.staticHeight || 3600) * 0.5;
+        const wb = computeFloatingSelectionWorldBounds(sel);
+        const outsideStatic = (wb.maxX <= -hw || wb.minX >= hw || wb.maxY <= -hh || wb.minY >= hh);
+        if (outsideStatic) {
+            const baked = bakeFloatingSelectionToCanvas(engine, sel);
+            if (baked && baked.canvas) {
+                const scaleXWorld = baked.worldW / Math.max(1, baked.canvas.width);
+                const scaleYWorld = baked.worldH / Math.max(1, baked.canvas.height);
+                const trimmed = _trimTransparentCanvasMargins(baked.canvas, 0, 0);
+                if (!trimmed.empty) {
+                    const beforeRefs = engine.captureReferenceImagesState();
+                    if (engine.layerSettings && engine.layerSettings[0] && !engine.layerSettings[0].visible) {
+                        engine.setLayerVisibility(0, true);
+                        engine.app?._renderLayerStack?.();
+                    }
+                    const refWX = baked.worldX + (trimmed.worldX + trimmed.worldW * 0.5) * scaleXWorld;
+                    const refWY = baked.worldY + (trimmed.worldY + trimmed.worldH * 0.5) * scaleYWorld;
+                    const worldScale = (scaleXWorld + scaleYWorld) * 0.5;
+
+                    const refImg = new Image();
+                    refImg.width = trimmed.canvas.width;
+                    refImg.height = trimmed.canvas.height;
+                    refImg.src = trimmed.canvas.toDataURL('image/png');
+
+                    engine.addReferenceImage(
+                        refImg,
+                        'Selection Ref',
+                        refWX,
+                        refWY,
+                        { opacity: 1.0, rotation: 0, scale: worldScale, preserveAlpha: true, maxDim: 2048 },
+                        true,
+                        false
+                    );
+                    const afterRefs = engine.captureReferenceImagesState();
+
+                    engine._pushHistory({
+                        type: 'stroke',
+                        isSelectionApply: true,
+                        promotedToRef: true,
+                        chunks: new Map(),
+                        selection: { ...engine.floatingSelection },
+                        beforeReferenceImagesState: beforeRefs,
+                        afterReferenceImagesState: afterRefs,
+                        appliedPath: null,
+                        beforePath: sel.sourcePath ? cloneSelectionPath(sel.sourcePath) : null
+                    });
+
+                    engine.floatingSelection = null;
+                    engine._gizmoDrag = null;
+                    engine.isDraggingPin = null;
+                    engine.transformHistory = [];
+                    engine.transformRedoHistory = [];
+                    engine.activeSelectionPath = null;
+                    bumpSelectionVersion(engine);
+                    engine._updateSelectionPreview();
+                    engine.app?._updateRefImageList?.();
+                    engine.app?._triggerAutoSave?.();
+                    engine.refresh();
+                    engine._status('MOVED TO IMG REF');
+                    if (engine.onDrawEnd) engine.onDrawEnd();
+
+                    if (trimmed.canvas !== baked.canvas) {
+                        trimmed.canvas.width = 1;
+                        trimmed.canvas.height = 1;
+                    }
+                    baked.canvas.width = 1;
+                    baked.canvas.height = 1;
+                    return;
+                }
+                baked.canvas.width = 1;
+                baked.canvas.height = 1;
+            }
+        }
+    }
 
     const hasWarp = !!(sel.pins && sel.pins.length > 0);
     const hasSkew = Math.abs(skewX) > 1e-4 || Math.abs(skewY) > 1e-4;

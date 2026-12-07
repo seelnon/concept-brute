@@ -211,6 +211,12 @@ export function undo() {
           this.activeSelectionPath = cloneSelectionPath(action.path);
           bumpSelectionVersion(this);
       } else if (action.type === 'stroke') {
+          if (action.beforeReferenceImagesState) {
+              redoAction.afterReferenceImagesState = action.afterReferenceImagesState || this.captureReferenceImagesState();
+              redoAction.beforeReferenceImagesState = action.beforeReferenceImagesState;
+              this.restoreReferenceImagesState(action.beforeReferenceImagesState);
+              this.app?._updateRefImageList?.();
+          }
           if (action.selection) {
               sumiSolver?.onSelectionWillChange?.(this);
               this.floatingSelection = action.selection;
@@ -371,6 +377,12 @@ export function redo() {
           this.activeSelectionPath = null;
           bumpSelectionVersion(this);
       } else if (action.type === 'stroke') {
+          if (action.afterReferenceImagesState) {
+              undoAction.beforeReferenceImagesState = action.beforeReferenceImagesState || this.captureReferenceImagesState();
+              undoAction.afterReferenceImagesState = action.afterReferenceImagesState;
+              this.restoreReferenceImagesState(action.afterReferenceImagesState);
+              this.app?._updateRefImageList?.();
+          }
           if (action.selection || action.isSelectionApply) {
               sumiSolver?.onSelectionWillChange?.(this);
               this.floatingSelection = null; // Re-applying stroke clears the "source" floating selection

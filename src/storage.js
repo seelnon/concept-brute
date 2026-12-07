@@ -4,6 +4,7 @@ const ALL_STORES = [
   'sectors',
   'toolSettings',
   'tips',
+  'stencils',
   'palette',
   'projectThumbs',
   'uiState'
@@ -13,7 +14,7 @@ export class SketchStorage {
   constructor() {
     this.projectId = 'default';
     this.dbName = 'ConceptBruteDB';
-    this.version = 2;
+    this.version = 3;
     this.db = null;
     this.isFallback = false;
     this._initPromise = null;
@@ -23,6 +24,7 @@ export class SketchStorage {
       sectors: {},
       toolSettings: {},
       tips: {},
+      stencils: {},
       palette: {},
       projectThumbs: {},
       uiState: {}
@@ -33,6 +35,7 @@ export class SketchStorage {
       settings: new Map(),
       toolSettings: new Map(),
       tips: new Map(),
+      stencils: new Map(),
       palette: new Map(),
       projectThumbs: new Map(),
       uiState: new Map()
@@ -58,8 +61,33 @@ export class SketchStorage {
     }
   }
 
+  _isHeavySettingKey(key) {
+    if (!key || typeof key !== 'string') return false;
+    const sIdx = key.indexOf('_s_');
+    const shortKey = sIdx !== -1 ? key.slice(sIdx + 3) : key;
+    return (
+      shortKey === 'historyStack' ||
+      shortKey === 'redoStack' ||
+      shortKey === 'referenceImages' ||
+      shortKey === 'canvasSurface' ||
+      shortKey === 'sumiPores' ||
+      shortKey === 'layerVersions' ||
+      shortKey.startsWith('lv_node_') ||
+      shortKey.startsWith('timelapse')
+    );
+  }
+
   setProjectId(id) {
-    this.projectId = id || 'default';
+    const nextId = id || 'default';
+    if (this.projectId !== nextId && this._caches?.settings) {
+      const keepPrefix = `p_${nextId}_s_`;
+      for (const k of this._caches.settings.keys()) {
+        if (k.startsWith('p_') && !k.startsWith(keepPrefix)) {
+          this._caches.settings.delete(k);
+        }
+      }
+    }
+    this.projectId = nextId;
   }
 
   async ensureReady() {
@@ -76,6 +104,7 @@ export class SketchStorage {
       sectors: {},
       toolSettings: {},
       tips: {},
+      stencils: {},
       palette: {},
       projectThumbs: {},
       uiState: {}
@@ -259,7 +288,13 @@ export class SketchStorage {
 
   async _putCompartment(storeName, key, record, immediate = false) {
     const cache = this._caches[storeName];
-    if (cache) cache.set(key, record);
+    if (cache) {
+      if (storeName === 'settings' && this._isHeavySettingKey(key)) {
+        cache.delete(key);
+      } else {
+        cache.set(key, record);
+      }
+    }
 
     const queueKey = `${storeName}::${key}`;
     if (!immediate) {
@@ -318,14 +353,15 @@ export class SketchStorage {
 
   async _getCompartment(storeName, key) {
     const cache = this._caches[storeName];
-    if (cache && cache.has(key)) {
+    const skipCache = storeName === 'settings' && this._isHeavySettingKey(key);
+    if (!skipCache && cache && cache.has(key)) {
       return cache.get(key);
     }
 
     await this.ensureReady();
     if (this.isFallback || !this.db) {
       const val = (this.fallbackStore[storeName] && this.fallbackStore[storeName][key]) || null;
-      if (cache) cache.set(key, val);
+      if (cache && !skipCache) cache.set(key, val);
       return val;
     }
 
@@ -334,7 +370,7 @@ export class SketchStorage {
       const req = tx.objectStore(storeName).get(key);
       req.onsuccess = () => {
         const res = req.result || null;
-        if (cache) cache.set(key, res);
+        if (cache && !skipCache) cache.set(key, res);
         resolve(res);
       };
       req.onerror = (ev) => reject(ev.target?.error || new Error(`Load ${storeName} failed`));
@@ -429,6 +465,23 @@ export class SketchStorage {
       if (r && r.id) map[r.id] = r;
     }
     return map;
+  }
+
+  // ==================== COMPARTMENT: STENCIL LIBRARY ====================
+
+  async saveStencil(stencilId, payload, immediate = false) {
+    if (!stencilId) return;
+    return this._putCompartment('stencils', stencilId, { id: stencilId, ...payload }, immediate);
+  }
+
+  async loadAllStencils() {
+    const rows = await this._getAllCompartment('stencils', null);
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  async deleteStencil(stencilId) {
+    if (!stencilId) return;
+    return this._deleteCompartment('stencils', stencilId, true);
   }
 
   // ==================== COMPARTMENT: PALETTE ====================
@@ -734,15 +787,16 @@ export class SketchStorage {
 
   async saveSetting(id, value, explicitProjectId = null, immediate = false) {
     const key = this._getSettingKey(id, explicitProjectId);
-    // Keep heavyweight keys (historyStack, referenceImages, canvasSurface, sumiPores, timelapse) immediate when saved
-    const isHeavy = immediate || id === 'historyStack' || id === 'redoStack' || id === 'referenceImages' || id === 'canvasSurface' || id === 'sumiPores' || id.startsWith('timelapse');
+    // Keep heavyweight keys (historyStack, referenceImages, canvasSurface, sumiPores, layerVersions, lv_node_*, timelapse) immediate and un-cached
+    const isHeavy = immediate || this._isHeavySettingKey(key);
     return this._putCompartment('settings', key, { id: key, value }, isHeavy);
   }
 
   async loadSetting(id, explicitProjectId = null) {
     const key = this._getSettingKey(id, explicitProjectId);
     const cache = this._caches.settings;
-    if (cache.has(key)) {
+    const skipCache = this._isHeavySettingKey(key);
+    if (!skipCache && cache.has(key)) {
       const rec = cache.get(key);
       return rec ? rec.value : null;
     }
@@ -751,13 +805,13 @@ export class SketchStorage {
     if (this.isFallback || !this.db) {
       if (this.fallbackStore.settings[key] !== undefined) {
         const val = this.fallbackStore.settings[key];
-        cache.set(key, { id: key, value: val });
+        if (!skipCache) cache.set(key, { id: key, value: val });
         return val;
       }
       try {
         const raw = localStorage.getItem(key);
         const val = raw ? JSON.parse(raw) : null;
-        if (val !== null) cache.set(key, { id: key, value: val });
+        if (val !== null && !skipCache) cache.set(key, { id: key, value: val });
         return val;
       } catch (e) {
         return null;
@@ -776,6 +830,37 @@ export class SketchStorage {
     return this._deleteCompartment('settings', key, true);
   }
 
+  async listSettingKeysByPrefix(prefixId, explicitProjectId = null) {
+    const fullPrefix = this._getSettingKey(prefixId, explicitProjectId);
+    const sliceOffset = fullPrefix.length - prefixId.length;
+    await this.ensureReady();
+    if (this.isFallback || !this.db) {
+      const out = [];
+      for (const k in this.fallbackStore.settings) {
+        if (k.startsWith(fullPrefix)) out.push(k.slice(sliceOffset));
+      }
+      return out;
+    }
+    return new Promise((resolve) => {
+      const out = [];
+      const tx = this.db.transaction(['settings'], 'readonly');
+      const store = tx.objectStore('settings');
+      const range = IDBKeyRange.bound(fullPrefix, fullPrefix + '\uffff');
+      const req = store.openKeyCursor ? store.openKeyCursor(range) : store.openCursor(range);
+      req.onsuccess = (ev) => {
+        const cursor = ev.target.result;
+        if (cursor) {
+          out.push(String(cursor.key).slice(sliceOffset));
+          cursor.continue();
+        } else {
+          resolve(out);
+        }
+      };
+      req.onerror = () => resolve(out);
+      tx.onabort = () => resolve(out);
+    });
+  }
+
   async loadSettingsBatch(keys, explicitProjectId = null) {
     if (!keys || keys.length === 0) return {};
     const cache = this._caches.settings;
@@ -785,11 +870,12 @@ export class SketchStorage {
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       const fullKey = this._getSettingKey(k, explicitProjectId);
-      if (cache.has(fullKey)) {
+      const skipCache = this._isHeavySettingKey(fullKey);
+      if (!skipCache && cache.has(fullKey)) {
         const rec = cache.get(fullKey);
         results[k] = rec ? rec.value : null;
       } else {
-        missingKeys.push({ shortKey: k, fullKey });
+        missingKeys.push({ shortKey: k, fullKey, skipCache });
       }
     }
 
@@ -798,16 +884,16 @@ export class SketchStorage {
     await this.ensureReady();
     if (this.isFallback || !this.db) {
       for (let i = 0; i < missingKeys.length; i++) {
-        const { shortKey, fullKey } = missingKeys[i];
+        const { shortKey, fullKey, skipCache } = missingKeys[i];
         if (this.fallbackStore.settings[fullKey] !== undefined) {
           const val = this.fallbackStore.settings[fullKey];
-          cache.set(fullKey, { id: fullKey, value: val });
+          if (!skipCache) cache.set(fullKey, { id: fullKey, value: val });
           results[shortKey] = val;
         } else {
           try {
             const raw = localStorage.getItem(fullKey);
             const val = raw ? JSON.parse(raw) : null;
-            if (val !== null) cache.set(fullKey, { id: fullKey, value: val });
+            if (val !== null && !skipCache) cache.set(fullKey, { id: fullKey, value: val });
             results[shortKey] = val;
           } catch (e) {
             results[shortKey] = null;
@@ -823,12 +909,12 @@ export class SketchStorage {
       let loadedCount = 0;
       let failed = false;
 
-      missingKeys.forEach(({ shortKey, fullKey }) => {
+      missingKeys.forEach(({ shortKey, fullKey, skipCache }) => {
         const request = store.get(fullKey);
         request.onsuccess = () => {
           if (failed) return;
           const rec = request.result || null;
-          cache.set(fullKey, rec);
+          if (!skipCache) cache.set(fullKey, rec);
           results[shortKey] = rec ? rec.value : null;
           loadedCount++;
           if (loadedCount === missingKeys.length) {

@@ -11,7 +11,8 @@
  * - Single tiled readback to Canvas2D + undo backup on endStroke(); instant GPU rollback on cancel().
  */
 
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { hasActivePaintMask } from './selection.js';
 import {
   compileSpecsAsync,
   ensureSpecsSync,
@@ -1048,10 +1049,11 @@ export class GpuLiquifySolver {
     this._activeDispRes = cfg.dispRes;
     this._activeModeCfg = cfg;
 
+    const hasMask = hasActivePaintMask(engine);
     const projId = engine?.currentProjectId || 'default';
     const canReuseSession = !!(
       cfg.sessionPersistent &&
-      !engine?.activeSelectionPath &&
+      !hasMask &&
       this._sessionActive &&
       this._sessionProjectId === projId &&
       this._sessionLayer === layer &&
@@ -1065,7 +1067,7 @@ export class GpuLiquifySolver {
       this._releaseAllDispTiles();
       this._releaseAllOrigs();
       this._sumiSessionOrigs.clear();
-      this._sessionActive = !!cfg.sessionPersistent && !engine?.activeSelectionPath;
+      this._sessionActive = !!cfg.sessionPersistent && !hasMask;
       this._sessionProjectId = projId;
       this._sessionLayer = layer;
       this._sessionQuality = cfg.quality;
@@ -1893,7 +1895,7 @@ export class GpuLiquifySolver {
       // Pass markDirty: false so we NEVER mark chunk.gpuDirty[layer] = true (GPU texture is already current!).
       const prevEmptyFlag = chunk.isEmpty ? chunk.isEmpty[layer] : false;
       if (chunk.isEmpty) chunk.isEmpty[layer] = wasEmpty;
-      backupChunkLayer(engine, chunk, id, { layer, markDirty: false });
+      backupChunkRect(engine, chunk, id, { x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0 }, { layer, markDirty: false });
       if (chunk.isEmpty) chunk.isEmpty[layer] = prevEmptyFlag;
 
       const clx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
@@ -1942,7 +1944,7 @@ export class GpuLiquifySolver {
 
     if (!this.hasPendingCommits()) return;
 
-    const requireSync = syncImmediate || !this._pboSupported || !!engine.activeSelectionPath;
+    const requireSync = syncImmediate || !this._pboSupported || hasActivePaintMask(engine);
     if (requireSync) {
       this.flushPendingCommits(engine);
     } else {
@@ -2014,7 +2016,8 @@ export class GpuLiquifySolver {
   endStroke(engine) {
     if (!this.ready || !this.active) return;
 
-    this._commitToCanvas2D(engine, !!engine.activeSelectionPath);
+    const hasMask = hasActivePaintMask(engine);
+    this._commitToCanvas2D(engine, hasMask);
     this._warpSumiPassiveAfterCommit(engine);
     this._sumiStrokeDstBounds = null;
 
@@ -2022,7 +2025,7 @@ export class GpuLiquifySolver {
     const keepSession = !!(
       cfg.sessionPersistent &&
       this._sessionActive &&
-      !engine.activeSelectionPath &&
+      !hasMask &&
       this.chunkOrigs.size <= cfg.maxSessionOrigs
     );
 

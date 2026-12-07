@@ -2,9 +2,11 @@
 // Eliminates per-stroke full-chunk/sheet <canvas> allocations (Skia/VRAM churn)
 // and skips 100% of allocation/copy work when backing up known-empty chunks.
 
-const MAX_POOL_PER_BUCKET = 16;
-const MAX_LARGE_POOL_PER_BUCKET = 4; // >1.5M px (e.g., large static canvases)
-const MAX_TOTAL_POOL_BYTES = 128 * 1024 * 1024; // 128 MB cap
+export const PATCH_TILE_SIZE = 256;
+
+const MAX_POOL_PER_BUCKET = 32;
+const MAX_LARGE_POOL_PER_BUCKET = 2; // >1.5M px (e.g., large static canvases)
+const MAX_TOTAL_POOL_BYTES = 64 * 1024 * 1024; // 64 MB cap
 
 function ensurePoolState(engine) {
     if (!engine._backupCanvasPool) {
@@ -92,7 +94,7 @@ export function clearBackupPool(engine) {
     engine._backupPoolBytes = 0;
 }
 
-export function trimBackupPool(engine, maxBytes = 48 * 1024 * 1024) {
+export function trimBackupPool(engine, maxBytes = 32 * 1024 * 1024) {
     if (!engine || !engine._backupCanvasPool) return;
     let totalBytes = engine._backupPoolBytes || 0;
     if (totalBytes <= maxBytes) return;
@@ -117,6 +119,30 @@ export function trimBackupPool(engine, maxBytes = 48 * 1024 * 1024) {
         if (totalBytes <= maxBytes) break;
     }
     engine._backupPoolBytes = totalBytes;
+}
+
+function _normalizeRectPx(rectPx, maxW, maxH) {
+    if (!rectPx || maxW <= 0 || maxH <= 0) return null;
+    let rx0, ry0, rx1, ry1;
+    if (rectPx.w !== undefined && rectPx.h !== undefined) {
+        rx0 = Math.floor(rectPx.x || 0);
+        ry0 = Math.floor(rectPx.y || 0);
+        rx1 = Math.ceil((rectPx.x || 0) + rectPx.w);
+        ry1 = Math.ceil((rectPx.y || 0) + rectPx.h);
+    } else if (rectPx.minX !== undefined && rectPx.maxX !== undefined) {
+        rx0 = Math.floor(rectPx.minX);
+        ry0 = Math.floor(rectPx.minY);
+        rx1 = Math.ceil(rectPx.maxX);
+        ry1 = Math.ceil(rectPx.maxY);
+    } else {
+        return null;
+    }
+    const x0 = Math.max(0, rx0);
+    const y0 = Math.max(0, ry0);
+    const x1 = Math.min(maxW, rx1);
+    const y1 = Math.min(maxH, ry1);
+    if (x1 <= x0 || y1 <= y0) return null;
+    return { x0, y0, x1, y1 };
 }
 
 export function captureLayerSnapshot(engine, chunk, layer, options = {}) {
@@ -201,8 +227,121 @@ export function captureLayerSnapshot(engine, chunk, layer, options = {}) {
     };
 }
 
+export function backupChunkRect(engine, chunk, id, rectPx, options = {}) {
+    if (!engine || !chunk) return null;
+    const layer = options.layer !== undefined ? options.layer : engine.activeLayer;
+    const srcCanvas = chunk.canvases ? chunk.canvases[layer] : null;
+    if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) return null;
+
+    const targetMap = options.targetMap || engine.currentStrokeDirtyChunks || (engine.currentStrokeDirtyChunks = new Map());
+    const existing = targetMap.get(id);
+    const needCanvas = !!options.needCanvas;
+    const willReadFrequently = !!options.willReadFrequently;
+
+    if (existing) {
+        if (!existing.isPatchList) {
+            return existing;
+        }
+    } else {
+        const wasChunkEmpty = options.wasEmpty !== undefined
+            ? !!options.wasEmpty
+            : !!(chunk.isEmpty && chunk.isEmpty[layer]);
+        if (!needCanvas && wasChunkEmpty) {
+            const emptyEntry = {
+                layer,
+                canvas: null,
+                ctx: null,
+                wasEmpty: true,
+                _willReadFrequently: willReadFrequently,
+                width: srcCanvas.width,
+                height: srcCanvas.height
+            };
+            targetMap.set(id, emptyEntry);
+            if (options.markDirty !== false) {
+                const dirtyIsEmpty = options.dirtyIsEmpty !== undefined ? options.dirtyIsEmpty : false;
+                engine._markDirty(id, layer, dirtyIsEmpty, !!options.fromSumi);
+            }
+            return emptyEntry;
+        }
+
+        if (!rectPx || (srcCanvas.width * srcCanvas.height) <= 512 * 512) {
+            return backupChunkLayer(engine, chunk, id, options);
+        }
+    }
+
+    const bounds = _normalizeRectPx(rectPx, srcCanvas.width, srcCanvas.height);
+    if (!bounds) {
+        return existing || null;
+    }
+
+    let container = existing;
+    if (!container) {
+        container = {
+            layer,
+            isPatchList: true,
+            wasEmpty: false,
+            width: srcCanvas.width,
+            height: srcCanvas.height,
+            patches: new Map()
+        };
+        targetMap.set(id, container);
+        if (options.markDirty !== false) {
+            const dirtyIsEmpty = options.dirtyIsEmpty !== undefined ? options.dirtyIsEmpty : false;
+            engine._markDirty(id, layer, dirtyIsEmpty, !!options.fromSumi);
+        }
+    }
+
+    const tx0 = Math.floor(bounds.x0 / PATCH_TILE_SIZE);
+    const tx1 = Math.floor((bounds.x1 - 1) / PATCH_TILE_SIZE);
+    const ty0 = Math.floor(bounds.y0 / PATCH_TILE_SIZE);
+    const ty1 = Math.floor((bounds.y1 - 1) / PATCH_TILE_SIZE);
+
+    for (let ty = ty0; ty <= ty1; ty++) {
+        for (let tx = tx0; tx <= tx1; tx++) {
+            const pk = `${tx},${ty}`;
+            if (container.patches.has(pk)) continue;
+
+            const rx = tx * PATCH_TILE_SIZE;
+            const ry = ty * PATCH_TILE_SIZE;
+            const rw = Math.min(PATCH_TILE_SIZE, srcCanvas.width - rx);
+            const rh = Math.min(PATCH_TILE_SIZE, srcCanvas.height - ry);
+            if (rw <= 0 || rh <= 0) continue;
+
+            const patchCanvas = acquireBackupCanvas(engine, rw, rh, willReadFrequently);
+            let pCtx = patchCanvas._cached2dCtx;
+            if (!pCtx) {
+                pCtx = patchCanvas.getContext('2d', willReadFrequently ? { willReadFrequently: true } : undefined);
+                patchCanvas._cached2dCtx = pCtx;
+            }
+            pCtx.save();
+            pCtx.setTransform(1, 0, 0, 1, 0, 0);
+            pCtx.globalAlpha = 1.0;
+            pCtx.globalCompositeOperation = 'copy';
+            pCtx.drawImage(srcCanvas, rx, ry, rw, rh, 0, 0, rw, rh);
+            pCtx.restore();
+
+            container.patches.set(pk, {
+                rx,
+                ry,
+                rw,
+                rh,
+                canvas: patchCanvas,
+                ctx: pCtx,
+                width: rw,
+                height: rh,
+                _willReadFrequently: willReadFrequently
+            });
+        }
+    }
+
+    return container;
+}
+
 export function backupChunkLayer(engine, chunk, id, options = {}) {
     if (!engine || !chunk) return null;
+    if (options.rectPx) {
+        return backupChunkRect(engine, chunk, id, options.rectPx, options);
+    }
     const targetMap = options.targetMap || engine.currentStrokeDirtyChunks || (engine.currentStrokeDirtyChunks = new Map());
     if (!targetMap.has(id)) {
         const layer = options.layer !== undefined ? options.layer : engine.activeLayer;
@@ -215,6 +354,100 @@ export function backupChunkLayer(engine, chunk, id, options = {}) {
         return entry;
     }
     return targetMap.get(id);
+}
+
+export function drawBackupRegionToCtx(backup, dstCtx, px, py, pw, ph) {
+    if (!backup || !dstCtx || pw <= 0 || ph <= 0) return false;
+    if (backup.wasEmpty) {
+        dstCtx.clearRect(px, py, pw, ph);
+        return true;
+    }
+    if (backup.isPatchList && backup.patches) {
+        const x0 = px;
+        const y0 = py;
+        const x1 = px + pw;
+        const y1 = py + ph;
+        const tx0 = Math.floor(x0 / PATCH_TILE_SIZE);
+        const tx1 = Math.floor((x1 - 1) / PATCH_TILE_SIZE);
+        const ty0 = Math.floor(y0 / PATCH_TILE_SIZE);
+        const ty1 = Math.floor((y1 - 1) / PATCH_TILE_SIZE);
+        let drewAny = false;
+        for (let ty = ty0; ty <= ty1; ty++) {
+            for (let tx = tx0; tx <= tx1; tx++) {
+                const p = backup.patches.get(`${tx},${ty}`);
+                if (!p || !p.canvas) continue;
+                const ix0 = Math.max(x0, p.rx);
+                const iy0 = Math.max(y0, p.ry);
+                const ix1 = Math.min(x1, p.rx + p.rw);
+                const iy1 = Math.min(y1, p.ry + p.rh);
+                const iw = ix1 - ix0;
+                const ih = iy1 - iy0;
+                if (iw <= 0 || ih <= 0) continue;
+                dstCtx.drawImage(p.canvas, ix0 - p.rx, iy0 - p.ry, iw, ih, ix0, iy0, iw, ih);
+                drewAny = true;
+            }
+        }
+        return drewAny;
+    }
+    if (backup.canvas) {
+        dstCtx.drawImage(backup.canvas, px, py, pw, ph, px, py, pw, ph);
+        return true;
+    }
+    return false;
+}
+
+let _patchReadScratch = null;
+let _patchReadScratchCtx = null;
+
+export function readBackupImageData(backup, sx, sy, w, h) {
+    if (!backup || w <= 0 || h <= 0) return null;
+    if (backup.wasEmpty) {
+        return new ImageData(w, h);
+    }
+    if (!backup.isPatchList && backup.ctx) {
+        return backup.ctx.getImageData(sx, sy, w, h);
+    }
+    if (backup.isPatchList && backup.patches) {
+        if (!_patchReadScratch) {
+            _patchReadScratch = document.createElement('canvas');
+            _patchReadScratch.width = Math.max(256, w);
+            _patchReadScratch.height = Math.max(256, h);
+            _patchReadScratchCtx = _patchReadScratch.getContext('2d', { willReadFrequently: true });
+        } else if (_patchReadScratch.width < w || _patchReadScratch.height < h) {
+            _patchReadScratch.width = Math.max(_patchReadScratch.width, w);
+            _patchReadScratch.height = Math.max(_patchReadScratch.height, h);
+            if (!_patchReadScratchCtx) {
+                _patchReadScratchCtx = _patchReadScratch.getContext('2d', { willReadFrequently: true });
+            }
+        }
+        const ctx = _patchReadScratchCtx;
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        const x1 = sx + w;
+        const y1 = sy + h;
+        const tx0 = Math.floor(sx / PATCH_TILE_SIZE);
+        const tx1 = Math.floor((x1 - 1) / PATCH_TILE_SIZE);
+        const ty0 = Math.floor(sy / PATCH_TILE_SIZE);
+        const ty1 = Math.floor((y1 - 1) / PATCH_TILE_SIZE);
+        for (let ty = ty0; ty <= ty1; ty++) {
+            for (let tx = tx0; tx <= tx1; tx++) {
+                const p = backup.patches.get(`${tx},${ty}`);
+                if (!p || !p.canvas) continue;
+                const ix0 = Math.max(sx, p.rx);
+                const iy0 = Math.max(sy, p.ry);
+                const ix1 = Math.min(x1, p.rx + p.rw);
+                const iy1 = Math.min(y1, p.ry + p.rh);
+                const iw = ix1 - ix0;
+                const ih = iy1 - iy0;
+                if (iw <= 0 || ih <= 0) continue;
+                ctx.drawImage(p.canvas, ix0 - p.rx, iy0 - p.ry, iw, ih, ix0 - sx, iy0 - sy, iw, ih);
+            }
+        }
+        ctx.restore();
+        return ctx.getImageData(0, 0, w, h);
+    }
+    return null;
 }
 
 export function resolveBackupEntry(entry) {
@@ -238,6 +471,10 @@ export function restoreBackupToLayer(engine, chunk, id, data, options = {}) {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     if (data.isPatchList && data.patches) {
         let restoredAny = false;
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
         data.patches.forEach((p) => {
             if (!p || p.rw <= 0 || p.rh <= 0 || p._pboPending || p._pboAborted) return;
             ctx.clearRect(p.rx, p.ry, p.rw, p.rh);
@@ -247,11 +484,18 @@ export function restoreBackupToLayer(engine, chunk, id, data, options = {}) {
                 ctx.imageSmoothingEnabled = false;
                 ctx.drawImage(p.canvas, p.rx, p.ry);
             }
+            if (p.rx < minX) minX = p.rx;
+            if (p.ry < minY) minY = p.ry;
+            if (p.rx + p.rw > maxX) maxX = p.rx + p.rw;
+            if (p.ry + p.rh > maxY) maxY = p.ry + p.rh;
             restoredAny = true;
         });
         ctx.restore();
         if (restoredAny) {
-            engine._markDirty(id, layer, false, fromSumi, fromOil);
+            const dirtyRect = (minX < maxX && minY < maxY)
+                ? { x: minX, y: minY, w: maxX - minX, h: maxY - minY }
+                : null;
+            engine._markDirty(id, layer, false, fromSumi, fromOil, false, dirtyRect);
         }
     } else if (data.wasEmpty || !data.canvas) {
         ctx.clearRect(0, 0, dstCanvas.width, dstCanvas.height);
@@ -267,3 +511,4 @@ export function restoreBackupToLayer(engine, chunk, id, data, options = {}) {
         ctx.restore();
     }
 }
+

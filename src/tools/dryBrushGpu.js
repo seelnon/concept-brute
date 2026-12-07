@@ -11,10 +11,10 @@
  *  - Atomic selection masking (u_hasSelMask, u_selMask.a >= 0.5) & alphaLock fidelity.
  */
 
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect } from '../engine/backupPool.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
-import { getCachedSelectionBounds } from './selection.js';
+import { hasActivePaintMask, getActivePaintMaskBounds } from './selection.js';
 import {
   ensureSpecsSync,
   compileSpecsAsync,
@@ -257,10 +257,12 @@ float sdDiamondShard(vec2 p, vec2 b) {
 }
 
 void main() {
+  float selA = 1.0;
   if (u_hasSelMask == 1) {
     vec2 mUv = (v_worldPos - u_selMaskRect.xy) / max(u_selMaskRect.zw, vec2(1.0));
     if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0) discard;
-    if (texture(u_selMask, mUv).a < 0.5) discard;
+    selA = texture(u_selMask, mUv).a;
+    if (selA <= 0.002) discard;
   }
 
   vec2 p0 = v_seg.xy;
@@ -347,9 +349,9 @@ void main() {
   if (u_drySubMode == 1) {
     // Blending Stump (Dry Smudge): organic paper-tooth contact so smudging catches grain rather than painting flat ribbons
     float toothTex = mix(0.36, 1.0, effH);
-    float stumpContact = clamp(shapeMask * (0.40 + 0.60 * press) * toothTex, 0.0, 1.0);
+    float stumpContact = clamp(shapeMask * (0.40 + 0.60 * press) * toothTex * selA, 0.0, 1.0);
     if (stumpContact <= 0.002) discard;
-    outStamp = vec4(0.0, stumpContact, 0.0, shapeMask);
+    outStamp = vec4(0.0, stumpContact, 0.0, shapeMask * selA);
     return;
   }
 
@@ -363,9 +365,9 @@ void main() {
     float toothLift = smoothstep(eraseDepth - band, eraseDepth + band, effH);
     float fullPressLift = smoothstep(0.55, 0.98, pressCurve);
     float eraseCov = clamp(max(toothLift, fullPressLift * 0.88), 0.0, 1.0);
-    float eraseStrength = clamp(shapeMask * gain * (0.28 + 0.72 * pressCurve) * mix(0.32, 1.0, eraseCov), 0.0, 1.0);
+    float eraseStrength = clamp(shapeMask * gain * (0.28 + 0.72 * pressCurve) * mix(0.32, 1.0, eraseCov) * selA, 0.0, 1.0);
     if (eraseStrength <= 0.002) discard;
-    outStamp = vec4(eraseStrength, shapeMask * (0.35 + 0.65 * pressCurve), 0.0, shapeMask);
+    outStamp = vec4(eraseStrength, shapeMask * (0.35 + 0.65 * pressCurve) * selA, 0.0, shapeMask * selA);
     return;
   }
 
@@ -373,9 +375,9 @@ void main() {
     // Shattered Micro-Dust Fleck: crisp fine powder grain resting along paper tooth & crevices
     float grainSpeck = dryNoise(dryRot2(v_worldPos * 2.60, 0.81) + vec2(seed * 23.1, -seed * 17.3));
     float valleyTrap = clamp(1.10 - effH * 0.56, 0.32, 1.0);
-    float dustDep = clamp(shapeMask * gain * valleyTrap * (0.48 + 0.52 * grainSpeck) * (0.55 + 0.72 * softVal), 0.0, 1.0);
+    float dustDep = clamp(shapeMask * gain * valleyTrap * (0.48 + 0.52 * grainSpeck) * (0.55 + 0.72 * softVal) * selA, 0.0, 1.0);
     if (dustDep <= 0.004) discard;
-    outStamp = vec4(0.0, shapeMask * 0.14, dustDep, shapeMask);
+    outStamp = vec4(0.0, shapeMask * 0.14 * selA, dustDep, shapeMask * selA);
     return;
   }
 
@@ -413,12 +415,12 @@ void main() {
   float toothMask = clamp(max(peakCatch, poreFill * smoothstep(0.18, 0.86, effH + 0.06)), 0.0, 1.0);
 
   float pressLoad = mix(0.32, 1.0, pow(press, 0.76)) * clamp(0.24 + 1.21 * pow(softVal, 0.85), 0.65, 2.45);
-  float deposit = clamp(shapeMask * toothMask * gain * pressLoad * mix(1.0, 1.15, wax), 0.0, 1.0);
+  float deposit = clamp(shapeMask * toothMask * gain * pressLoad * mix(1.0, 1.15, wax) * selA, 0.0, 1.0);
   // Contact propagates where material catches/drags so longitudinal smudge can smear dark catch smoothly into wear
-  float contact = clamp(shapeMask * (0.30 + 0.70 * press) * mix(clamp(toothMask * 1.40 + 0.14 * toothNorm * clamp(gain * 1.2, 0.0, 1.0), 0.0, 1.0), 1.0, waxValleyFill), 0.0, 1.0);
+  float contact = clamp(shapeMask * (0.30 + 0.70 * press) * mix(clamp(toothMask * 1.40 + 0.14 * toothNorm * clamp(gain * 1.2, 0.0, 1.0), 0.0, 1.0), 1.0, waxValleyFill) * selA, 0.0, 1.0);
 
   if (deposit <= 0.002 && contact <= 0.002) discard;
-  outStamp = vec4(deposit, contact, 0.0, shapeMask);
+  outStamp = vec4(deposit, contact, 0.0, shapeMask * selA);
 }
 `;
 
@@ -1386,11 +1388,11 @@ export class GpuDryBrushSolver {
     if (locs.u_coarseness) gl.uniform1f(locs.u_coarseness, sp ? sp.coarseness : 0.42);
   }
 
-  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false) {
+  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false, rectPx = null) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = touched ? touched.wasEmpty : wasEmptyOverride;
-    backupChunkLayer(engine, chunk, id, {
+    backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
       wasEmpty
@@ -1665,7 +1667,7 @@ export class GpuDryBrushSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(8, Math.ceil(maxX) + 6 - workX));
     const boxH = Math.min(WORK_SIZE, Math.max(8, Math.ceil(maxY) + 6 - workY));
 
-    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+    const selInfo = (hasActivePaintMask(engine) && this.gpuRenderer?.prepareWorkSelectionMask)
       ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
       : { mode: 'none', tex: null, rect: null };
     if (selInfo.mode === 'allOutside') return;
@@ -2205,8 +2207,8 @@ export class GpuDryBrushSolver {
   stepSegments(engine, segments, brushVel, colorHex, params, endCaps = null) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !segments || segments.length === 0) return;
 
-    const selBounds = engine.activeSelectionPath ? getCachedSelectionBounds(engine) : null;
-    if (engine.activeSelectionPath && !selBounds) return;
+    const selBounds = hasActivePaintMask(engine) ? getActivePaintMaskBounds(engine) : null;
+    if (selBounds && selBounds.empty) return;
 
     const staticHalfW = engine.isStatic ? engine.staticWidth * 0.5 : 0;
     const staticHalfH = engine.isStatic ? engine.staticHeight * 0.5 : 0;
@@ -2367,7 +2369,15 @@ export class GpuDryBrushSolver {
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
 
-          this._ensureChunkBackup(engine, chunk, cx, cy, !!(chunk.isEmpty && chunk.isEmpty[layer]));
+          const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+          const dirtyRectPx = {
+            x: (ox - lx) * scale,
+            y: (oy - ly) * scale,
+            w: ow * scale,
+            h: oh * scale
+          };
+
+          this._ensureChunkBackup(engine, chunk, cx, cy, !!(chunk.isEmpty && chunk.isEmpty[layer]), dirtyRectPx);
 
           const ctx = chunk.ctxs[layer];
           ctx.save();
@@ -2381,10 +2391,8 @@ export class GpuDryBrushSolver {
           ctx.restore();
 
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          engine._markDirty(`${cx},${cy}`, layer, false);
-          if (keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer] && chunk.gpuDirty) {
-            chunk.gpuDirty[layer] = false;
-          }
+          const keepGpuClean = !!(keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer]);
+          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
         }
       }
     });

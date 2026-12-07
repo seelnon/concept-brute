@@ -1,6 +1,6 @@
 import { isMobileDevice } from '../colorUtils.js';
-import { backupChunkLayer } from '../engine/backupPool.js';
-import { doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { doesBoxIntersectSelection, applySelectionMaskToCtx, hasActivePaintMask } from './selection.js';
 
 function drawChunkSliceToSmudge(smudgeCtx, srcCanvas, px, py, sSz, srcW, srcH) {
     if (!srcCanvas || srcW <= 0 || srcH <= 0 || sSz <= 0) return false;
@@ -55,7 +55,7 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
     maxY = Math.ceil(maxY + 4);
     const w = maxX - minX, h = maxY - minY;
 
-    const hasSel = !!(engine && engine.activeSelectionPath);
+    const hasSel = hasActivePaintMask(engine);
     if (w > 0 && h > 0) {
         if (hasSel && !doesBoxIntersectSelection(engine, minX, minY, maxX, maxY, 1)) {
             return;
@@ -70,6 +70,7 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
         }
         engine.segmentCtx.clearRect(0, 0, w, h);
 
+        const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
         affectedChunks.forEach((group, id) => {
             const chunk = engine._getChunk(group.cx, group.cy);
             if (chunk) {
@@ -78,8 +79,14 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
 
                 engine.segmentCtx.drawImage(chunk.canvases[engine.activeLayer], lx - minX, ly - minY, chunk.width, chunk.height);
 
-                if (engine.isDrawing && !engine.currentStrokeDirtyChunks.has(id)) {
-                    backupChunkLayer(engine, chunk, id, { layer: engine.activeLayer });
+                if (engine.isDrawing) {
+                    const rectPx = {
+                        x: (minX - lx) * scale,
+                        y: (minY - ly) * scale,
+                        w: w * scale,
+                        h: h * scale
+                    };
+                    backupChunkRect(engine, chunk, id, rectPx, { layer: engine.activeLayer });
                 }
             }
         });
@@ -160,7 +167,6 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
             engine.smudgeDirty = true;
         }
 
-        const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
         affectedChunks.forEach((group, id) => {
             const chunk = engine._getChunk(group.cx, group.cy);
             if (chunk) {
@@ -200,9 +206,15 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
                         lCtx.drawImage(engine.segmentCanvas, iMinX - minX, iMinY - minY, iMaxX - iMinX, iMaxY - iMinY, iMinX - lx, iMinY - ly, iMaxX - iMinX, iMaxY - iMinY);
                     }
                     lCtx.restore();
-                    engine._markDirty(id, engine.activeLayer, false);
+                    const dirtyRectPx = {
+                        x: (iMinX - lx) * scale,
+                        y: (iMinY - ly) * scale,
+                        w: (iMaxX - iMinX) * scale,
+                        h: (iMaxY - iMinY) * scale
+                    };
+                    engine._markDirty(id, engine.activeLayer, false, false, false, false, dirtyRectPx);
                     if (engine.gpuRenderer) {
-                        engine.gpuRenderer.markChunkLayerDirty(chunk, engine.activeLayer);
+                        engine.gpuRenderer.markChunkLayerDirty(chunk, engine.activeLayer, dirtyRectPx);
                     }
                 }
             }
@@ -223,7 +235,7 @@ export function startSmudgeStroke(engine, worldPos, tip = null) {
     }
     const sz = Math.max(2, worldPos.size || engine.brush.size || 50);
     const sR = sz * 0.5;
-    const hasSel = !!(engine && engine.activeSelectionPath);
+    const hasSel = hasActivePaintMask(engine);
     if (hasSel && !doesBoxIntersectSelection(engine, worldPos.x - sR, worldPos.y - sR, worldPos.x + sR, worldPos.y + sR, 1)) {
         engine.smudgeDirty = false;
         return;
@@ -240,16 +252,23 @@ export function startSmudgeStroke(engine, worldPos, tip = null) {
     engine.smudgeCtx.globalCompositeOperation = 'source-over';
     engine.smudgeCtx.globalAlpha = 1.0;
 
+    const startScale = engine.isStatic ? (engine.dpiScale || 1) : 1;
     for (let cy = sCY; cy <= eCY; cy++) {
         for (let cx = sCX; cx <= eCX; cx++) {
             const chunk = engine._getChunk(cx, cy);
             if (!chunk) continue;
             const id = `${cx},${cy}`;
-            if (engine.isDrawing && !engine.currentStrokeDirtyChunks.has(id)) {
-                backupChunkLayer(engine, chunk, id, { layer: engine.activeLayer });
-            }
             const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
             const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
+            if (engine.isDrawing) {
+                const rectPx = {
+                    x: (worldPos.x - sR - lx) * startScale,
+                    y: (worldPos.y - sR - ly) * startScale,
+                    w: sz * startScale,
+                    h: sz * startScale
+                };
+                backupChunkRect(engine, chunk, id, rectPx, { layer: engine.activeLayer });
+            }
             const px = worldPos.x - lx;
             const py = worldPos.y - ly;
             if (drawChunkSliceToSmudge(engine.smudgeCtx, chunk.canvases[engine.activeLayer], px, py, sz, chunk.width, chunk.height)) {

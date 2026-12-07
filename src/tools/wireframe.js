@@ -1,8 +1,10 @@
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { backupChunkRect } from '../engine/backupPool.js';
 import { GpuWireframeSolver } from './wireframeGpu.js';
 import {
-    getCachedSelectionBounds,
-    getCachedSelectionMaskTile
+    hasActivePaintMask,
+    getActivePaintMaskBounds,
+    doesBoxIntersectSelection,
+    applySelectionMaskToCtx
 } from './selection.js';
 
 const TILE_SIZE = 256;
@@ -456,8 +458,9 @@ function _drawWireframeWebConnections(engine, state, p) {
 function _compositeDirtyTilesToChunks(engine, state) {
     if (!state.dirtyTiles || state.dirtyTiles.size === 0) return;
 
-    const hasSel = !!engine.activeSelectionPath;
-    if (hasSel && !getCachedSelectionBounds(engine)) {
+    const hasSel = hasActivePaintMask(engine);
+    const selB = hasSel ? getActivePaintMaskBounds(engine) : null;
+    if (hasSel && selB && selB.empty) {
         state.dirtyTiles.clear();
         return;
     }
@@ -479,13 +482,12 @@ function _compositeDirtyTilesToChunks(engine, state) {
         const rh = ry1 - ry0;
         if (rw <= 0 || rh <= 0 || (!tile.hasInk && !tile.hasWeb)) return;
 
-        const maskTile = hasSel ? getCachedSelectionMaskTile(engine, tile.tx, tile.ty, 1) : null;
-        if (maskTile && maskTile.allOutside) return;
-
         const worldMinX = tile.wx + rx0;
         const worldMinY = tile.wy + ry0;
         const worldMaxX = tile.wx + rx1;
         const worldMaxY = tile.wy + ry1;
+
+        if (hasSel && !doesBoxIntersectSelection(engine, worldMinX, worldMinY, worldMaxX, worldMaxY, 1)) return;
 
         if (engine.isStatic) {
             const halfW = engine.staticWidth * 0.5;
@@ -510,7 +512,7 @@ function _compositeDirtyTilesToChunks(engine, state) {
             _inkScratchCtx.putImageData(_inkScratchImgData, 0, 0, rx0, ry0, rw, rh);
         }
 
-        const useSelMask = !!(maskTile && !maskTile.allInside && maskTile.canvas);
+        const useSelMask = hasSel;
         if (useSelMask) {
             _ensureSelCompScratch();
             _selCompCtx.save();
@@ -524,10 +526,9 @@ function _compositeDirtyTilesToChunks(engine, state) {
             if (tile.hasInk) {
                 _selCompCtx.drawImage(_inkScratchCanvas, rx0, ry0, rw, rh, rx0, ry0, rw, rh);
             }
-            _selCompCtx.imageSmoothingEnabled = false;
-            _selCompCtx.globalCompositeOperation = 'destination-in';
-            _selCompCtx.drawImage(maskTile.canvas, rx0, ry0, rw, rh, rx0, ry0, rw, rh);
             _selCompCtx.restore();
+            const anyInside = applySelectionMaskToCtx(engine, _selCompCtx, worldMinX, worldMinY, rx0, ry0, rw, rh, 1, 'destination-in');
+            if (!anyInside) return;
         }
 
         const sCX = engine.isStatic ? 0 : Math.floor(worldMinX / engine.chunkSize);
@@ -551,7 +552,13 @@ function _compositeDirtyTilesToChunks(engine, state) {
                 if (ow <= 0 || oh <= 0) continue;
 
                 const id = `${cx},${cy}`;
-                backupChunkLayer(engine, chunk, id, { layer: engine.activeLayer });
+                const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+                backupChunkRect(engine, chunk, id, {
+                    x: (ox - lx) * scale,
+                    y: (oy - ly) * scale,
+                    w: ow * scale,
+                    h: oh * scale
+                }, { layer: engine.activeLayer });
 
                 engine._ensureStrokeCanvas(chunk);
                 chunk.strokeCanvas.style.opacity = engine.brush.opacity ?? 1.0;
@@ -571,6 +578,7 @@ function _compositeDirtyTilesToChunks(engine, state) {
                 sCtx.globalAlpha = 1.0;
                 if (useSelMask) {
                     sCtx.drawImage(_selCompCanvas, srcX, srcY, ow, oh, dstX, dstY, ow, oh);
+                    chunk._strokePreMasked = true;
                 } else {
                     if (tile.hasWeb && tile.webCanvas) {
                         sCtx.drawImage(tile.webCanvas, srcX, srcY, ow, oh, dstX, dstY, ow, oh);

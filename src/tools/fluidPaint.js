@@ -2,8 +2,8 @@ import { TOOLS } from '../constants.js';
 import { hexToRgb, rgbToHsl, hslToRgb, mixRgb255Ryb } from '../colorUtils.js';
 import { srgb01ToLatent, latentToSrgb01 } from '../mixbox.js';
 import { GpuFluidSolver } from './fluidPaintGpu.js';
-import { backupChunkLayer } from '../engine/backupPool.js';
-import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx } from './selection.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { doesBoxIntersectSelection, fillSelectionMaskForRect, applySelectionMaskToCtx, hasActivePaintMask } from './selection.js';
 import { FollowStrokeAngleTracker } from './followAngle.js';
 
 const _rybPatchTmp = new Float32Array(6);
@@ -415,9 +415,9 @@ function prepareTipMaps(engine) {
 // ----------------------------------------------------
 // SPARSE 256x256 IN-MEMORY WORLD FLUID TILE STORAGE
 // ----------------------------------------------------
-function ensureChunkBackup(engine, chunk, cx, cy) {
+function ensureChunkBackup(engine, chunk, cx, cy, rectPx = null) {
   const id = `${cx},${cy}`;
-  backupChunkLayer(engine, chunk, id, { layer: engine.activeLayer, dirtyIsEmpty: false });
+  backupChunkRect(engine, chunk, id, rectPx, { layer: engine.activeLayer, dirtyIsEmpty: false });
 }
 
 function ensureTile(engine, fb, tx, ty) {
@@ -450,8 +450,14 @@ function ensureTile(engine, fb, tx, ty) {
       const ow = ox2 - ox;
       const oh = oy2 - oy;
       if (ow > 0 && oh > 0) {
-        if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
-          ensureChunkBackup(engine, chunk, 0, 0);
+        if (!hasActivePaintMask(engine) || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
+          const scale = engine.dpiScale || 1;
+          ensureChunkBackup(engine, chunk, 0, 0, {
+            x: (ox - lx) * scale,
+            y: (oy - ly) * scale,
+            w: ow * scale,
+            h: oh * scale
+          });
         }
         if (!chunk.isEmpty || !chunk.isEmpty[layer]) {
           _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
@@ -477,8 +483,13 @@ function ensureTile(engine, fb, tx, ty) {
         const ow = ox2 - ox;
         const oh = oy2 - oy;
         if (ow > 0 && oh > 0) {
-          if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
-            ensureChunkBackup(engine, chunk, cx, cy);
+          if (!hasActivePaintMask(engine) || doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) {
+            ensureChunkBackup(engine, chunk, cx, cy, {
+              x: ox - lx,
+              y: oy - ly,
+              w: ow,
+              h: oh
+            });
           }
           if (!chunk.isEmpty || !chunk.isEmpty[layer]) {
             _tileReadCtx.drawImage(chunk.canvases[layer], ox - lx, oy - ly, ow, oh, ox - wx, oy - wy, ow, oh);
@@ -698,7 +709,8 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
 
   const commitX = boxX + apron;
   const commitY = boxY + apron;
-  if (engine.activeSelectionPath) {
+  const hasMask = hasActivePaintMask(engine);
+  if (hasMask) {
     const hasInside = applySelectionMaskToCtx(engine, _litCtx, commitX, commitY, apron, apron, innerW, innerH, 1, 'destination-in');
     if (!hasInside) return;
   }
@@ -728,7 +740,7 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
       const ow = ox2 - ox;
       const oh = oy2 - oy;
       if (ow <= 0 || oh <= 0) continue;
-      if (engine.activeSelectionPath && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+      if (hasMask && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
       const srcX = ox - boxX;
       const srcY = oy - boxY;
@@ -749,7 +761,7 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
       if (alphaLock) {
         ctx.globalCompositeOperation = 'source-atop';
       } else {
-        if (engine.activeSelectionPath) {
+        if (hasMask) {
           applySelectionMaskToCtx(engine, ctx, lx + pxX / scale, ly + pxY / scale, pxX, pxY, pxW, pxH, scale, 'destination-out');
         } else {
           ctx.clearRect(dstX, dstY, ow, oh);
@@ -761,7 +773,8 @@ function writePatchToTilesAndChunks(engine, fb, boxX, boxY, boxW, boxH, isShadin
 
       if (chunk.isEmpty) chunk.isEmpty[layer] = false;
       const id = `${cx},${cy}`;
-      engine._markDirty(id, layer, false);
+      const dirtyRectPx = { x: pxX, y: pxY, w: pxW, h: pxH };
+      engine._markDirty(id, layer, false, false, false, false, dirtyRectPx);
       if (engine.gpuRenderer) {
         const subImg = ctx.getImageData(pxX, pxY, pxW, pxH);
         engine.gpuRenderer.updateChunkTextureSubRegion(chunk, layer, pxX, pxY, pxW, pxH, subImg);
@@ -983,8 +996,15 @@ export function startFluidPaintStroke(engine, worldPos) {
     if (chunk) {
       const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
       const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
-      if (!engine.activeSelectionPath || doesBoxIntersectSelection(engine, lx, ly, lx + chunk.width, ly + chunk.height)) {
-        ensureChunkBackup(engine, chunk, cx, cy);
+      if (!hasActivePaintMask(engine) || doesBoxIntersectSelection(engine, lx, ly, lx + chunk.width, ly + chunk.height)) {
+        const sScale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+        const r = Math.max(64, (engine.brush?.size || 40) * 1.5);
+        ensureChunkBackup(engine, chunk, cx, cy, {
+          x: (worldPos.x - r - lx) * sScale,
+          y: (worldPos.y - r - ly) * sScale,
+          w: r * 2 * sScale,
+          h: r * 2 * sScale
+        });
       }
     }
   }
@@ -1182,7 +1202,7 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
   const boxW = Math.max(8, boxX2 - boxX);
   const boxH = Math.max(8, boxY2 - boxY);
 
-  const hasSel = !!(engine && engine.activeSelectionPath);
+  const hasSel = hasActivePaintMask(engine);
   if (hasSel && !doesBoxIntersectSelection(engine, boxX, boxY, boxX2, boxY2)) {
     if (!isTailFlush) {
       fb.prevDir = { x: dirX, y: dirY };

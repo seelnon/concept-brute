@@ -110,10 +110,10 @@ export function setupIgnoreSystem(engine) {
                 clearRogueSelection();
                 return;
             }
-            // Ctrl+Q/W/E/R/S/D/F/G/T & Ctrl+Z/Y/C/V/X/P (block browser defaults & workspace focus jumps)
+            // Ctrl+Q/W/E/R/S/D/F/G/T & Ctrl+Z/Y/X/P (block browser defaults; allow Ctrl+C/V for OS image clipboard)
             if (
-                ['q', 'w', 'e', 'r', 's', 'd', 'f', 'g', 't', 'z', 'y', 'c', 'v', 'x', 'p'].includes(lowKey) ||
-                /^Key[QWERSDFGTZYCVXP]$/.test(code)
+                ['q', 'w', 'e', 'r', 's', 'd', 'f', 'g', 't', 'z', 'y', 'x', 'p'].includes(lowKey) ||
+                /^Key[QWERSDFGTZYXP]$/.test(code)
             ) {
                 e.preventDefault();
                 return;
@@ -222,13 +222,70 @@ export function setupIgnoreSystem(engine) {
         }
     }, { capture: true });
 
-    // 4. Overlap/Drag and Drop files default (stops page replacing with dropped image)
+    // 4. Overlap/Drag and Drop files -> import dropped image files into IMG REF layer
     window.addEventListener('dragover', (e) => {
         e.preventDefault();
+        if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+            e.dataTransfer.dropEffect = 'copy';
+        }
     }, { capture: true });
     
     window.addEventListener('drop', (e) => {
         e.preventDefault();
+        if (!engine || !e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) {
+            return;
+        }
+        const targetEl = getTargetEl(e.target);
+        if (targetEl && targetEl.closest('input[type="file"]')) return;
+
+        // If dropped directly into stencil panel import zone, let stencil manager handle it
+        if (targetEl && targetEl.closest('#stencil-section')) {
+            const stencilFiles = Array.from(e.dataTransfer.files).filter(
+                (f) => (f.type && f.type.startsWith('image/')) || /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(f.name || '')
+            );
+            if (stencilFiles.length > 0 && engine.stencilManager?.importImageFiles) {
+                engine.stencilManager.importImageFiles(stencilFiles);
+                return;
+            }
+        }
+
+        const imageFiles = Array.from(e.dataTransfer.files).filter(
+            (f) => (f.type && f.type.startsWith('image/')) || /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(f.name || '')
+        );
+        if (imageFiles.length === 0) return;
+
+        const worldPos = typeof engine._getMousePos === 'function'
+            ? engine._getMousePos({ clientX: e.clientX, clientY: e.clientY })
+            : { wx: (-engine.pan.x) / engine.zoom, wy: (-engine.pan.y) / engine.zoom };
+        const baseWx = Number.isFinite(worldPos?.wx) ? worldPos.wx : 0;
+        const baseWy = Number.isFinite(worldPos?.wy) ? worldPos.wy : 0;
+
+        imageFiles.forEach((file, idx) => {
+            const reader = new FileReader();
+            reader.onload = (ev) => {
+                const img = new Image();
+                img.onload = () => {
+                    if (engine.layerSettings && engine.layerSettings[0] && !engine.layerSettings[0].visible) {
+                        engine.setLayerVisibility(0, true);
+                        engine.app?._renderLayerStack?.();
+                    }
+                    engine.addReferenceImage(
+                        img,
+                        file.name || 'Dropped Image',
+                        baseWx + idx * 24,
+                        baseWy + idx * 24
+                    );
+                    if (engine.app) {
+                        engine.app._updateRefImageList?.();
+                        engine.app.setLayer?.(0);
+                        engine.app._triggerAutoSave?.();
+                        engine.app._status?.(`DROPPED TO IMG REF: ${file.name || 'IMAGE'}`);
+                    }
+                };
+                img.src = ev.target.result;
+            };
+            reader.readAsDataURL(file);
+        });
     }, { capture: true });
 }
 
@@ -346,6 +403,12 @@ function showSelectionContextMenu(e, engine) {
             engine.activeSelectionPath = null;
             if (engine._updateSelectionPreview) engine._updateSelectionPreview();
             if (engine.refresh) engine.refresh();
+        }));
+    }
+
+    if (engine.stencilManager && (engine.floatingSelection || engine.activeSelectionPath)) {
+        menu.appendChild(createBtn('SAVE AS STENCIL', () => {
+            engine.stencilManager.saveFromActiveTransform();
         }));
     }
 

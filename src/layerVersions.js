@@ -27,7 +27,7 @@ function cloneTreeMeta(tree) {
   const nodes = new Map();
   if (tree && tree.nodes) {
     tree.nodes.forEach((node, id) => {
-      nodes.set(id, { ...node });
+      nodes.set(id, { ...node, chunks: null });
     });
   }
   return {
@@ -39,7 +39,7 @@ function cloneTreeMeta(tree) {
   };
 }
 
-function makeThumbFromLayerChunks(engine, layerChunksMap) {
+function makeThumbFromEngineLayer(engine, layerIndex) {
   const size = THUMB_SIZE;
   const thumbCanvas = document.createElement('canvas');
   thumbCanvas.width = size;
@@ -61,29 +61,49 @@ function makeThumbFromLayerChunks(engine, layerChunksMap) {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
+  const nonEmptyEntries = [];
 
-  if (engine.isStatic) {
+  if (engine && engine.chunks) {
+    engine.chunks.forEach((chunk, chunkId) => {
+      if (!chunk || !chunk.canvases) return;
+      if (chunk.isEmpty && chunk.isEmpty[layerIndex]) return;
+      const src = chunk.canvases[layerIndex];
+      if (!src || src.width <= 0 || src.height <= 0) return;
+      if (isCanvasEmpty(src)) {
+        chunk.isEmpty[layerIndex] = true;
+        return;
+      }
+      let lx, ly;
+      if (engine.isStatic) {
+        lx = -engine.staticWidth / 2;
+        ly = -engine.staticHeight / 2;
+      } else {
+        const [cx, cy] = chunkId.split(',').map(Number);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+        lx = cx * engine.chunkSize;
+        ly = cy * engine.chunkSize;
+      }
+      const w = chunk.width || src.width || engine.chunkSize;
+      const h = chunk.height || src.height || engine.chunkSize;
+      minX = Math.min(minX, lx);
+      minY = Math.min(minY, ly);
+      maxX = Math.max(maxX, lx + w);
+      maxY = Math.max(maxY, ly + h);
+      nonEmptyEntries.push({ canvas: src, lx, ly, w, h });
+    });
+  }
+
+  const chunkCount = nonEmptyEntries.length;
+  const isEmpty = chunkCount === 0;
+  let worldW = 0;
+  let worldH = 0;
+
+  if (engine && engine.isStatic) {
     minX = -engine.staticWidth / 2;
     minY = -engine.staticHeight / 2;
     maxX = engine.staticWidth / 2;
     maxY = engine.staticHeight / 2;
-  } else {
-    layerChunksMap.forEach((entry, chunkId) => {
-      if (!entry || !entry.canvas) return;
-      const [cx, cy] = chunkId.split(',').map(Number);
-      if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
-      const lx = cx * engine.chunkSize;
-      const ly = cy * engine.chunkSize;
-      minX = Math.min(minX, lx);
-      minY = Math.min(minY, ly);
-      maxX = Math.max(maxX, lx + (entry.width || engine.chunkSize));
-      maxY = Math.max(maxY, ly + (entry.height || engine.chunkSize));
-    });
   }
-
-  const isEmpty = layerChunksMap.size === 0;
-  let worldW = 0;
-  let worldH = 0;
 
   if (minX < Infinity && maxX > minX && maxY > minY) {
     worldW = Math.round(maxX - minX);
@@ -97,19 +117,10 @@ function makeThumbFromLayerChunks(engine, layerChunksMap) {
       tctx.scale(scale, scale);
       tctx.translate(-(minX + worldW / 2), -(minY + worldH / 2));
 
-      layerChunksMap.forEach((entry, chunkId) => {
-        if (!entry || !entry.canvas || entry.canvas.width <= 0 || entry.canvas.height <= 0) return;
-        let lx, ly;
-        if (engine.isStatic) {
-          lx = -engine.staticWidth / 2;
-          ly = -engine.staticHeight / 2;
-        } else {
-          const [cx, cy] = chunkId.split(',').map(Number);
-          lx = cx * engine.chunkSize;
-          ly = cy * engine.chunkSize;
-        }
-        tctx.drawImage(entry.canvas, lx, ly);
-      });
+      for (let i = 0; i < nonEmptyEntries.length; i++) {
+        const e = nonEmptyEntries[i];
+        tctx.drawImage(e.canvas, e.lx, e.ly, e.w, e.h);
+      }
       tctx.restore();
     }
   }
@@ -128,7 +139,9 @@ function makeThumbFromLayerChunks(engine, layerChunksMap) {
       hash ^= data[i];
       hash = Math.imul(hash, 16777619) >>> 0;
     }
-    sig = `${layerChunksMap.size}:${worldW}x${worldH}:${hash.toString(16)}`;
+    sigCv.width = 1;
+    sigCv.height = 1;
+    sig = `${chunkCount}:${worldW}x${worldH}:${hash.toString(16)}`;
   }
 
   let thumbUrl = '';
@@ -139,7 +152,7 @@ function makeThumbFromLayerChunks(engine, layerChunksMap) {
   thumbCanvas.width = 1;
   thumbCanvas.height = 1;
 
-  return { thumbUrl, width: worldW, height: worldH, isEmpty, signature: sig };
+  return { thumbUrl, width: worldW, height: worldH, chunkCount, isEmpty, signature: sig };
 }
 
 function formatTimeShort(ts) {
@@ -179,6 +192,8 @@ export class LayerVersionManager {
     this._renderedPositions = new Map();
     this._dirtyActiveLayers = new Set();
     this._syncTimers = new Map();
+    this._pendingNodeSaves = new Set();
+    this._isRestoring = false;
 
     for (let i = 1; i < LAYERS_COUNT; i++) {
       this.trees.set(i, createEmptyTreeState());
@@ -217,7 +232,7 @@ export class LayerVersionManager {
       for (let i = 0; i < stack.length; i++) {
         const snap = stack[i]?.layerVersionSnapshot;
         const nodes = snap?.tree?.nodes;
-        if (nodes && nodes.get(node.id) === node) {
+        if (nodes && nodes.has(node.id)) {
           return true;
         }
       }
@@ -239,6 +254,11 @@ export class LayerVersionManager {
     if (!this.engine || !layerIndex || layerIndex <= 0 || layerIndex >= LAYERS_COUNT) return;
     if (this.engine._isLoadingProject || this.engine._suppressLayerVersionSync) return;
     this._dirtyActiveLayers.add(layerIndex);
+    const tree = this._getTree(layerIndex);
+    const headNode = tree.headId ? tree.nodes.get(tree.headId) : null;
+    if (headNode) {
+      headNode.dirtySave = true;
+    }
   }
 
   markAllLayersDirty() {
@@ -257,8 +277,8 @@ export class LayerVersionManager {
     }
   }
 
-  _syncActiveHeadNow(layerIndex) {
-    if (!this.engine || !layerIndex || layerIndex <= 0 || layerIndex >= LAYERS_COUNT) return;
+  _syncActiveHeadNow(layerIndex, options = {}) {
+    if (!this.engine || !layerIndex || layerIndex <= 0 || layerIndex >= LAYERS_COUNT) return null;
     const existingTimer = this._syncTimers.get(layerIndex);
     if (existingTimer) {
       clearTimeout(existingTimer);
@@ -276,18 +296,16 @@ export class LayerVersionManager {
       if (this.engine.activeLayer === layerIndex) {
         this.renderQuickStrip();
       }
-      return;
+      return rootNode?._pendingSave || null;
     }
 
     const headId = tree.headId;
-    if (!headId || !tree.nodes.has(headId)) return;
+    if (!headId || !tree.nodes.has(headId)) return null;
     const prevNode = tree.nodes.get(headId);
 
-    const chunks = this._captureCurrentLayerChunks(layerIndex);
-    const meta = makeThumbFromLayerChunks(this.engine, chunks);
-    if (meta.signature === prevNode.signature && meta.isEmpty === prevNode.isEmpty) {
-      this._disposeChunksMap(chunks);
-      return;
+    const meta = makeThumbFromEngineLayer(this.engine, layerIndex);
+    if (meta.signature === prevNode.signature && meta.isEmpty === prevNode.isEmpty && !prevNode.dirtySave && prevNode.chunksSaved) {
+      return prevNode._pendingSave || null;
     }
 
     const updatedNode = {
@@ -296,21 +314,32 @@ export class LayerVersionManager {
       width: meta.width,
       height: meta.height,
       thumbUrl: meta.thumbUrl,
-      chunkCount: chunks.size,
+      chunkCount: meta.chunkCount,
       isEmpty: meta.isEmpty,
       signature: meta.signature,
-      chunks
+      chunks: null,
+      dirtySave: !meta.isEmpty,
+      chunksSaved: meta.isEmpty ? true : !!prevNode.chunksSaved
     };
     tree.nodes.set(headId, updatedNode);
 
-    if (!this._isNodeReferencedInHistory(prevNode)) {
+    if (prevNode.chunks) {
       this._disposeChunksMap(prevNode.chunks);
+      prevNode.chunks = null;
+    }
+
+    let persistPromise = null;
+    if (!options.deferPersist && this.app?.storage && !updatedNode.isEmpty) {
+      persistPromise = this._captureAndPersistLiveNode(updatedNode, layerIndex, this.app.currentProjectId || 'default');
+    } else if (updatedNode.isEmpty && this.app?.storage) {
+      persistPromise = this._deleteNodeStorage(updatedNode.id, this.app.currentProjectId || 'default');
     }
 
     if (this.engine.activeLayer === layerIndex) {
       this.renderQuickStrip();
     }
     this._dirtyPersist = true;
+    return persistPromise;
   }
 
   // -------------------------------------------------------------
@@ -471,41 +500,117 @@ export class LayerVersionManager {
     }
   }
 
-  _captureCurrentLayerChunks(layerIndex) {
+  async _captureAndPersistLiveNode(node, layerIndex, projId) {
     const engine = this.engine;
-    const captured = new Map();
-    if (!engine || !engine.chunks) return captured;
+    const storage = this.app?.storage;
+    if (!engine || !storage || !node) return;
+    const targetProj = projId || this.app.currentProjectId || 'default';
+    const useDataUrl = !!storage.isFallback;
 
-    engine.chunks.forEach((chunk, chunkId) => {
-      if (!chunk || !chunk.canvases) return;
-      if (chunk.isEmpty && chunk.isEmpty[layerIndex]) return;
-      const src = chunk.canvases[layerIndex];
-      if (!src || src.width <= 0 || src.height <= 0) return;
-      if (isCanvasEmpty(src)) {
-        chunk.isEmpty[layerIndex] = true;
+    const p = (async () => {
+      if (node.isEmpty) {
+        await storage.deleteSetting(`lv_node_${node.id}`, targetProj).catch(() => {});
+        node.chunksSaved = true;
+        node.dirtySave = false;
+        node.chunks = null;
         return;
       }
 
-      const clone = document.createElement('canvas');
-      clone.width = src.width;
-      clone.height = src.height;
-      const ctx = clone.getContext('2d', { willReadFrequently: !isMobileDevice });
-      if (ctx) {
-        ctx.drawImage(src, 0, 0);
-      }
-      captured.set(chunkId, {
-        canvas: clone,
-        width: clone.width,
-        height: clone.height
+      const serializedChunks = [];
+      const tasks = [];
+      engine.chunks.forEach((chunk, chunkId) => {
+        if (!chunk || !chunk.canvases) return;
+        if (chunk.isEmpty && chunk.isEmpty[layerIndex]) return;
+        const src = chunk.canvases[layerIndex];
+        if (!src || src.width <= 0 || src.height <= 0) return;
+        if (isCanvasEmpty(src)) {
+          chunk.isEmpty[layerIndex] = true;
+          return;
+        }
+        tasks.push({ chunkId, canvas: src, width: src.width, height: src.height });
       });
-    });
 
-    return captured;
+      for (let i = 0; i < tasks.length; i++) {
+        const item = tasks[i];
+        let payload = null;
+        if (useDataUrl) {
+          payload = await canvasToDataURLAsync(item.canvas, 'image/png');
+        } else {
+          payload = (await canvasToBlobAsync(item.canvas, 'image/png')) || (await canvasToDataURLAsync(item.canvas, 'image/png'));
+        }
+        if (payload) {
+          serializedChunks.push({
+            chunkId: item.chunkId,
+            width: item.width,
+            height: item.height,
+            data: payload
+          });
+        }
+      }
+
+      if (serializedChunks.length === 0) {
+        await storage.deleteSetting(`lv_node_${node.id}`, targetProj).catch(() => {});
+      } else {
+        await storage.saveSetting(`lv_node_${node.id}`, { version: 1, chunks: serializedChunks }, targetProj, true);
+      }
+      node.chunksSaved = true;
+      node.dirtySave = false;
+      node.chunks = null;
+    })();
+
+    node._pendingSave = p;
+    this._pendingNodeSaves.add(p);
+    try {
+      await p;
+    } finally {
+      this._pendingNodeSaves.delete(p);
+      if (node._pendingSave === p) node._pendingSave = null;
+    }
+  }
+
+  async _deleteNodeStorage(nodeId, projId) {
+    if (!this.app?.storage || !nodeId) return;
+    const targetProj = projId || this.app.currentProjectId || 'default';
+    await this.app.storage.deleteSetting(`lv_node_${nodeId}`, targetProj).catch(() => {});
+  }
+
+  async _loadNodeBitmapsFromStorage(node, projId) {
+    const bitmaps = new Map();
+    if (!node || node.isEmpty || !this.app?.storage) return bitmaps;
+    if (node._pendingSave) {
+      try { await node._pendingSave; } catch (_) {}
+    }
+    const targetProj = projId || this.app.currentProjectId || 'default';
+    const rec = await this.app.storage.loadSetting(`lv_node_${node.id}`, targetProj);
+    if (!rec || !Array.isArray(rec.chunks)) return bitmaps;
+
+    for (let i = 0; i < rec.chunks.length; i++) {
+      const sc = rec.chunks[i];
+      if (!sc || !sc.chunkId || !sc.data) continue;
+      const bmp = await decodeChunkData(sc.data);
+      if (bmp) {
+        bitmaps.set(sc.chunkId, {
+          bmp,
+          width: sc.width || bmp.width || 1024,
+          height: sc.height || bmp.height || 1024
+        });
+      }
+    }
+    return bitmaps;
+  }
+
+  _disposeBitmapsMap(bitmapsMap) {
+    if (!bitmapsMap) return;
+    bitmapsMap.forEach((entry) => {
+      if (entry && entry.bmp && typeof entry.bmp.close === 'function') {
+        try { entry.bmp.close(); } catch (_) {}
+      }
+    });
+    bitmapsMap.clear();
   }
 
   _createNodeFromCurrentLayer(layerIndex, tree, parentId = null) {
-    const chunks = this._captureCurrentLayerChunks(layerIndex);
-    const meta = makeThumbFromLayerChunks(this.engine, chunks);
+    const meta = makeThumbFromEngineLayer(this.engine, layerIndex);
     const seq = tree.nextSeq++;
     const id = `v${seq}_${Date.now().toString(36)}`;
     const validParent = (parentId && tree.nodes.has(parentId))
@@ -521,69 +626,88 @@ export class LayerVersionManager {
       width: meta.width,
       height: meta.height,
       thumbUrl: meta.thumbUrl,
-      chunkCount: chunks.size,
+      chunkCount: meta.chunkCount,
       isEmpty: meta.isEmpty,
       signature: meta.signature,
-      chunks
+      chunks: null,
+      chunksSaved: meta.isEmpty,
+      dirtySave: !meta.isEmpty,
+      _pendingSave: null
     };
 
     tree.nodes.set(id, node);
     if (!tree.rootId) {
       tree.rootId = id;
     }
+
+    if (!node.isEmpty && this.app?.storage) {
+      this._captureAndPersistLiveNode(node, layerIndex, this.app.currentProjectId || 'default');
+    }
     return node;
   }
 
-  _applyNodePixelsToLayer(layerIndex, node) {
+  async _applyNodePixelsToLayer(layerIndex, node, projId) {
     const engine = this.engine;
     if (!engine || !node) return new Map();
 
+    const gen = this._loadGen;
+    const bitmaps = await this._loadNodeBitmapsFromStorage(node, projId);
+    if (gen !== this._loadGen) {
+      this._disposeBitmapsMap(bitmaps);
+      return null;
+    }
+
     const undoChunks = new Map();
 
-    // Ensure every chunk referenced by target node exists in engine.chunks
-    node.chunks.forEach((entry, chunkId) => {
-      if (!engine.chunks.has(chunkId)) {
-        const [cx, cy] = chunkId.split(',').map(Number);
-        if (Number.isFinite(cx) && Number.isFinite(cy) && engine._getChunk) {
-          engine._getChunk(cx, cy);
+    try {
+      // Ensure every chunk referenced by target node exists in engine.chunks
+      bitmaps.forEach((_, chunkId) => {
+        if (!engine.chunks.has(chunkId)) {
+          const [cx, cy] = chunkId.split(',').map(Number);
+          if (Number.isFinite(cx) && Number.isFinite(cy) && engine._getChunk) {
+            engine._getChunk(cx, cy);
+          }
         }
-      }
-    });
-
-    engine.chunks.forEach((chunk, chunkId) => {
-      if (!chunk || !chunk.ctxs || !chunk.canvases) return;
-      const targetEntry = node.chunks.get(chunkId);
-      const wasCurrentlyEmpty = !!(chunk.isEmpty && chunk.isEmpty[layerIndex]);
-
-      // Skip chunks empty both now and in target version
-      if (wasCurrentlyEmpty && !targetEntry) return;
-
-      const backup = captureLayerSnapshot(engine, chunk, layerIndex, {
-        willReadFrequently: !isMobileDevice,
-        needCanvas: true
       });
-      undoChunks.set(chunkId, backup);
 
-      const dstCanvas = chunk.canvases[layerIndex];
-      const dstCtx = chunk.ctxs[layerIndex];
-      if (!dstCanvas || !dstCtx) return;
+      engine.chunks.forEach((chunk, chunkId) => {
+        if (!chunk || !chunk.ctxs || !chunk.canvases) return;
+        const targetEntry = bitmaps.get(chunkId);
+        const wasCurrentlyEmpty = !!(chunk.isEmpty && chunk.isEmpty[layerIndex]);
 
-      dstCtx.save();
-      dstCtx.globalCompositeOperation = 'source-over';
-      dstCtx.globalAlpha = 1.0;
-      dstCtx.clearRect(0, 0, dstCanvas.width, dstCanvas.height);
+        // Skip chunks empty both now and in target version
+        if (wasCurrentlyEmpty && !targetEntry) return;
 
-      if (targetEntry && targetEntry.canvas && targetEntry.canvas.width > 0 && targetEntry.canvas.height > 0) {
-        dstCtx.drawImage(targetEntry.canvas, 0, 0);
-        chunk.isEmpty[layerIndex] = false;
-      } else {
-        chunk.isEmpty[layerIndex] = true;
-      }
-      dstCtx.restore();
+        const backup = captureLayerSnapshot(engine, chunk, layerIndex, {
+          willReadFrequently: !isMobileDevice,
+          needCanvas: true
+        });
+        undoChunks.set(chunkId, backup);
 
-      if (chunk.gpuDirty) chunk.gpuDirty[layerIndex] = true;
-      engine._markDirty?.(chunkId, layerIndex, false);
-    });
+        const dstCanvas = chunk.canvases[layerIndex];
+        const dstCtx = chunk.ctxs[layerIndex];
+        if (!dstCanvas || !dstCtx) return;
+
+        dstCtx.save();
+        dstCtx.globalCompositeOperation = 'source-over';
+        dstCtx.globalAlpha = 1.0;
+        dstCtx.clearRect(0, 0, dstCanvas.width, dstCanvas.height);
+
+        if (targetEntry && targetEntry.bmp) {
+          dstCtx.drawImage(targetEntry.bmp, 0, 0, dstCanvas.width, dstCanvas.height);
+          chunk.isEmpty[layerIndex] = false;
+        } else {
+          chunk.isEmpty[layerIndex] = true;
+        }
+        dstCtx.restore();
+
+        if (chunk.gpuDirty) chunk.gpuDirty[layerIndex] = true;
+        if (chunk.gpuDirtyRects) chunk.gpuDirtyRects[layerIndex] = null;
+        engine._markDirty?.(chunkId, layerIndex, false);
+      });
+    } finally {
+      this._disposeBitmapsMap(bitmaps);
+    }
 
     return undoChunks;
   }
@@ -593,7 +717,7 @@ export class LayerVersionManager {
   // -------------------------------------------------------------
 
   branchIntoSlot(layerIndex, slotIdx) {
-    if (!this.engine || layerIndex <= 0 || slotIdx < 0 || slotIdx >= SLOT_COUNT) return;
+    if (!this.engine || layerIndex <= 0 || slotIdx < 0 || slotIdx >= SLOT_COUNT || this._isRestoring) return;
     this._flushActiveSolversAndSelection(layerIndex);
     this._ensureDefaultSlot(layerIndex);
     if (this._dirtyActiveLayers.has(layerIndex)) {
@@ -620,49 +744,69 @@ export class LayerVersionManager {
     this.app._status?.(`PAINT ${layerIndex}: BRANCHED ${node.label} -> SLOT ${slotIdx + 1}`);
   }
 
-  restoreFromSlot(layerIndex, slotIdx) {
-    if (!this.engine || layerIndex <= 0 || slotIdx < 0 || slotIdx >= SLOT_COUNT) return;
+  async restoreFromSlot(layerIndex, slotIdx) {
+    if (!this.engine || layerIndex <= 0 || slotIdx < 0 || slotIdx >= SLOT_COUNT || this._isRestoring) return;
     const tree = this._getTree(layerIndex);
     const nodeId = tree.slots[slotIdx];
     const node = nodeId ? tree.nodes.get(nodeId) : null;
     if (!node) return;
 
-    this._flushActiveSolversAndSelection(layerIndex);
+    this._isRestoring = true;
+    const projId = this.app?.currentProjectId || 'default';
+    const gen = this._loadGen;
 
-    if (tree.headId === node.id) {
-      this.renderQuickStrip();
-      this.app._status?.(`PAINT ${layerIndex}: ${node.label} ACTIVE (SLOT ${slotIdx + 1})`);
-      return;
-    }
-
-    if (this._dirtyActiveLayers.has(layerIndex)) {
-      this._syncActiveHeadNow(layerIndex);
-    }
-
-    const prevSnapshot = this.captureHistorySnapshot(layerIndex);
-    const undoChunks = this._applyNodePixelsToLayer(layerIndex, node);
-    tree.headId = node.id;
-
-    this.engine._pushHistory({
-      type: 'layer_version_change',
-      layerIndex,
-      chunks: undoChunks,
-      layerVersionSnapshot: prevSnapshot
-    });
-    this.engine._clearStack(this.engine.redoStack);
-
-    this.engine._updateSelectionPreview?.();
-    this.engine.refresh?.();
-    this.engine._suppressLayerVersionSync = true;
     try {
-      this.engine.onDrawEnd?.();
+      this._flushActiveSolversAndSelection(layerIndex);
+
+      if (tree.headId === node.id) {
+        this.renderQuickStrip();
+        this.app._status?.(`PAINT ${layerIndex}: ${node.label} ACTIVE (SLOT ${slotIdx + 1})`);
+        return;
+      }
+
+      this.app._status?.(`LOADING ${node.label}...`);
+      if (this._dirtyActiveLayers.has(layerIndex)) {
+        const pSync = this._syncActiveHeadNow(layerIndex);
+        if (pSync) await pSync;
+      } else {
+        const headNode = tree.headId ? tree.nodes.get(tree.headId) : null;
+        if (headNode && headNode._pendingSave) {
+          await headNode._pendingSave;
+        } else if (headNode && headNode.dirtySave && !headNode.isEmpty) {
+          await this._captureAndPersistLiveNode(headNode, layerIndex, projId);
+        }
+      }
+      if (gen !== this._loadGen) return;
+
+      const prevSnapshot = this.captureHistorySnapshot(layerIndex);
+      const undoChunks = await this._applyNodePixelsToLayer(layerIndex, node, projId);
+      if (!undoChunks || gen !== this._loadGen) return;
+
+      tree.headId = node.id;
+
+      this.engine._pushHistory({
+        type: 'layer_version_change',
+        layerIndex,
+        chunks: undoChunks,
+        layerVersionSnapshot: prevSnapshot
+      });
+      this.engine._clearStack(this.engine.redoStack);
+
+      this.engine._updateSelectionPreview?.();
+      this.engine.refresh?.();
+      this.engine._suppressLayerVersionSync = true;
+      try {
+        this.engine.onDrawEnd?.();
+      } finally {
+        this.engine._suppressLayerVersionSync = false;
+      }
+      this.renderQuickStrip();
+      this._dirtyPersist = true;
+      if (this.app?.autosaveEnabled) this.app._triggerAutoSave?.();
+      this.app._status?.(`PAINT ${layerIndex}: RESTORED ${node.label} (SLOT ${slotIdx + 1})`);
     } finally {
-      this.engine._suppressLayerVersionSync = false;
+      this._isRestoring = false;
     }
-    this.renderQuickStrip();
-    this._dirtyPersist = true;
-    if (this.app?.autosaveEnabled) this.app._triggerAutoSave?.();
-    this.app._status?.(`PAINT ${layerIndex}: RESTORED ${node.label} (SLOT ${slotIdx + 1})`);
   }
 
   // -------------------------------------------------------------
@@ -904,57 +1048,78 @@ export class LayerVersionManager {
     this.renderQuickStrip();
   }
 
-  applyModal() {
-    if (!this.isOpen || !this.staged) return;
+  async applyModal() {
+    if (!this.isOpen || !this.staged || this._isRestoring) return;
     const layerIndex = this.modalLayer;
     const prevSnapshot = this.preModalSnapshot || this.captureHistorySnapshot(layerIndex);
-
-    this._flushActiveSolversAndSelection(layerIndex);
-
-    let undoChunks = new Map();
     const targetNode = (this.pendingLoadNodeId && this.staged.nodes.has(this.pendingLoadNodeId))
       ? this.staged.nodes.get(this.pendingLoadNodeId)
       : null;
 
-    if (targetNode) {
-      undoChunks = this._applyNodePixelsToLayer(layerIndex, targetNode);
-      this.staged.headId = targetNode.id;
-    } else if (this.staged.headId && !this.staged.nodes.has(this.staged.headId)) {
-      this.staged.headId = this.staged.rootId && this.staged.nodes.has(this.staged.rootId)
-        ? this.staged.rootId
-        : (this.staged.nodes.keys().next().value || null);
+    this._isRestoring = true;
+    const projId = this.app?.currentProjectId || 'default';
+    const gen = this._loadGen;
+
+    try {
+      this._flushActiveSolversAndSelection(layerIndex);
+
+      let undoChunks = new Map();
+      if (targetNode) {
+        if (targetNode.id !== this.staged.headId) {
+          const prevHead = this.staged.headId ? this.staged.nodes.get(this.staged.headId) : null;
+          if (this._dirtyActiveLayers.has(layerIndex)) {
+            const pSync = this._syncActiveHeadNow(layerIndex);
+            if (pSync) await pSync;
+          } else if (prevHead && prevHead._pendingSave) {
+            await prevHead._pendingSave;
+          } else if (prevHead && prevHead.dirtySave && !prevHead.isEmpty) {
+            await this._captureAndPersistLiveNode(prevHead, layerIndex, projId);
+          }
+          if (gen !== this._loadGen) return;
+          const loadedUndo = await this._applyNodePixelsToLayer(layerIndex, targetNode, projId);
+          if (!loadedUndo || gen !== this._loadGen) return;
+          undoChunks = loadedUndo;
+          this.staged.headId = targetNode.id;
+        }
+      } else if (this.staged.headId && !this.staged.nodes.has(this.staged.headId)) {
+        this.staged.headId = this.staged.rootId && this.staged.nodes.has(this.staged.rootId)
+          ? this.staged.rootId
+          : (this.staged.nodes.keys().next().value || null);
+      }
+
+      this.trees.set(layerIndex, cloneTreeMeta(this.staged));
+
+      this.engine._pushHistory({
+        type: 'layer_version_change',
+        layerIndex,
+        chunks: undoChunks,
+        layerVersionSnapshot: prevSnapshot
+      });
+      this.engine._clearStack(this.engine.redoStack);
+
+      const modal = document.getElementById('modal-layer-branches');
+      if (modal) modal.classList.add('hidden');
+      this.isOpen = false;
+      this.staged = null;
+      this.preModalSnapshot = null;
+      this.pendingLoadNodeId = null;
+      this.modalUndoStack = [];
+      this.modalRedoStack = [];
+      this.app._pauseAutosaveForModal = false;
+
+      this.engine._updateSelectionPreview?.();
+      this.engine.refresh?.();
+      this.renderQuickStrip();
+      this._schedulePersist();
+      this.app._status?.(
+        targetNode
+          ? `PAINT ${layerIndex}: BRANCHES UPDATED & LOADED ${targetNode.label}`
+          : `PAINT ${layerIndex}: BRANCH CHANGES APPLIED`
+      );
+      if (this.app.autosaveEnabled) this.app._triggerAutoSave?.();
+    } finally {
+      this._isRestoring = false;
     }
-
-    this.trees.set(layerIndex, cloneTreeMeta(this.staged));
-
-    this.engine._pushHistory({
-      type: 'layer_version_change',
-      layerIndex,
-      chunks: undoChunks,
-      layerVersionSnapshot: prevSnapshot
-    });
-    this.engine._clearStack(this.engine.redoStack);
-
-    const modal = document.getElementById('modal-layer-branches');
-    if (modal) modal.classList.add('hidden');
-    this.isOpen = false;
-    this.staged = null;
-    this.preModalSnapshot = null;
-    this.pendingLoadNodeId = null;
-    this.modalUndoStack = [];
-    this.modalRedoStack = [];
-    this.app._pauseAutosaveForModal = false;
-
-    this.engine._updateSelectionPreview?.();
-    this.engine.refresh?.();
-    this.renderQuickStrip();
-    this._schedulePersist();
-    this.app._status?.(
-      targetNode
-        ? `PAINT ${layerIndex}: BRANCHES UPDATED & LOADED ${targetNode.label}`
-        : `PAINT ${layerIndex}: BRANCH CHANGES APPLIED`
-    );
-    if (this.app.autosaveEnabled) this.app._triggerAutoSave?.();
   }
 
   _pushModalUndo() {
@@ -1587,6 +1752,52 @@ export class LayerVersionManager {
     }, 350);
   }
 
+  _collectLiveNodeIds() {
+    const keep = new Set();
+    this.trees.forEach((tree) => {
+      if (tree && tree.nodes) {
+        tree.nodes.forEach((_, id) => keep.add(id));
+      }
+    });
+    if (this.staged && this.staged.nodes) {
+      this.staged.nodes.forEach((_, id) => keep.add(id));
+    }
+    const modalStacks = [this.modalUndoStack, this.modalRedoStack];
+    for (let s = 0; s < modalStacks.length; s++) {
+      const stack = modalStacks[s];
+      if (!Array.isArray(stack)) continue;
+      for (let i = 0; i < stack.length; i++) {
+        stack[i]?.staged?.nodes?.forEach((_, id) => keep.add(id));
+      }
+    }
+    if (this.engine) {
+      const histStacks = [this.engine.history, this.engine.redoStack];
+      for (let s = 0; s < histStacks.length; s++) {
+        const stack = histStacks[s];
+        if (!Array.isArray(stack)) continue;
+        for (let i = 0; i < stack.length; i++) {
+          stack[i]?.layerVersionSnapshot?.tree?.nodes?.forEach((_, id) => keep.add(id));
+        }
+      }
+    }
+    return keep;
+  }
+
+  async _pruneOrphanedNodeBlobs(projId) {
+    const storage = this.app?.storage;
+    if (!storage || typeof storage.listSettingKeysByPrefix !== 'function') return;
+    const keys = await storage.listSettingKeysByPrefix('lv_node_', projId).catch(() => []);
+    if (!keys || keys.length === 0) return;
+    const keepIds = this._collectLiveNodeIds();
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const nid = k.startsWith('lv_node_') ? k.slice(8) : k;
+      if (nid && !keepIds.has(nid)) {
+        await storage.deleteSetting(k, projId).catch(() => {});
+      }
+    }
+  }
+
   async saveToStorage(explicitProjectId = null) {
     if (!this.app?.storage) return;
     const projId = explicitProjectId || this.app.currentProjectId || 'default';
@@ -1606,9 +1817,12 @@ export class LayerVersionManager {
       }
     }
 
+    if (this._pendingNodeSaves.size > 0) {
+      await Promise.allSettled(Array.from(this._pendingNodeSaves));
+    }
+
     this._dirtyPersist = false;
 
-    const useDataUrl = !!this.app.storage.isFallback;
     const layersOut = {};
     let hasAnyNode = false;
 
@@ -1619,38 +1833,25 @@ export class LayerVersionManager {
 
       const serializedNodes = [];
       for (const node of tree.nodes.values()) {
-        const serializedChunks = [];
-        for (const [chunkId, entry] of node.chunks.entries()) {
-          if (!entry || !entry.canvas || entry.canvas.width <= 0 || entry.canvas.height <= 0) continue;
-          let payload = null;
-          if (useDataUrl) {
-            payload = await canvasToDataURLAsync(entry.canvas, 'image/png');
-          } else {
-            payload = (await canvasToBlobAsync(entry.canvas, 'image/png')) || (await canvasToDataURLAsync(entry.canvas, 'image/png'));
-          }
-          if (payload) {
-            serializedChunks.push({
-              chunkId,
-              width: entry.width || entry.canvas.width,
-              height: entry.height || entry.canvas.height,
-              data: payload
-            });
+        if (!node.isEmpty && (node.dirtySave || !node.chunksSaved)) {
+          if (l === (tree.headId === node.id ? l : -1) && this.engine && !this.engine._isLoadingProject) {
+            await this._captureAndPersistLiveNode(node, l, projId);
           }
         }
-
         serializedNodes.push({
           id: node.id,
           seq: node.seq,
           label: node.label,
           parentId: node.parentId || null,
           createdAt: node.createdAt || 0,
+          updatedAt: node.updatedAt || 0,
           width: node.width || 0,
           height: node.height || 0,
           thumbUrl: node.thumbUrl || '',
-          chunkCount: node.chunkCount || serializedChunks.length,
+          chunkCount: node.chunkCount || 0,
           isEmpty: !!node.isEmpty,
           signature: node.signature || '',
-          chunks: serializedChunks
+          chunksSaved: !!(node.chunksSaved || node.isEmpty)
         });
       }
 
@@ -1667,8 +1868,9 @@ export class LayerVersionManager {
       if (!hasAnyNode) {
         await this.app.storage.deleteSetting('layerVersions', projId);
       } else {
-        await this.app.storage.saveSetting('layerVersions', { version: 1, layers: layersOut }, projId, true);
+        await this.app.storage.saveSetting('layerVersions', { version: 2, layers: layersOut }, projId, true);
       }
+      await this._pruneOrphanedNodeBlobs(projId);
     })();
 
     this._savePromise = doSave;
@@ -1682,14 +1884,10 @@ export class LayerVersionManager {
   _disposeTreeCanvases() {
     this.trees.forEach((tree) => {
       tree.nodes.forEach((node) => {
-        node.chunks.forEach((entry) => {
-          if (entry && entry.canvas) {
-            entry.canvas.width = 1;
-            entry.canvas.height = 1;
-            entry.canvas = null;
-          }
-        });
-        node.chunks.clear();
+        if (node.chunks) {
+          this._disposeChunksMap(node.chunks);
+          node.chunks = null;
+        }
       });
       tree.nodes.clear();
     });
@@ -1709,6 +1907,7 @@ export class LayerVersionManager {
     this._syncTimers.clear();
     this._dirtyActiveLayers.clear();
     this._dirtyPersist = false;
+    this._pendingNodeSaves.clear();
     if (this.isOpen) this.cancelModal();
     this._disposeTreeCanvases();
     this.ensureQuickStripMounted();
@@ -1720,8 +1919,12 @@ export class LayerVersionManager {
       const dirtyList = Array.from(this._dirtyActiveLayers);
       for (let i = 0; i < dirtyList.length; i++) {
         this._flushActiveSolversAndSelection(dirtyList[i]);
-        this._syncActiveHeadNow(dirtyList[i]);
+        const pSync = this._syncActiveHeadNow(dirtyList[i]);
+        if (pSync) await pSync.catch(() => {});
       }
+    }
+    if (this._pendingNodeSaves.size > 0) {
+      await Promise.allSettled(Array.from(this._pendingNodeSaves));
     }
     if (this._dirtyPersist || this._saveTimer) {
       await this.saveToStorage(outgoingId).catch(() => {});
@@ -1738,11 +1941,15 @@ export class LayerVersionManager {
     if (this.isOpen) this.cancelModal();
     this._disposeTreeCanvases();
 
+    let migratedLegacyV1 = false;
+
     try {
       const payload = await this.app.storage.loadSetting('layerVersions', projId);
       if (gen !== this._loadGen) return;
 
       if (payload && payload.layers) {
+        const isV2 = payload.version === 2;
+
         for (let l = 1; l < LAYERS_COUNT; l++) {
           const savedTree = payload.layers[l] || payload.layers[String(l)];
           if (!savedTree || !Array.isArray(savedTree.nodes)) continue;
@@ -1757,25 +1964,26 @@ export class LayerVersionManager {
 
           for (const sNode of savedTree.nodes) {
             if (!sNode || !sNode.id) continue;
-            const chunks = new Map();
-            if (Array.isArray(sNode.chunks)) {
-              for (const sc of sNode.chunks) {
-                if (!sc || !sc.chunkId || !sc.data) continue;
-                const bmp = await decodeChunkData(sc.data);
-                if (gen !== this._loadGen) {
-                  if (bmp && bmp.close) bmp.close();
-                  return;
-                }
-                if (bmp) {
-                  const cv = document.createElement('canvas');
-                  cv.width = sc.width || bmp.width || 1024;
-                  cv.height = sc.height || bmp.height || 1024;
-                  const ctx = cv.getContext('2d', { willReadFrequently: !isMobileDevice });
-                  ctx.drawImage(bmp, 0, 0, cv.width, cv.height);
-                  if (bmp.close) bmp.close();
-                  chunks.set(sc.chunkId, { canvas: cv, width: cv.width, height: cv.height });
-                }
+
+            let chunkCount = sNode.chunkCount || 0;
+            let isEmpty = !!sNode.isEmpty;
+            let chunksSaved = isV2 ? (sNode.chunksSaved !== false) : true;
+
+            // Zero-decode migration from legacy version 1 inline blobs -> per-node IDB records
+            if (!isV2 && Array.isArray(sNode.chunks)) {
+              migratedLegacyV1 = true;
+              chunkCount = sNode.chunks.length;
+              isEmpty = chunkCount === 0;
+              if (!isEmpty) {
+                await this.app.storage.saveSetting(
+                  `lv_node_${sNode.id}`,
+                  { version: 1, chunks: sNode.chunks },
+                  projId,
+                  true
+                );
+                if (gen !== this._loadGen) return;
               }
+              chunksSaved = true;
             }
 
             tree.nodes.set(sNode.id, {
@@ -1784,13 +1992,17 @@ export class LayerVersionManager {
               label: sNode.label || `V${sNode.seq || 1}`,
               parentId: sNode.parentId || null,
               createdAt: sNode.createdAt || 0,
+              updatedAt: sNode.updatedAt || 0,
               width: sNode.width || 0,
               height: sNode.height || 0,
               thumbUrl: sNode.thumbUrl || '',
-              chunkCount: chunks.size,
-              isEmpty: chunks.size === 0,
+              chunkCount,
+              isEmpty,
               signature: sNode.signature || '',
-              chunks
+              chunks: null,
+              chunksSaved,
+              dirtySave: false,
+              _pendingSave: null
             });
           }
 
@@ -1814,6 +2026,9 @@ export class LayerVersionManager {
       this._dirtyActiveLayers.clear();
       this._dirtyPersist = false;
       this.ensureQuickStripMounted({ allowDefaultInit: true });
+      if (migratedLegacyV1) {
+        this.saveToStorage(projId).catch(() => {});
+      }
     }
   }
 }

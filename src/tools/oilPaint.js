@@ -1,7 +1,7 @@
 import { hexToRgb, rgbToHsl, hslToRgb, mixRgb255Ryb } from '../colorUtils.js';
 import { GpuOilSolver } from './oilPaintGpu.js';
-import { doesBoxIntersectSelection } from './selection.js';
-import { backupChunkLayer } from '../engine/backupPool.js';
+import { doesBoxIntersectSelection, hasActivePaintMask } from './selection.js';
+import { backupChunkRect } from '../engine/backupPool.js';
 import {
   buildSpongeZoneLayout,
   renderSpongePreviewCanvas,
@@ -84,6 +84,7 @@ const _tipCandidates = [];
 let _preparedTipRef = null;
 let _preparedTipKey = '';
 let _preparedTipVersionCounter = 0;
+let _tipUvBounds = [0, 0, 1, 1];
 
 function prepareOilTipMaps(engine) {
   const tip = engine?.brush?.tip || null;
@@ -111,6 +112,10 @@ function prepareOilTipMaps(engine) {
     _tipWorkCtx.drawImage(tip, 0, 0, TIP_RES, TIP_RES);
     const data = _tipWorkCtx.getImageData(0, 0, TIP_RES, TIP_RES).data;
     let anyOpaque = false;
+    let minTx = TIP_RES;
+    let minTy = TIP_RES;
+    let maxTx = -1;
+    let maxTy = -1;
 
     for (let y = 0; y < TIP_RES; y++) {
       for (let x = 0; x < TIP_RES; x++) {
@@ -125,6 +130,12 @@ function prepareOilTipMaps(engine) {
         const lum = (data[p4] * 0.299 + data[p4 + 1] * 0.587 + data[p4 + 2] * 0.114) / 255.0;
         _tipRaw[i] = a;
         _tipGray[i] = lum;
+        if (a > 0.015) {
+          if (x < minTx) minTx = x;
+          if (x > maxTx) maxTx = x;
+          if (y < minTy) minTy = y;
+          if (y > maxTy) maxTy = y;
+        }
         if (a > 0.16) {
           anyOpaque = true;
           _tipCandidates.push({
@@ -138,6 +149,12 @@ function prepareOilTipMaps(engine) {
     }
 
     if (anyOpaque) {
+      _tipUvBounds = [
+        Math.max(0.0, (minTx - 1.5) / TIP_RES),
+        Math.max(0.0, (minTy - 1.5) / TIP_RES),
+        Math.min(1.0, (maxTx + 2.5) / TIP_RES),
+        Math.min(1.0, (maxTy + 2.5) / TIP_RES)
+      ];
       const rBlur = 4;
       const invSpan = 1.0 / (rBlur * 2 + 1);
       for (let y = 0; y < TIP_RES; y++) {
@@ -169,6 +186,7 @@ function prepareOilTipMaps(engine) {
   }
 
   // Fallback round bristle disc tip
+  _tipUvBounds = [0, 0, 1, 1];
   const half = (TIP_RES - 1) * 0.5;
   for (let y = 0; y < TIP_RES; y++) {
     const ny = (y - half) / half;
@@ -1182,12 +1200,20 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
 
   let stepInfo = null;
   let sweepR;
+  let coarseReachR;
   let minX;
   let minY;
   let maxX;
   let maxY;
+  let pickupMinX;
+  let pickupMinY;
+  let pickupMaxX;
+  let pickupMaxY;
   let activeBuf;
   let activeZoneCount;
+  const cosR = Math.cos(-rotAngle);
+  const sinR = Math.sin(-rotAngle);
+  const isRigidBlade = (modeInt === 1 || modeInt === 3);
 
   if (isBlender) {
     const spongeLayout = buildSpongeZoneLayout({
@@ -1203,6 +1229,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
       strokeSeed: _spongeState.seed
     });
     sweepR = radius * 1.24;
+    coarseReachR = sweepR * 1.15;
     minX = Math.min(spongeLayout.minX, Math.min(from.x, to.x) - sweepR);
     minY = Math.min(spongeLayout.minY, Math.min(from.y, to.y) - sweepR);
     maxX = Math.max(spongeLayout.maxX, Math.max(from.x, to.x) + sweepR);
@@ -1210,7 +1237,6 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
     activeBuf = _spongeState.buf;
     activeZoneCount = spongeLayout.zoneCount;
   } else {
-    const isRigidBlade = (modeInt === 1 || modeInt === 3);
     _bristleModel.ensureLayout(isRigidBlade ? 24 : activeClumps, _preparedTipVersionCounter, isRigidBlade);
     stepInfo = _bristleModel.stepSegment({
       fromX: from.x,
@@ -1230,12 +1256,44 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
       clumpSizeScale: isRigidBlade ? 1.0 : clumpSizeScale,
       snapRot: didSnapAngle || isDab
     });
-    const viscSpreadPad = (modeInt === 0) ? ((1.0 - viscosity) * pressureCrush * Math.pow(effPressure, 1.1) * 0.36) : 0.0;
-    sweepR = isRigidBlade ? (radius * 1.38) : (radius * (1.28 + _bristleModel.splayMemory * 0.48 + viscSpreadPad));
-    minX = Math.min(stepInfo.minX, Math.min(from.x, to.x) - sweepR);
-    minY = Math.min(stepInfo.minY, Math.min(from.y, to.y) - sweepR);
-    maxX = Math.max(stepInfo.maxX, Math.max(from.x, to.x) + sweepR);
-    maxY = Math.max(stepInfo.maxY, Math.max(from.y, to.y) + sweepR);
+    if (isRigidBlade) {
+      const lx0 = _tipUvBounds[0] * 2.0 - 1.0;
+      const ly0 = _tipUvBounds[1] * 2.0 - 1.0;
+      const lx1 = _tipUvBounds[2] * 2.0 - 1.0;
+      const ly1 = _tipUvBounds[3] * 2.0 - 1.0;
+      const rimPad = modeInt === 1 ? 11.0 : 2.0;
+      const cx = 0.5 * (lx0 + lx1);
+      const cy = 0.5 * (ly0 + ly1);
+      const hx = 0.5 * (lx1 - lx0);
+      const hy = 0.5 * (ly1 - ly0);
+      const wcx = (cx * cosR + cy * sinR) * radius;
+      const wcy = (-cx * sinR + cy * cosR) * radius;
+      const whx = (Math.abs(cosR) * hx + Math.abs(sinR) * hy) * radius + rimPad;
+      const why = (Math.abs(sinR) * hx + Math.abs(cosR) * hy) * radius + rimPad;
+      minX = Math.min(from.x, to.x) + wcx - whx;
+      maxX = Math.max(from.x, to.x) + wcx + whx;
+      minY = Math.min(from.y, to.y) + wcy - why;
+      maxY = Math.max(from.y, to.y) + wcy + why;
+      const maxAbsLx = Math.max(Math.abs(lx0), Math.abs(lx1));
+      const maxAbsLy = Math.max(Math.abs(ly0), Math.abs(ly1));
+      sweepR = Math.hypot(maxAbsLx, maxAbsLy) * radius + rimPad;
+      coarseReachR = sweepR * 1.05;
+      if (modeInt === 1) {
+        const probeRReach = radius * 0.58 + 6.0;
+        pickupMinX = Math.min(minX, stepInfo.minX, to.x - probeRReach);
+        pickupMinY = Math.min(minY, stepInfo.minY, to.y - probeRReach);
+        pickupMaxX = Math.max(maxX, stepInfo.maxX, to.x + probeRReach);
+        pickupMaxY = Math.max(maxY, stepInfo.maxY, to.y + probeRReach);
+      }
+    } else {
+      const viscSpreadPad = ((1.0 - viscosity) * pressureCrush * Math.pow(effPressure, 1.1) * 0.36);
+      sweepR = radius * (1.28 + _bristleModel.splayMemory * 0.48 + viscSpreadPad);
+      coarseReachR = sweepR * 1.15;
+      minX = Math.min(stepInfo.minX, Math.min(from.x, to.x) - sweepR);
+      minY = Math.min(stepInfo.minY, Math.min(from.y, to.y) - sweepR);
+      maxX = Math.max(stepInfo.maxX, Math.max(from.x, to.x) + sweepR);
+      maxY = Math.max(stepInfo.maxY, Math.max(from.y, to.y) + sweepR);
+    }
     activeBuf = _bristleModel.buf;
     activeZoneCount = stepInfo.count;
   }
@@ -1243,14 +1301,16 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
   const prevDistTotal = ob.totalDist;
   ob.totalDist += dist;
 
-  const extraPad = Math.ceil(Math.max(modeInt === 1 ? 18 : 12, radius * (modeInt === 1 ? 0.30 : 0.22)));
+  const extraPad = isRigidBlade
+    ? Math.ceil(Math.max(12, Math.min(20, radius * 0.08)))
+    : Math.ceil(Math.max(12, radius * 0.22));
 
   const prevTube = ob.prevStepColor || { r: stepColor.r / 255.0, g: stepColor.g / 255.0, b: stepColor.b / 255.0 };
   const nextTube = (modeInt === 1 || modeInt === 2 || modeInt === 3)
     ? { r: 0.0, g: 0.0, b: 0.0 }
     : { r: stepColor.r / 255.0, g: stepColor.g / 255.0, b: stepColor.b / 255.0 };
 
-  if (engine && engine.activeSelectionPath) {
+  if (hasActivePaintMask(engine)) {
     if (!doesBoxIntersectSelection(engine, minX - extraPad, minY - extraPad, maxX + extraPad, maxY + extraPad)) {
       ob.prevDir = { x: dirX, y: dirY };
       ob.prevStepColor = nextTube;
@@ -1266,6 +1326,11 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         minY,
         maxX,
         maxY,
+        pickupMinX,
+        pickupMinY,
+        pickupMaxX,
+        pickupMaxY,
+        tipUvBounds: _tipUvBounds,
         extraPad,
         fromX: from.x,
         fromY: from.y,
@@ -1278,9 +1343,9 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         safeDist,
         prevDistTotal,
         radius,
-        coarseReachR: sweepR * 1.15,
-        cosR: Math.cos(-rotAngle),
-        sinR: Math.sin(-rotAngle),
+        coarseReachR,
+        cosR,
+        sinR,
         modeInt,
         clumpCount: activeZoneCount,
         poreDensity: activeClumps,
@@ -1343,10 +1408,18 @@ function runCpuOilFallbackStep(engine, from, to, radius, color, alpha, modeInt) 
     for (let cy = sCY; cy <= eCY; cy++) {
       const chunk = engine._getChunk(cx, cy);
       if (!chunk) continue;
-      backupChunkLayer(engine, chunk, `${cx},${cy}`, { layer, dirtyIsEmpty: false });
-      const ctx = chunk.ctxs[layer];
       const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
       const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
+      const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+      const ox = Math.max(lx, minX);
+      const oy = Math.max(ly, minY);
+      const ox2 = Math.min(lx + chunk.width, maxX);
+      const oy2 = Math.min(ly + chunk.height, maxY);
+      const dirtyRectPx = (ox2 > ox && oy2 > oy)
+        ? { x: (ox - lx) * scale, y: (oy - ly) * scale, w: (ox2 - ox) * scale, h: (oy2 - oy) * scale }
+        : null;
+      backupChunkRect(engine, chunk, `${cx},${cy}`, dirtyRectPx, { layer, dirtyIsEmpty: false });
+      const ctx = chunk.ctxs[layer];
       ctx.save();
       ctx.lineCap = 'round';
       ctx.lineWidth = radius * 2;
@@ -1366,7 +1439,7 @@ function runCpuOilFallbackStep(engine, from, to, radius, color, alpha, modeInt) 
       ctx.stroke();
       ctx.restore();
       if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-      engine._markDirty(`${cx},${cy}`, layer, false);
+      engine._markDirty(`${cx},${cy}`, layer, false, false, false, false, dirtyRectPx);
     }
   }
 }
@@ -1380,7 +1453,7 @@ function runOilSegmentSubdivided(engine, ob, from, to, radius, opacity, baseColo
   const avgR = (startR + radius) * 0.5;
   const spacingRatio = Math.max(0.002, Math.min(0.08, engine?.brush?.spacing ?? 0.05));
   const spScale = Math.max(0.35, spacingRatio / 0.05);
-  const maxSubLen = Math.max(1.25, Math.min(2.4, avgR * 0.085) * spScale);
+  const maxSubLen = Math.max(1.25, Math.min(7.0, avgR * 0.095) * spScale);
   const nSub = dist > maxSubLen ? Math.min(28, Math.ceil(dist / maxSubLen)) : 1;
   if (nSub <= 1) {
     runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, targetV);
@@ -1418,7 +1491,9 @@ function runSmoothedBezier(engine, ob, a, ctrl, b, radius, opacity, baseColor, p
     const clampedDot = dot < -1 ? -1 : (dot > 1 ? 1 : dot);
     const angle = Math.acos(clampedDot);
     if (angle > 0.06) {
-      subSteps = Math.min(8, Math.max(2, Math.ceil(angle / 0.10)));
+      const avgLenStep = Math.max(2.0, radius * 0.095);
+      const lenCap = Math.max(2, Math.ceil((len1 + len2) / (avgLenStep * 0.65)));
+      subSteps = Math.min(8, lenCap, Math.max(2, Math.ceil(angle / 0.10)));
     }
   }
 
@@ -1536,12 +1611,6 @@ export function paintOilOnChunks(engine, from, to, size, opacity, color, pressur
   ob.lastPos = { x: targetToX, y: targetToY };
   ob.lastOpacity = opacity;
   ob.lastPressure = pressure;
-
-  const nowTs = performance.now();
-  if (!ob._lastPreviewTime || (nowTs - ob._lastPreviewTime) >= 90) {
-    ob._lastPreviewTime = nowTs;
-    renderOilBristlePreview(engine, !!ob.useGpu, false);
-  }
 }
 
 export function endOilPaintStroke(engine) {

@@ -11,8 +11,8 @@
  *   tile sub-rects, preserving full Undo & Selection fidelity.
  */
 
-import { backupChunkLayer } from '../engine/backupPool.js';
-import { getCachedSelectionBounds } from './selection.js';
+import { backupChunkRect } from '../engine/backupPool.js';
+import { hasActivePaintMask, getActivePaintMaskBounds } from './selection.js';
 import {
   compileSpecsAsync,
   ensureSpecsSync,
@@ -107,13 +107,15 @@ uniform vec4 u_selMaskRect;
 out vec4 outMask;
 
 void main() {
+  float selA = 1.0;
   if (u_hasSelMask == 1) {
     vec2 mUv = (v_worldPos - u_selMaskRect.xy) / u_selMaskRect.zw;
     if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0) discard;
-    if (texture(u_selMask, mUv).a < 0.5) discard;
+    selA = texture(u_selMask, mUv).a;
+    if (selA <= 0.002) discard;
   }
   float tipA = (u_hasTip == 1) ? texture(u_tip, v_uv).a : 1.0;
-  float targetA = clamp(tipA * v_gain, 0.0, 1.0);
+  float targetA = clamp(tipA * v_gain * selA, 0.0, 1.0);
   if (targetA <= 0.001) discard;
   outMask = vec4(targetA, targetA, targetA, targetA);
 }
@@ -599,11 +601,11 @@ export class GpuEraserSolver {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tipCanvasOrImg);
   }
 
-  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false) {
+  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false, rectPx = null) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = touched ? touched.wasEmpty : wasEmptyOverride;
-    backupChunkLayer(engine, chunk, id, {
+    backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
       wasEmpty
@@ -879,7 +881,7 @@ export class GpuEraserSolver {
     const boxW = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxX) + 2 - workX));
     const boxH = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxY) + 2 - workY));
 
-    const selInfo = (engine.activeSelectionPath && this.gpuRenderer?.prepareWorkSelectionMask)
+    const selInfo = (hasActivePaintMask(engine) && this.gpuRenderer?.prepareWorkSelectionMask)
       ? this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE)
       : { mode: 'none', tex: null, rect: null };
     if (selInfo.mode === 'allOutside') return;
@@ -982,8 +984,8 @@ export class GpuEraserSolver {
   stepStamps(engine, stamps, flow, brushOpacity, tipCanvas = null, tipKey = null) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !stamps || stamps.length === 0) return;
 
-    const selBounds = engine.activeSelectionPath ? getCachedSelectionBounds(engine) : null;
-    if (engine.activeSelectionPath && !selBounds) return;
+    const selBounds = hasActivePaintMask(engine) ? getActivePaintMaskBounds(engine) : null;
+    if (selBounds && selBounds.empty) return;
 
     this.lastBrushOpacity = Math.max(0.0, Math.min(1.0, brushOpacity));
     const hasTip = !!(tipCanvas && (tipCanvas.width || tipCanvas.naturalWidth || 0) > 0);
@@ -1136,7 +1138,15 @@ export class GpuEraserSolver {
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
 
-          this._ensureChunkBackup(engine, chunk, cx, cy, false);
+          const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+          const dirtyRectPx = {
+            x: (ox - lx) * scale,
+            y: (oy - ly) * scale,
+            w: ow * scale,
+            h: oh * scale
+          };
+
+          this._ensureChunkBackup(engine, chunk, cx, cy, false, dirtyRectPx);
 
           const ctx = chunk.ctxs[layer];
           ctx.save();
@@ -1148,10 +1158,8 @@ export class GpuEraserSolver {
           ctx.drawImage(this._commitCanvas, ox - worldMinX, oy - worldMinY, ow, oh, ox - lx, oy - ly, ow, oh);
           ctx.restore();
 
-          engine._markDirty(`${cx},${cy}`, layer, false);
-          if (keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer] && chunk.gpuDirty) {
-            chunk.gpuDirty[layer] = false;
-          }
+          const keepGpuClean = !!(keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer]);
+          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
         }
       }
     });
