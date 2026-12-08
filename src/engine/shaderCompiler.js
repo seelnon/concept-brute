@@ -169,12 +169,14 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
   if (!gl || gl.isContextLost() || !target || !Array.isArray(specs)) return false;
 
   const tier = opts.tier !== undefined ? opts.tier : 'core';
-  const concurrency = Math.max(1, Math.min(2, opts.concurrency || 1));
+  const concurrency = Math.max(1, Math.min(6, opts.concurrency || 1));
   const yieldMs = opts.yieldMs !== undefined ? opts.yieldMs : 14;
   const preferRaf = !!opts.preferRaf;
   const splitCompile = opts.splitCompile !== undefined ? !!opts.splitCompile : (concurrency === 1 && preferRaf);
+  const frameBudgetMs = Math.max(4, Number.isFinite(opts.frameBudgetMs) ? opts.frameBudgetMs : 14);
   const shouldAbort = opts.shouldAbort || null;
   const onProgress = opts.onProgress || null;
+  const onStageTick = opts.onStageTick || null;
 
   if (!target._pendingProgs) {
     target._pendingProgs = new Map();
@@ -193,6 +195,7 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
   if (total === 0) return true;
 
   const ext = getParallelCompileExt(gl);
+  const maxPolls = ext ? 900 : 120;
   const inFlight = [];
   let cursor = 0;
   let done = 0;
@@ -209,7 +212,9 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
       return false;
     }
 
-    // Fill sliding window up to `concurrency`
+    const fillStart = (typeof performance !== 'undefined') ? performance.now() : 0;
+
+    // Fill sliding window up to `concurrency`, stopping early if ANGLE parse spent frameBudgetMs
     let didHeavyCompile = false;
     while (inFlight.length < concurrency && cursor < todo.length) {
       const spec = todo[cursor++];
@@ -236,6 +241,9 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
       }
       inFlight.push({ spec, pending });
       if (didHeavyCompile && splitCompile) break;
+      if (typeof performance !== 'undefined' && (performance.now() - fillStart) >= frameBudgetMs) {
+        break;
+      }
     }
 
     if (inFlight.length === 0) break;
@@ -257,10 +265,13 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
 
     // Yield control so browser paint, pointer cursor, and interactive canvas respond smoothly
     await yieldBrowserSlice(yieldMs, preferRaf);
+    onStageTick?.();
 
     if (gl.isContextLost() || shouldAbort?.()) {
       return false;
     }
+
+    const advanceStart = (typeof performance !== 'undefined') ? performance.now() : 0;
 
     // Advance split stages or poll completion status
     for (let i = inFlight.length - 1; i >= 0; i--) {
@@ -277,6 +288,9 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
       }
 
       if (pending.phase === 'vs') {
+        if (typeof performance !== 'undefined' && (performance.now() - advanceStart) >= frameBudgetMs) {
+          continue;
+        }
         const fs = compileShaderRaw(gl, gl.FRAGMENT_SHADER, spec.fs);
         if (!fs) return false;
         pending.fs = fs;
@@ -285,6 +299,9 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
       }
 
       if (pending.phase === 'fs') {
+        if (typeof performance !== 'undefined' && (performance.now() - advanceStart) >= frameBudgetMs) {
+          continue;
+        }
         const prog = gl.createProgram();
         if (!prog) return false;
         gl.attachShader(prog, pending.vs);
@@ -297,7 +314,7 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
 
       pending.polls++;
       let ready = true;
-      if (ext && pending.polls < 120) {
+      if (ext && pending.polls < maxPolls) {
         ready = !!gl.getProgramParameter(pending.prog, ext.COMPLETION_STATUS_KHR);
       }
       if (ready) {
@@ -308,10 +325,8 @@ export async function compileSpecsAsync(gl, target, specs, opts = {}) {
         attachLinkedProgram(gl, target, spec, prog);
         done++;
         emitProgress(done, label);
-        // Yield after finalizing a program so synchronous link never chains straight into the next compile
-        if (done < total && splitCompile) {
-          await yieldBrowserSlice(yieldMs, preferRaf);
-          if (gl.isContextLost() || shouldAbort?.()) return false;
+        if (done < total && (splitCompile || (typeof performance !== 'undefined' && (performance.now() - advanceStart) >= frameBudgetMs))) {
+          break;
         }
       }
     }

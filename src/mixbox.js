@@ -233,8 +233,7 @@ vec3 mixboxSrgbToLin(vec3 c) {
   return mix(hi, lo, step(x, vec3(0.04045)));
 }
 
-vec4 mixboxSrgbToWeights(vec3 c) {
-  vec3 l = mixboxSrgbToLin(c);
+vec4 mixboxLinToWeights(vec3 l) {
   vec3 x = l / max(l + 0.22 * (1.0 - l), vec3(0.00001));
   float minC = min(x.r, min(x.g, x.b));
   float maxC = max(x.r, max(x.g, x.b));
@@ -247,6 +246,10 @@ vec4 mixboxSrgbToWeights(vec3 c) {
   if (pSum < 0.000001) return vec4(1.0, 0.0, 0.0, 0.0);
   float chr = (1.0 - minC) / pSum;
   return vec4(minC, pY * chr, pM * chr, pB * chr);
+}
+
+vec4 mixboxSrgbToWeights(vec3 c) {
+  return mixboxLinToWeights(mixboxSrgbToLin(c));
 }
 
 vec4 mixboxKmVec4(vec4 K) {
@@ -289,9 +292,10 @@ vec3 mixboxEvalKM(vec4 w) {
 
 MixboxLatent mixboxToLatent(vec3 col) {
   vec3 c = clamp(col, 0.0, 1.0);
-  vec4 w = mixboxSrgbToWeights(c);
+  vec3 l = mixboxSrgbToLin(c);
+  vec4 w = mixboxLinToWeights(l);
   vec3 km = mixboxEvalKMLin(w);
-  return MixboxLatent(w, mixboxSrgbToLin(c) - km);
+  return MixboxLatent(w, l - km);
 }
 
 vec3 mixboxFromLatent(MixboxLatent z) {

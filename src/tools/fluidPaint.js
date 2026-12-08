@@ -906,7 +906,7 @@ function drawStreamerSegToPatch(boxX, boxY, boxW, boxH, x0, y0, x1, y1, r, g, b,
   }
 }
 
-function getGpuFluidSolver(engine, opts = {}) {
+export function getGpuFluidSolver(engine, opts = {}) {
   const gr = engine && engine.gpuRenderer;
   if (!gr || !gr.supported || gr._contextLost || !gr.gl || gr.gl.isContextLost()) return null;
   if (!gr.fluidSolver) {
@@ -943,7 +943,9 @@ export async function warmFluidSolverAsync(engine, opts = {}) {
   if (!solver) return null;
   const ready = await solver.ensureReadyAsync(opts);
   if (!ready || opts.shouldAbort?.()) return null;
-  await solver.prewarmPipelinesAsync(engine, _tipRaw, _tipBump, _preparedTipVersionCounter, opts);
+  if (!opts.skipPipelinePrewarm && solver.prewarmPipelinesAsync) {
+    await solver.prewarmPipelinesAsync(engine, _tipRaw, _tipBump, _preparedTipVersionCounter, opts);
+  }
   return solver;
 }
 

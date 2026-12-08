@@ -1217,12 +1217,12 @@ export function _moveStroke(e) {
       }
   } else if (this.brush.type === TOOLS.DRY) {
       if (this.perfMonitor) this.perfMonitor.markPhase('dry_stamp', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
-      paintDryBrushMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e);
+      paintDryBrushMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e, vFactor);
       this.strokePoints.push(worldPos);
   } else if (this.brush.type === TOOLS.SUMI) {
       if (drySettings.enabled) {
           if (this.perfMonitor) this.perfMonitor.markPhase('dry_stamp', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
-          paintDryBrushMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e);
+          paintDryBrushMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e, vFactor);
       } else {
           if (this.perfMonitor) this.perfMonitor.markPhase('sumi_stamp', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
           paintSumiMove(this, worldTo, dynamicSize, opacMod, color, this.lastPressure || pressure, e, vFactor);

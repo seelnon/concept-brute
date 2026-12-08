@@ -434,6 +434,21 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
     outline: none;
 }
 
+.tool-btn.tool-unloaded {
+    opacity: 0.44;
+    background-color: #d6d6d6;
+    color: #3f3f3f;
+    border-style: dashed;
+    border-color: #4a4a4a;
+}
+
+.tool-btn.tool-unloaded:hover {
+    opacity: 0.82;
+    background-color: #ebebeb;
+    color: #000000;
+    border-color: #000000;
+}
+
 .tool-btn.with-shadow {
     box-shadow: 2px 2px 0px 0px black;
 }
@@ -3166,6 +3181,25 @@ textarea::-moz-selection,
     text-overflow: ellipsis;
 }
 
+.loading-metrics {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+}
+
+#loading-live-timer {
+    background: #ffffff;
+    color: #000000;
+    border: 1.5px solid #000000;
+    padding: 1px 5px;
+    font-size: 8px;
+    font-weight: 900;
+    font-variant-numeric: tabular-nums;
+    min-width: 34px;
+    text-align: right;
+}
+
 #loading-progress-pct {
     flex-shrink: 0;
     background: #000000;
@@ -3191,6 +3225,23 @@ textarea::-moz-selection,
     height: 100%;
     background: #000000;
     transition: width 0.05s linear;
+}
+
+.loading-progress-fill.loading-busy {
+    background-image: repeating-linear-gradient(
+        -55deg,
+        #000000 0px,
+        #000000 7px,
+        #3f3f3f 7px,
+        #3f3f3f 14px
+    );
+    background-size: 28px 28px;
+    animation: loading-stripe-move 0.7s linear infinite;
+}
+
+@keyframes loading-stripe-move {
+    from { background-position: 0 0; }
+    to { background-position: 28px 0; }
 }
 
 .loading-compile-note {

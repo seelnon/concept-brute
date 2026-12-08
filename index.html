@@ -186,6 +186,16 @@
               <input type="range" id="speed-water" min="-100" max="100" value="0" class="brutal-range s-range">
             </div>
           </div>
+          <div id="s-grip-container" class="slider-container" style="display: none;">
+            <div class="slider-header">
+                <label class="slider-label" title="Speed Grip Sensitivity: reduces (-) or boosts (+) paper tooth catch with stroke speed">S-GRIP</label>
+                <span id="s-grip-val" class="slider-value">0</span>
+            </div>
+            <div class="brutal-slider-wrapper">
+              <button class="slider-reset-arrow" data-target="speed-grip" title="Reset to 0">▼</button>
+              <input type="range" id="speed-grip" min="-100" max="100" value="0" class="brutal-range s-range">
+            </div>
+          </div>
           <div id="max-water-container" class="slider-container" style="display: none;">
             <div class="slider-header">
                 <label class="slider-label" title="Max Water Amount on Paper">MAX WATER</label>
@@ -412,10 +422,18 @@
 
                   <div id="sumi-bristles-control" class="brush-setting" style="display: none;">
                     <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
-                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">BRISTLES</span>
+                      <span id="lbl-sumi-bristles" class="uppercase font-black" style="font-size: 9px; font-weight: 900;">BRISTLES</span>
                       <span id="sumi-bristles-val" class="font-black" style="font-size: 9px; font-weight: 900;">28</span>
                     </div>
                     <input type="range" id="brush-sumi-bristles" min="8" max="48" step="1" value="28" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="dry-randomness-control" class="brush-setting" style="display: none;" title="Randomness of grain size (30%–170% at 100%), rotation angle (up to 360°), and spread across allowed tip area">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">RANDOMNESS</span>
+                      <span id="val-dry-randomness" class="font-black" style="font-size: 9px; font-weight: 900;">28%</span>
+                    </div>
+                    <input type="range" id="slider-dry-randomness" min="0" max="100" step="1" value="28" class="minimal-range" style="width: 100%;">
                   </div>
 
                   <div id="sumi-split-control" class="brush-setting" style="display: none;">
@@ -1079,9 +1097,14 @@
                          <span class="checkbox-custom"></span>
                      </div>
                  </div>
-                 <p id="perf-prewarm-desc" style="font-size: 8px; line-height: 1.35; opacity: 0.72; margin: 4px 0 8px 0;">
-                     Visual interactive warmup across every tool on startup (Brush dynamics, Wireframe, Fluid Paint, Watercolor, Sumi-e, Smudge, Eraser, Liquify, Lasso + Delete) so first strokes have zero compile stutter. Locking: turning Loading Screen ON forces Prewarm ON; turn Loading Screen OFF to allow turning Prewarm OFF.
-                 </p>
+                 <div id="perf-load-mode-row" style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; margin-bottom: 6px;">
+                     <button id="btn-perf-load-fast" class="brutal-btn active-btn" type="button" style="font-size: 8.5px; padding: 5px; font-weight: 900;">
+                         LOAD FAST
+                     </button>
+                     <button id="btn-perf-load-all" class="brutal-btn" type="button" style="font-size: 8.5px; padding: 5px; font-weight: 900;">
+                         LOAD EVERYTHING
+                     </button>
+                 </div>
                  <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 4px;">
                      <button id="btn-perf-prewarm-now" class="brutal-btn full-width" style="font-size: 9px; padding: 5px; font-weight: 900;">
                          PREWARM ALL TOOLS NOW
@@ -1163,7 +1186,7 @@
                     <div class="info-guide-title">PROCEDURAL PALETTE HARMONIES</div>
                     <div class="info-guide-text"><b>Row 1</b> holds your 6 editable anchor swatches. Changing any anchor via the HSV picker (or Reference <b>EXTRACT</b>) live-recomputes Rows 2–5:<br>• <b>Row 2</b>: 50/50 pair mixes [1+2], [3+4], [5+6] warmed (+10° hue, +5% sat/light).<br>• <b>Row 3</b>: Soft tints of anchors 1 &amp; 6 flanking pure mixes [2+3], [4+5].<br>• <b>Row 4</b>: Cool vivid pair mixes (-10° hue, +10% sat, +15% light).<br>• <b>Row 5</b>: Bold shifted accents (+20° hue, +20% sat, +10% light).</div>
                     <div class="info-guide-title">SPEED SLIDERS (S-VAL &amp; S-HUE)</div>
-                    <div class="info-guide-text">Open the <b>⋮</b> sensitivity drawer next to Opacity/Flow. As your stroke speed ramps toward <b>LIMIT SPEED</b>, a smooth ease curve shifts color live:<br>• <b>S-VAL (-100 to +100)</b>: Shifts lightness darker (<b>-</b>) or lighter (<b>+</b>) when moving fast — ideal for rapid highlights or crisp shadows.<br>• <b>S-HUE (-100 to +100)</b>: Rotates the hue wheel up to ±108° by stroke velocity for painterly warm/cool color variation.<br>• <b>S-SIZE / S-OPAC</b>: Scale size &amp; opacity with speed. Click <b>▼</b> above any slider to zero it out.</div>
+                    <div class="info-guide-text">Open the <b>⋮</b> sensitivity drawer next to Opacity/Flow. As your stroke speed ramps toward <b>LIMIT SPEED</b>, a smooth ease curve shifts color &amp; physics live:<br>• <b>S-VAL (-100 to +100)</b>: Shifts lightness darker (<b>-</b>) or lighter (<b>+</b>) when moving fast — ideal for rapid highlights or crisp shadows.<br>• <b>S-HUE (-100 to +100)</b>: Rotates the hue wheel up to ±108° by stroke velocity for painterly warm/cool color variation.<br>• <b>S-SIZE / S-OPAC / S-GRIP</b>: Scale size, pigment load, and Dry Media tooth grip with speed. Click <b>▼</b> above any slider to zero it out.</div>
                  </div>
 
                  <div class="settings-divider"></div>
@@ -1620,25 +1643,25 @@
 
               <!-- DRY MEDIA BRUSH CATEGORY -->
               <div class="settings-category" id="cat-dry-media" style="display: none;">
-                <div class="category-header">DRY MEDIA // CHALK·WAX</div>
+                <div class="category-header">DRY MEDIA PHYSICS</div>
                 <div class="category-content">
                    <div class="settings-group">
                       <div style="display: flex; justify-content: space-between; align-items: center;">
-                          <label class="settings-label">PRESSURE GATE</label>
-                          <span id="adv-dry-pressure-gate-val" style="font-size: 9px; font-weight: 900;">22%</span>
+                          <label class="settings-label" title="Gates outer radial grains under light pen pressure so light strokes keep a tighter core (0% = full grain footprint at all pressures)">OUTER GRAIN GATE</label>
+                          <span id="adv-dry-pressure-gate-val" style="font-size: 9px; font-weight: 900;">18%</span>
                       </div>
-                      <input type="range" id="adv-dry-pressure-gate" min="0" max="100" step="1" value="22" class="brutal-range" style="width: 100%;">
+                      <input type="range" id="adv-dry-pressure-gate" min="0" max="100" step="1" value="18" class="brutal-range" style="width: 100%;">
                    </div>
                    <div class="settings-group">
                       <div class="settings-row" style="margin-bottom: 6px;">
-                         <label class="settings-label">FOLLOW STROKE ANGLE</label>
+                         <label class="settings-label" title="Rotate dry media grain bundle to follow stroke direction">FOLLOW STROKE ANGLE</label>
                          <div class="checkbox-wrapper">
                             <input type="checkbox" id="adv-dry-follow-stroke" class="settings-input-check">
                             <span class="checkbox-custom"></span>
                          </div>
                       </div>
                       <div style="display: flex; justify-content: space-between; align-items: center;">
-                          <label class="settings-label">TIP ANGLE OFFSET</label>
+                          <label class="settings-label" title="Base angular offset of the dry grain cross-section">TIP ANGLE OFFSET</label>
                           <span id="adv-dry-tip-angle-val" style="font-size: 9px; font-weight: 900;">0°</span>
                       </div>
                       <input type="range" id="adv-dry-tip-angle" min="-180" max="180" step="5" value="0" class="brutal-range" style="width: 100%;">
@@ -3437,7 +3460,10 @@
         <div class="loading-footer">
           <div class="loading-status-row">
             <span id="loading-status-text">INITIALIZING WORKSPACE &amp; WEBGL2 SOLVERS...</span>
-            <span id="loading-progress-pct">0.0%</span>
+            <div class="loading-metrics">
+              <span id="loading-live-timer">0.0s</span>
+              <span id="loading-progress-pct">0.0%</span>
+            </div>
           </div>
           <div class="loading-progress-track">
             <div class="loading-progress-fill" id="loading-progress-fill"></div>

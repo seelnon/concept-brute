@@ -13,7 +13,6 @@
  *      `porePig`   (RGBA16F) - capillary pore ink absorbance (RGB) + mass (A)
  *      `dryPig`    (RGBA16F) - fixed fiber carbon soot (rewettable by WATER mode)
  *      `vel`       (RGBA16F) - shallow-water Navier-Stokes velocity
- *      `strokeCov` (RGBA16F) - per-stroke coverage deduplication (eliminates frame-join blobs)
  *  - Strictly <= 4 MRT attachments per pass for universal WebGL2 compatibility
  */
 
@@ -123,6 +122,24 @@ void main() {
   outColor = texture(u_tex, v_uv);
 }`;
 
+const COPY_4_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D u_t0;
+uniform sampler2D u_t1;
+uniform sampler2D u_t2;
+uniform sampler2D u_t3;
+in vec2 v_uv;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  o0 = texture(u_t0, v_uv);
+  o1 = texture(u_t1, v_uv);
+  o2 = texture(u_t2, v_uv);
+  o3 = texture(u_t3, v_uv);
+}`;
+
 const UNPREMULT_FS = `#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
@@ -204,7 +221,7 @@ void main() {
   float inkDep = falloff * v_inkW;
   float watDep = falloff * v_waterW;
   float contact = falloff * v_contactW;
-  outStamp = vec4(inkDep, watDep, contact, falloff);
+  outStamp = vec4(inkDep, watDep, contact, 0.0);
 }`;
 
 const SUMI_NOISE_GLSL = `
@@ -244,7 +261,6 @@ vec4 sampleSumiSubstrate(vec2 worldPos) {
   float f3 = sumiFiberLayer(p * 1.7 + warp * 0.5, 2.28, vec2(0.55, 3.9));
   float f4 = sumiFiberLayer(p * 2.9 - warp * 0.3, 0.88, vec2(0.70, 3.6));
   float longFibers = f1 * 0.34 + f2 * 0.34 + f3 * 0.20 + f4 * 0.12;
-  float pulpNoise = sumiNoise(p * 3.8) * 0.55 + sumiNoise(p * 8.5) * 0.30 + sumiNoise(p * 17.0) * 0.15;
   float localGluePatch = smoothstep(0.25, 0.85, sumiNoise(p * 0.18 + 7.1));
 
   if (u_hasSurface == 1) {
@@ -264,6 +280,7 @@ vec4 sampleSumiSubstrate(vec2 worldPos) {
     return vec4(h, perm, sootBlock, tooth);
   }
 
+  float pulpNoise = sumiNoise(p * 3.8) * 0.55 + sumiNoise(p * 8.5) * 0.30 + sumiNoise(p * 17.0) * 0.15;
   float screenLine = mix(1.0, 0.5 + 0.5 * sin(worldPos.y * 0.42), 0.12);
   float height = clamp((longFibers * 0.58 + pulpNoise * 0.42) * screenLine, 0.0, 1.0);
   float openPore = clamp((1.0 - longFibers * 0.72) * 0.65 + (1.0 - pulpNoise) * 0.35, 0.05, 1.0);
@@ -366,7 +383,7 @@ void main() {
   outDryPig = dryPig;
 }`;
 
-// Brush Deposit / Wash / Blow / Blot Apply Pass (4 MRT: surf, surfPig, vel, strokeCov)
+// Brush Deposit / Wash / Blow / Blot Apply Pass (3 MRT: surf, surfPig, vel)
 const BRUSH_APPLY_FRAG = `#version 300 es
 precision highp float;
 
@@ -374,13 +391,11 @@ uniform sampler2D u_stamp;
 uniform sampler2D u_surf;
 uniform sampler2D u_surfPig;
 uniform sampler2D u_vel;
-uniform sampler2D u_strokeCov;
 uniform sampler2D u_sub;
 
 uniform float u_surfSlip;
 uniform int u_mode;         // 0=draw, 1=water, 2=blow, 3=dry/blot, 4=eraser
 uniform vec2 u_brushVel;
-uniform float u_pressure;
 uniform float u_inkConcentration;
 uniform float u_inkAffection;
 uniform float u_waterCharge;
@@ -389,14 +404,12 @@ uniform float u_brushWaterHold;
 uniform float u_glueVisc;
 uniform vec3 u_pigmentK;
 uniform int u_physicalMix;
-uniform float u_strokeId;
 
 in vec2 v_uv;
 
 layout(location = 0) out vec4 outSurf;
 layout(location = 1) out vec4 outSurfPig;
 layout(location = 2) out vec4 outVel;
-layout(location = 3) out vec4 outStrokeCov;
 
 ${GLSL_RYB_MIX}
 ${SUMI_SEL_MASK_GLSL}
@@ -405,14 +418,12 @@ void main() {
   vec4 surf = texture(u_surf, v_uv);
   vec4 surfPig = texture(u_surfPig, v_uv);
   vec4 vel = texture(u_vel, v_uv);
-  vec4 cov = texture(u_strokeCov, v_uv);
   vec2 worldPos = u_workOrigin + v_uv * float(${WORK_RES}.0);
   float selA = (u_hasSelMask == 1) ? getWorldSelAlpha(worldPos) : 1.0;
   if (selA <= 0.004) {
     outSurf = surf;
     outSurfPig = surfPig;
     outVel = vel;
-    outStrokeCov = cov;
     return;
   }
   vec4 stamp = texture(u_stamp, v_uv);
@@ -420,13 +431,11 @@ void main() {
   float totalInkAdd = stamp.r * selA;
   float totalWatAdd = stamp.g * selA;
   float totalContact = stamp.b * selA;
-  float maxFalloff = stamp.a * selA;
 
-  if (totalContact <= 0.0005 && totalInkAdd <= 0.0005 && totalWatAdd <= 0.0005 && maxFalloff <= 0.0005) {
+  if (totalContact <= 0.0005 && totalInkAdd <= 0.0005 && totalWatAdd <= 0.0005) {
     outSurf = surf;
     outSurfPig = surfPig;
     outVel = vel;
-    outStrokeCov = cov;
     return;
   }
 
@@ -516,12 +525,6 @@ void main() {
   outSurf = surf;
   outSurfPig = surfPig;
   outVel = vel;
-  outStrokeCov = vec4(
-    max(cov.r, totalInkAdd),
-    max(cov.g, totalWatAdd),
-    max(cov.b, contactClamped),
-    u_strokeId
-  );
 }`;
 
 const VEL_ADVECT_FRAG = `#version 300 es
@@ -551,7 +554,6 @@ uniform float u_dt;
 uniform float u_glueVisc;
 uniform float u_turb;
 uniform float u_time;
-uniform float u_bleedRate;
 uniform float u_bleedResist;
 uniform float u_bleedBypass;
 in vec2 v_uv;
@@ -777,6 +779,13 @@ void main() {
   vec4 sLT = inLT ? texture(u_surf, uvLT) : surf;
   vec4 sRT = inRT ? texture(u_surf, uvRT) : surf;
 
+  float avgWater = 0.20 * (sL.r + sR.r + sB.r + sT.r) + 0.05 * (sLB.r + sRB.r + sLT.r + sRT.r);
+  if (surf.r <= 0.0001 && avgWater <= 0.0001 && pig.a < 0.0005 && surf.a < 0.0005) {
+    outSurf = vec4(0.0);
+    outSurfPig = vec4(0.0);
+    return;
+  }
+
   vec4 pL  = inL  ? texture(u_surfPig, uvL)  : pig;
   vec4 pR  = inR  ? texture(u_surfPig, uvR)  : pig;
   vec4 pB  = inB  ? texture(u_surfPig, uvB)  : pig;
@@ -786,7 +795,6 @@ void main() {
   vec4 pLT = inLT ? texture(u_surfPig, uvLT) : pig;
   vec4 pRT = inRT ? texture(u_surfPig, uvRT) : pig;
 
-  float avgWater = 0.20 * (sL.r + sR.r + sB.r + sT.r) + 0.05 * (sLB.r + sRB.r + sLT.r + sRT.r);
   float waterLap = avgWater - surf.r;
 
   float bleedWaterScale = clamp(u_bleedRate, 0.04, 2.0);
@@ -796,12 +804,11 @@ void main() {
 
   float wetMask = smoothstep(0.004, 0.08, max(surf.r, avgWater));
   float rimWet = smoothstep(0.003, 0.05, max(surf.r, avgWater));
-  float wB_sum = 0.20 * (sL.r + sR.r + sB.r + sT.r) + 0.05 * (sLB.r + sRB.r + sLT.r + sRT.r);
-  if (wB_sum > 0.001) {
+  if (avgWater > 0.001) {
     float avgAff = (
       0.20 * (sL.b * sL.r + sR.b * sR.r + sB.b * sB.r + sT.b * sT.r) +
       0.05 * (sLB.b * sLB.r + sRB.b * sRB.r + sLT.b * sLT.r + sRT.b * sRT.r)
-    ) / wB_sum;
+    ) / avgWater;
     float affScale = waterLap * u_diffScale * bleedWaterScale;
     float affBlend = waterLap > 0.0
       ? clamp(affScale / max(0.001, surf.r + affScale), 0.0, 0.85)
@@ -1183,7 +1190,7 @@ void main() {
     vec2 nUV = clamp(v_uv + OFFSETS[i] * u_texel, u_uvClamp.xy, u_uvClamp.zw);
     if (u_hasSelMask == 1 && !isWorldInsideSel(u_workOrigin + nUV * float(${WORK_RES}.0))) continue;
     vec4 nPore = texture(u_pore, nUV);
-    vec4 nPig = texture(u_porePig, nUV);
+    if (nPore.r <= 0.003 && pore.r <= 0.003) continue;
     vec4 nSub = texture(u_sub, nUV);
 
     float linkPerm = min(myPerm, nSub.y);
@@ -1195,6 +1202,7 @@ void main() {
 
     // Smooth continuous capillary transition eliminates hard concentric stepping contours
     if (nPore.r > pore.r) {
+      vec4 nPig = texture(u_porePig, nUV);
       float wIn = (nPore.r - pore.r) * cond * smoothstep(0.003, 0.075, nPore.r);
       waterDelta += wIn;
       float nMob = clamp((1.0 - nSub.z * effSnag) * (1.0 - nPore.g * 0.18), 0.04, 0.88);
@@ -1287,28 +1295,26 @@ uniform int u_unpremult;
 in vec2 v_uv;
 out vec4 outColor;
 
-float kmChannel(float kIn, float sIn, float rgIn) {
+vec2 kmPair(float kIn, float sIn) {
   float k = max(kIn, 0.0);
-  if (k < 0.0001) return clamp(rgIn, 0.0, 1.0);
+  if (k < 0.0001) return vec2(-1.0, 0.0);
   float s = max(sIn, 0.0004);
-  float rg = clamp(rgIn, 0.0, 1.0);
   float a = 1.0 + k / s;
   float b = sqrt(max(a * a - 1.0, 0.00001));
   float bS = min(b * s, 20.0);
   float e = exp(-2.0 * bS);
   float cothBS = (1.0 + e) / max(1.0 - e, 0.00001);
-  float bc = b * cothBS;
+  return vec2(a, b * cothBS);
+}
+
+float evalKm(vec2 ab, float rgIn) {
+  float rg = clamp(rgIn, 0.0, 1.0);
+  if (ab.x < 0.0) return rg;
+  float a = ab.x;
+  float bc = ab.y;
   float num = 1.0 - rg * (a - bc);
   float den = a - rg + bc;
   return clamp(num / max(den, 0.0001), 0.0, 1.0);
-}
-
-vec3 kubelkaMunk(vec3 K, vec3 S, vec3 Rg) {
-  return vec3(
-    kmChannel(K.r, S.r, Rg.r),
-    kmChannel(K.g, S.g, Rg.g),
-    kmChannel(K.b, S.b, Rg.b)
-  );
 }
 
 vec3 layerK(vec4 pig, vec3 warmShift) {
@@ -1319,9 +1325,12 @@ vec3 layerK(vec4 pig, vec3 warmShift) {
 
 void main() {
   vec4 base = texture(u_baseBg, v_uv);
-  vec4 surf = texture(u_surf, v_uv);
+  if (u_alphaLock == 1 && base.a <= 0.002) {
+    outColor = vec4(0.0);
+    return;
+  }
+
   vec4 surfPig = texture(u_surfPig, v_uv);
-  vec4 pore = texture(u_pore, v_uv);
   vec4 porePig = texture(u_porePig, v_uv);
   vec4 dryPig = texture(u_dryPig, v_uv);
 
@@ -1334,6 +1343,9 @@ void main() {
     }
     return;
   }
+
+  vec4 surf = texture(u_surf, v_uv);
+  vec4 pore = texture(u_pore, v_uv);
 
   float warmth = clamp(u_inkWarmth, -1.0, 1.0);
   vec3 warmShift = warmth >= 0.0
@@ -1356,9 +1368,13 @@ void main() {
   float chromaSpread = max(0.0, maxK - minK);
   vec3 S_total = max(vec3(0.0004), vec3(maxK * 0.014 + chromaSpread * 0.22));
 
-  // Evaluate Kubelka-Munk over pure white (1.0) & pure black (0.0) for exact halo-free optical alpha
-  vec3 R_white = kubelkaMunk(K_eff, S_total, vec3(1.0));
-  vec3 R_black = kubelkaMunk(K_eff, S_total, vec3(0.0));
+  // Compute (a, bc) once per channel; evaluate over white & black for exact halo-free optical alpha
+  vec2 abR = kmPair(K_eff.r, S_total.r);
+  vec2 abG = kmPair(K_eff.g, S_total.g);
+  vec2 abB = kmPair(K_eff.b, S_total.b);
+
+  vec3 R_white = vec3(evalKm(abR, 1.0), evalKm(abG, 1.0), evalKm(abB, 1.0));
+  vec3 R_black = vec3(evalKm(abR, 0.0), evalKm(abG, 0.0), evalKm(abB, 0.0));
   vec3 T_chan = clamp(R_white - R_black, 0.0, 1.0);
   float inkAlpha = clamp(1.0 - min(T_chan.r, min(T_chan.g, T_chan.b)), 0.0, 1.0);
 
@@ -1372,26 +1388,28 @@ void main() {
   }
 
   // Subtle wet puddle darken & specular glint where liquid sits over paint/ink
-  float totalWet = clamp(surf.r * 0.55 + pore.r * 0.75, 0.0, 1.0);
   float sheen = smoothstep(0.08, 0.55, surf.r) * 0.040;
-
-  vec3 baseStraight = base.a > 0.002 ? clamp(base.rgb / base.a, 0.0, 1.0) : vec3(1.0);
-  vec3 onBase = kubelkaMunk(K_eff, S_total, clamp(baseStraight * (1.0 - totalWet * 0.035), 0.0, 1.0));
-  onBase = clamp(onBase + vec3(sheen * clamp(base.a + inkAlpha, 0.0, 1.0)), 0.0, 1.0);
-
   vec3 overEmptyPremul = clamp(R_white - vec3(1.0 - inkAlpha) + vec3(sheen * inkAlpha), 0.0, inkAlpha);
 
   vec4 res;
-  if (u_alphaLock == 1) {
-    if (base.a <= 0.002) {
-      res = vec4(0.0);
-    } else {
-      res = vec4(clamp(onBase * base.a, 0.0, base.a), base.a);
-    }
+  if (base.a <= 0.002) {
+    res = vec4(overEmptyPremul, inkAlpha);
   } else {
-    vec3 outRgb = onBase * base.a + overEmptyPremul * (1.0 - base.a);
-    float outA = base.a + inkAlpha * (1.0 - base.a);
-    res = vec4(clamp(outRgb, 0.0, outA), clamp(outA, 0.0, 1.0));
+    float totalWet = clamp(surf.r * 0.55 + pore.r * 0.75, 0.0, 1.0);
+    vec3 baseStraight = clamp(base.rgb / base.a, 0.0, 1.0) * (1.0 - totalWet * 0.035);
+    vec3 onBase = vec3(
+      evalKm(abR, baseStraight.r),
+      evalKm(abG, baseStraight.g),
+      evalKm(abB, baseStraight.b)
+    );
+    onBase = clamp(onBase + vec3(sheen * clamp(base.a + inkAlpha, 0.0, 1.0)), 0.0, 1.0);
+    if (u_alphaLock == 1) {
+      res = vec4(clamp(onBase * base.a, 0.0, base.a), base.a);
+    } else {
+      vec3 outRgb = onBase * base.a + overEmptyPremul * (1.0 - base.a);
+      float outA = base.a + inkAlpha * (1.0 - base.a);
+      res = vec4(clamp(outRgb, 0.0, outA), clamp(outA, 0.0, 1.0));
+    }
   }
 
   if (u_unpremult == 1) {
@@ -1932,7 +1950,6 @@ export class GpuSumiSolver {
 
     this.layer = -1;
     this.projectId = null;
-    this.strokeId = 1;
     this._strokeSeq = 0;
     this._currentSumiBefore = null;
     this._recordedBeforeKeys = null;
@@ -2095,6 +2112,7 @@ export class GpuSumiSolver {
     if (this._programSpecs) return this._programSpecs;
     this._programSpecs = [
       { prop: 'progRectMap', locsProp: 'locRectMap', vs: RECT_MAP_VS, fs: RECT_MAP_FS, label: 'Sumi:rectMap', tier: 'core', uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex'] },
+      { prop: 'progCopy4', locsProp: 'locCopy4', vs: RECT_MAP_VS, fs: COPY_4_FRAG, label: 'Sumi:copy4', tier: 'core', uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_t0', 'u_t1', 'u_t2', 'u_t3'] },
       { prop: 'progUnpremult', locsProp: 'locUnpremult', vs: QUAD_VS, fs: UNPREMULT_FS, label: 'Sumi:unpremult', tier: 'core', uniforms: ['u_tex'] },
       { prop: 'progUnpremultRect', locsProp: 'locUnpremultRect', vs: RECT_MAP_VS, fs: UNPREMULT_FS, label: 'Sumi:unpremultRect', tier: 'core', uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex'] },
       {
@@ -2133,10 +2151,10 @@ export class GpuSumiSolver {
         label: 'Sumi:brushApply',
         tier: 'core',
         uniforms: [
-          'u_stamp', 'u_surf', 'u_surfPig', 'u_vel', 'u_strokeCov', 'u_sub',
-          'u_surfSlip', 'u_mode', 'u_brushVel', 'u_pressure', 'u_inkConcentration',
+          'u_stamp', 'u_surf', 'u_surfPig', 'u_vel', 'u_sub',
+          'u_surfSlip', 'u_mode', 'u_brushVel', 'u_inkConcentration',
           'u_inkAffection', 'u_waterCharge', 'u_maxWater', 'u_brushWaterHold', 'u_glueVisc',
-          'u_pigmentK', 'u_physicalMix', 'u_strokeId',
+          'u_pigmentK', 'u_physicalMix',
           'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
         ]
       },
@@ -2154,7 +2172,7 @@ export class GpuSumiSolver {
           'u_surfaceSeed', 'u_surfaceDebrisOffMask',
           'u_surfSlip', 'u_surfChannel', 'u_texel', 'u_worldTexel', 'u_texelToWorld',
           'u_gradScale', 'u_uvClamp', 'u_workOrigin', 'u_dt', 'u_glueVisc', 'u_turb', 'u_time',
-          'u_bleedRate', 'u_bleedResist', 'u_bleedBypass',
+          'u_bleedResist', 'u_bleedBypass',
           'u_hasSelMask', 'u_selMask', 'u_selMaskRect'
         ]
       },
@@ -2563,7 +2581,6 @@ export class GpuSumiSolver {
     delPP(this.ppDryPig);
     delPP(this.ppVel);
     delPP(this.ppPress);
-    delPP(this.ppStrokeCov);
     delPP(this.ppBaseBg);
     this._delTexFBO(this.texSub);
     this._delTexFBO(this.texDiv);
@@ -2604,7 +2621,6 @@ export class GpuSumiSolver {
     this.ppDryPig = this._makeWorkPingPong(gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, floatFilter);
     this.ppVel = this._makeWorkPingPong(vf.internal, vf.fmt, vf.type, floatFilter);
     this.ppPress = this._makeWorkPingPong(sf.internal, sf.fmt, sf.type, gl.NEAREST);
-    this.ppStrokeCov = this._makeWorkPingPong(gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST);
     this.ppBaseBg = this._makeWorkPingPong(gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.LINEAR);
 
     this.texSub = this._makeTexFBO(wr, wr, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.LINEAR);
@@ -2770,7 +2786,6 @@ export class GpuSumiSolver {
           bindTex(1, this.locApply.u_surf, this.ppSurf.a.tex);
           bindTex(2, this.locApply.u_surfPig, this.ppSurfPig.a.tex);
           bindTex(3, this.locApply.u_vel, this.ppVel.a.tex);
-          bindTex(4, this.locApply.u_strokeCov, this.ppStrokeCov.a.tex);
           bindTex(5, this.locApply.u_sub, this.texSub.tex);
           gl.uniform1f(this.locApply.u_maxWater, 1.45);
           gl.uniform1f(this.locApply.u_brushWaterHold, 1.0);
@@ -2911,6 +2926,29 @@ export class GpuSumiSolver {
           gl.bindVertexArray(this.gpuRenderer.vao);
         }
         break;
+      case 18:
+        if (this.progCopy4 && this.mrtFbo) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.mrtFbo);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.ppSurf.b.tex, 0);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.ppSurfPig.b.tex, 0);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, this.ppPore.b.tex, 0);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, this.ppPorePig.b.tex, 0);
+          gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3]);
+          gl.useProgram(this.progCopy4);
+          gl.uniform4f(this.locCopy4.u_srcRect, 0, 0, 64, 64);
+          gl.uniform4f(this.locCopy4.u_dstRect, 0, 0, 64, 64);
+          gl.uniform4f(this.locCopy4.u_uvSubRect, 0, 0, 1, 1);
+          bindTex(0, this.locCopy4.u_t0, this.ppSurf.a.tex);
+          bindTex(1, this.locCopy4.u_t1, this.ppSurfPig.a.tex);
+          bindTex(2, this.locCopy4.u_t2, this.ppPore.a.tex);
+          bindTex(3, this.locCopy4.u_t3, this.ppPorePig.a.tex);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, null, 0);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, null, 0);
+          gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+        }
+        break;
       default:
         break;
     }
@@ -2922,7 +2960,7 @@ export class GpuSumiSolver {
     if (!this.ready || !gl || gl.isContextLost() || !this.gpuRenderer?.vao) return;
     if (this._pipelinesWarmed) return;
 
-    for (let step = 0; step <= 17; step++) {
+    for (let step = 0; step <= 18; step++) {
       this._runPrewarmStep(gl, step, engine);
     }
 
@@ -2951,7 +2989,7 @@ export class GpuSumiSolver {
     const yieldMs = opts.yieldMs !== undefined ? opts.yieldMs : 10;
     const preferRaf = !!opts.preferRaf;
     let sliceStart = performance.now();
-    for (let step = 0; step <= 17; step++) {
+    for (let step = 0; step <= 18; step++) {
       if (preferRaf) {
         await yieldBrowserSlice(yieldMs, true);
         if (!this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) {
@@ -2964,7 +3002,7 @@ export class GpuSumiSolver {
         return false;
       }
       this._runPrewarmStep(gl, step, engine);
-      opts.onPipelineProgress?.(step + 1, 18);
+      opts.onPipelineProgress?.(step + 1, 19);
       if (!preferRaf && ((step + 1) % 3 === 0 || (performance.now() - sliceStart) >= 3.5)) {
         this._restoreDefaultGlState();
         await yieldBrowserSlice(yieldMs, false);
@@ -3006,14 +3044,16 @@ export class GpuSumiSolver {
     const porePig = this._makeTexFBO(tr, tr, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, f);
     const dryPig = this._makeTexFBO(tr, tr, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, f);
     const vel = this._makeTexFBO(tr, tr, vf.internal, vf.fmt, vf.type, f);
-    const strokeCov = this._makeTexFBO(tr, tr, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST);
     return {
-      baseBg, sub, surf, surfPig, pore, porePig, dryPig, vel, strokeCov,
+      baseBg, sub, surf, surfPig, pore, porePig, dryPig, vel,
       res: tr,
       tx: 0, ty: 0, wx: 0, wy: 0,
       subKey: '',
       cpuDirty: false, dirty: false,
       loadedFromPassive: false,
+      hasBasePixels: false,
+      surfClean: false,
+      drySurfProbes: 0,
       minX: tr, minY: tr, maxX: 0, maxY: 0,
       wMinX: TILE_SIZE, wMinY: TILE_SIZE, wMaxX: 0, wMaxY: 0,
       genDepth: 0,
@@ -3031,7 +3071,7 @@ export class GpuSumiSolver {
   _destroyTileGpu(t) {
     if (!t || !this.gl) return;
     const gl = this.gl;
-    for (const o of [t.baseBg, t.sub, t.surf, t.surfPig, t.pore, t.porePig, t.dryPig, t.vel, t.strokeCov]) {
+    for (const o of [t.baseBg, t.sub, t.surf, t.surfPig, t.pore, t.porePig, t.dryPig, t.vel]) {
       if (!o) continue;
       if (o.fbo) gl.deleteFramebuffer(o.fbo);
       if (o.tex) gl.deleteTexture(o.tex);
@@ -3055,6 +3095,9 @@ export class GpuSumiSolver {
       tile.cpuDirty = false;
       tile.dirty = false;
       tile.loadedFromPassive = false;
+      tile.hasBasePixels = false;
+      tile.surfClean = false;
+      tile.drySurfProbes = 0;
       tile.wetTicks = 0;
       tile.dryProbes = 0;
       tile.genDepth = 0;
@@ -3077,6 +3120,71 @@ export class GpuSumiSolver {
     }
   }
 
+  _copyRectsMrt(pairs, sx, sy, sw, sh, dx, dy, dw, dh, u0 = 0, v0 = 0, uw = 1, vh = 1) {
+    const gl = this.gl;
+    const n = pairs.length;
+    if (n === 0) return;
+    if (n === 1 || !this.progCopy4 || !this.mrtFbo) {
+      gl.useProgram(this.progRectMap);
+      gl.uniform4f(this.locRectMap.u_srcRect, sx, sy, sw, sh);
+      gl.uniform4f(this.locRectMap.u_dstRect, dx, dy, dw, dh);
+      gl.uniform4f(this.locRectMap.u_uvSubRect, u0, v0, uw, vh);
+      gl.uniform1i(this.locRectMap.u_tex, 0);
+      gl.activeTexture(gl.TEXTURE0);
+      for (let i = 0; i < n; i++) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, pairs[i][0].fbo);
+        gl.bindTexture(gl.TEXTURE_2D, pairs[i][1]);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+      return;
+    }
+    const locs = this.locCopy4;
+    const tLocs = [locs.u_t0, locs.u_t1, locs.u_t2, locs.u_t3];
+    for (let start = 0; start < n; start += 4) {
+      const count = Math.min(4, n - start);
+      if (count === 1) {
+        gl.useProgram(this.progRectMap);
+        gl.uniform4f(this.locRectMap.u_srcRect, sx, sy, sw, sh);
+        gl.uniform4f(this.locRectMap.u_dstRect, dx, dy, dw, dh);
+        gl.uniform4f(this.locRectMap.u_uvSubRect, u0, v0, uw, vh);
+        gl.uniform1i(this.locRectMap.u_tex, 0);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, pairs[start][0].fbo);
+        gl.bindTexture(gl.TEXTURE_2D, pairs[start][1]);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        continue;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.mrtFbo);
+      const bufs = [];
+      for (let k = 0; k < 4; k++) {
+        if (k < count) {
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + k, gl.TEXTURE_2D, pairs[start + k][0].tex, 0);
+          gl.activeTexture(gl.TEXTURE0 + k);
+          gl.bindTexture(gl.TEXTURE_2D, pairs[start + k][1]);
+          bufs.push(gl.COLOR_ATTACHMENT0 + k);
+        } else {
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + k, gl.TEXTURE_2D, null, 0);
+          gl.activeTexture(gl.TEXTURE0 + k);
+          gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+        }
+      }
+      gl.drawBuffers(bufs);
+      gl.useProgram(this.progCopy4);
+      gl.uniform4f(locs.u_srcRect, sx, sy, sw, sh);
+      gl.uniform4f(locs.u_dstRect, dx, dy, dw, dh);
+      gl.uniform4f(locs.u_uvSubRect, u0, v0, uw, vh);
+      for (let k = 0; k < 4; k++) {
+        gl.uniform1i(tLocs[k], k);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, null, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, null, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+  }
+
   _copyTileChannels(src, dst) {
     const gl = this.gl;
     if (!gl || !src || !dst) return;
@@ -3085,28 +3193,20 @@ export class GpuSumiSolver {
     gl.disable(gl.SCISSOR_TEST);
     gl.bindVertexArray(this.gpuRenderer.vao);
     gl.viewport(0, 0, tr, tr);
-    gl.useProgram(this.progRectMap);
-    gl.uniform4f(this.locRectMap.u_srcRect, 0, 0, TILE_SIZE, TILE_SIZE);
-    gl.uniform4f(this.locRectMap.u_dstRect, 0, 0, TILE_SIZE, TILE_SIZE);
-    gl.uniform4f(this.locRectMap.u_uvSubRect, 0, 0, 1, 1);
-    gl.uniform1i(this.locRectMap.u_tex, 0);
-    gl.activeTexture(gl.TEXTURE0);
 
     const pairs = [
-      [dst.baseBg.fbo, src.baseBg.tex],
-      [dst.surf.fbo, src.surf.tex],
-      [dst.surfPig.fbo, src.surfPig.tex],
-      [dst.pore.fbo, src.pore.tex],
-      [dst.porePig.fbo, src.porePig.tex],
-      [dst.dryPig.fbo, src.dryPig.tex],
-      [dst.vel.fbo, src.vel.tex],
-      [dst.strokeCov.fbo, src.strokeCov.tex]
+      [dst.surf, src.surf.tex],
+      [dst.surfPig, src.surfPig.tex],
+      [dst.pore, src.pore.tex],
+      [dst.porePig, src.porePig.tex],
+      [dst.dryPig, src.dryPig.tex],
+      [dst.vel, src.vel.tex],
+      [dst.baseBg, src.baseBg.tex]
     ];
-    for (let i = 0; i < pairs.length; i++) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, pairs[i][0]);
-      gl.bindTexture(gl.TEXTURE_2D, pairs[i][1]);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-    }
+    this._copyRectsMrt(pairs, 0, 0, TILE_SIZE, TILE_SIZE, 0, 0, TILE_SIZE, TILE_SIZE);
+    dst.hasBasePixels = !!src.hasBasePixels;
+    dst.surfClean = !!src.surfClean;
+    dst.drySurfProbes = src.drySurfProbes || 0;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
@@ -3117,6 +3217,9 @@ export class GpuSumiSolver {
         tile.cpuDirty = false;
         tile.dirty = false;
         tile.loadedFromPassive = false;
+        tile.hasBasePixels = false;
+        tile.surfClean = false;
+        tile.drySurfProbes = 0;
         tile.wetTicks = 0;
         tile.dryProbes = 0;
         tile.genDepth = 0;
@@ -4291,6 +4394,7 @@ export class GpuSumiSolver {
         gl.clear(gl.COLOR_BUFFER_BIT);
       }
       tile.loadedFromPassive = true;
+      tile.hasBasePixels = !!passive.baseBgBytes;
       return true;
     }
 
@@ -4382,6 +4486,7 @@ export class GpuSumiSolver {
     gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     tile.loadedFromPassive = true;
+    tile.hasBasePixels = !!(hasAnyChunkPixels || passive.baseBgBytes);
     return true;
   }
 
@@ -4427,6 +4532,9 @@ export class GpuSumiSolver {
     oldest.cpuDirty = false;
     oldest.dirty = false;
     oldest.loadedFromPassive = false;
+    oldest.hasBasePixels = false;
+    oldest.surfClean = false;
+    oldest.drySurfProbes = 0;
     oldest.wetTicks = 0;
     oldest.dryProbes = 0;
     oldest.genDepth = 0;
@@ -4493,6 +4601,9 @@ export class GpuSumiSolver {
     tile.cpuDirty = false;
     tile.dirty = false;
     tile.loadedFromPassive = false;
+    tile.hasBasePixels = false;
+    tile.surfClean = false;
+    tile.drySurfProbes = 0;
     tile.minX = tr;
     tile.minY = tr;
     tile.maxX = 0;
@@ -4517,7 +4628,7 @@ export class GpuSumiSolver {
     gl.viewport(0, 0, tr, tr);
 
     gl.clearColor(0, 0, 0, 0);
-    for (const target of [tile.surf, tile.surfPig, tile.pore, tile.porePig, tile.dryPig, tile.vel, tile.strokeCov]) {
+    for (const target of [tile.surf, tile.surfPig, tile.pore, tile.porePig, tile.dryPig, tile.vel]) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
@@ -4549,7 +4660,11 @@ export class GpuSumiSolver {
     }
 
     if (passive) {
-      this._hydrateTileFromPassive(engine, tile, passive, layer, hasAnyChunkPixels);
+      if (!this._hydrateTileFromPassive(engine, tile, passive, layer, hasAnyChunkPixels)) {
+        tile.hasBasePixels = false;
+      }
+    } else {
+      tile.hasBasePixels = !!hasAnyChunkPixels;
     }
 
     this.activeTiles.set(key, tile);
@@ -4594,7 +4709,7 @@ export class GpuSumiSolver {
     }
   }
 
-  _assembleWorkBox(engine, workX, workY, boxW, boxH, params = null, preLoadedTiles = null, preStepOverrides = null) {
+  _assembleWorkBox(engine, workX, workY, boxW, boxH, params = null, preLoadedTiles = null, preStepOverrides = null, skipBaseLoad = false) {
     const _sPerf = this._getPerfStats(engine);
     const _tAsm0 = _sPerf ? performance.now() : 0;
     const _prevChild = _sPerf ? (_sPerf.tileEnsureMs + _sPerf.subBakeMs) : 0;
@@ -4627,6 +4742,18 @@ export class GpuSumiSolver {
     }
     if (tiles.length === 0) return tiles;
 
+    let loadBase = !skipBaseLoad;
+    if (loadBase) {
+      loadBase = false;
+      for (let i = 0; i < tiles.length; i++) {
+        const srcT = (preStepOverrides && preStepOverrides.get(tiles[i])) || tiles[i];
+        if (srcT && srcT.hasBasePixels) {
+          loadBase = true;
+          break;
+        }
+      }
+    }
+
     gl.disable(gl.BLEND);
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(0, 0, workTexW, workTexH);
@@ -4640,45 +4767,39 @@ export class GpuSumiSolver {
     this.ppDryPig.idx = 0;
     this.ppVel.idx = 0;
     this.ppPress.idx = 0;
-    this.ppStrokeCov.idx = 0;
     this.ppBaseBg.idx = 0;
 
     gl.clearColor(0, 0, 0, 0);
-    for (const pp of [
+    const clearList = [
       this.ppSurf, this.ppSurfPig, this.ppPore, this.ppPorePig,
-      this.ppDryPig, this.ppVel, this.ppPress, this.ppStrokeCov, this.ppBaseBg
-    ]) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, pp.a.fbo);
+      this.ppDryPig, this.ppVel, this.ppPress
+    ];
+    if (loadBase) clearList.push(this.ppBaseBg);
+    for (let i = 0; i < clearList.length; i++) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, clearList[i].a.fbo);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
-
-    gl.useProgram(this.progRectMap);
-    gl.uniform4f(this.locRectMap.u_dstRect, workX, workY, WORK_RES, WORK_RES);
-    gl.uniform4f(this.locRectMap.u_uvSubRect, 0, 0, 1, 1);
-    gl.uniform1i(this.locRectMap.u_tex, 0);
-    gl.activeTexture(gl.TEXTURE0);
+    if (!loadBase) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppBaseBg.a.fbo);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
 
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
       const srcT = (preStepOverrides && preStepOverrides.get(t)) || t;
-      gl.uniform4f(this.locRectMap.u_srcRect, t.wx, t.wy, TILE_SIZE, TILE_SIZE);
-
       const pairs = [
-        [this.texSub.fbo, t.sub.tex],
-        [this.ppBaseBg.a.fbo, srcT.baseBg.tex],
-        [this.ppSurf.a.fbo, srcT.surf.tex],
-        [this.ppSurfPig.a.fbo, srcT.surfPig.tex],
-        [this.ppPore.a.fbo, srcT.pore.tex],
-        [this.ppPorePig.a.fbo, srcT.porePig.tex],
-        [this.ppDryPig.a.fbo, srcT.dryPig.tex],
-        [this.ppVel.a.fbo, srcT.vel.tex],
-        [this.ppStrokeCov.a.fbo, srcT.strokeCov.tex]
+        [this.ppSurf.a, srcT.surf.tex],
+        [this.ppSurfPig.a, srcT.surfPig.tex],
+        [this.ppPore.a, srcT.pore.tex],
+        [this.ppPorePig.a, srcT.porePig.tex],
+        [this.texSub, t.sub.tex],
+        [this.ppDryPig.a, srcT.dryPig.tex],
+        [this.ppVel.a, srcT.vel.tex]
       ];
-      for (let p = 0; p < pairs.length; p++) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, pairs[p][0]);
-        gl.bindTexture(gl.TEXTURE_2D, pairs[p][1]);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      if (loadBase && srcT.hasBasePixels) {
+        pairs.push([this.ppBaseBg.a, srcT.baseBg.tex]);
       }
+      this._copyRectsMrt(pairs, t.wx, t.wy, TILE_SIZE, TILE_SIZE, workX, workY, WORK_RES, WORK_RES);
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -4710,17 +4831,11 @@ export class GpuSumiSolver {
 
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.gpuRenderer.vao);
-    gl.useProgram(this.progRectMap);
-    gl.uniform4f(this.locRectMap.u_srcRect, workX, workY, WORK_RES, WORK_RES);
-    gl.uniform4f(this.locRectMap.u_uvSubRect, 0, 0, 1, 1);
-    gl.uniform1i(this.locRectMap.u_tex, 0);
-    gl.activeTexture(gl.TEXTURE0);
 
     const srcSurf = this.ppSurf.read().tex;
     const srcSurfPig = this.ppSurfPig.read().tex;
     const srcDryPig = includeDry ? this.ppDryPig.read().tex : null;
     const srcVel = this.ppVel.read().tex;
-    const srcCov = this.ppStrokeCov.read().tex;
 
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
@@ -4742,6 +4857,8 @@ export class GpuSumiSolver {
 
       t.dirty = true;
       t.cpuDirty = true;
+      t.surfClean = false;
+      t.drySurfProbes = 0;
       this._hasCpuDirty = true;
       if (lx0 < t.minX) t.minX = lx0;
       if (ly0 < t.minY) t.minY = ly0;
@@ -4751,21 +4868,14 @@ export class GpuSumiSolver {
       gl.viewport(0, 0, tr, tr);
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(lx0, ly0, texOw, texOh);
-      gl.uniform4f(this.locRectMap.u_dstRect, t.wx, t.wy, TILE_SIZE, TILE_SIZE);
 
       const pairs = [
-        [t.surf.fbo, srcSurf],
-        [t.surfPig.fbo, srcSurfPig],
-        [t.vel.fbo, srcVel],
-        [t.strokeCov.fbo, srcCov]
+        [t.surf, srcSurf],
+        [t.surfPig, srcSurfPig],
+        [t.vel, srcVel]
       ];
-      if (srcDryPig) pairs.push([t.dryPig.fbo, srcDryPig]);
-
-      for (let p = 0; p < pairs.length; p++) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, pairs[p][0]);
-        gl.bindTexture(gl.TEXTURE_2D, pairs[p][1]);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-      }
+      if (srcDryPig) pairs.push([t.dryPig, srcDryPig]);
+      this._copyRectsMrt(pairs, workX, workY, WORK_RES, WORK_RES, t.wx, t.wy, TILE_SIZE, TILE_SIZE);
     }
 
     gl.disable(gl.SCISSOR_TEST);
@@ -4777,7 +4887,7 @@ export class GpuSumiSolver {
     }
   }
 
-  _storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, skipTileWrite = false, ownerSeq = 0) {
+  _storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, skipTileWrite = false, ownerSeq = 0, writeOpts = null) {
     const _sPerf = this._getPerfStats(engine);
     const _tStore0 = _sPerf ? performance.now() : 0;
     const _prevBak = _sPerf ? _sPerf.backupMs : 0;
@@ -4789,6 +4899,8 @@ export class GpuSumiSolver {
     const tw = this.texelWorld;
     const defaultTr = this.tileRes;
     const seq = ownerSeq > 0 ? ownerSeq : this._strokeSeq;
+    const skipBaseWrite = !!(writeOpts && writeOpts.skipBaseWrite);
+    const skipSurfVelWrite = !!(writeOpts && writeOpts.skipSurfVelWrite);
 
     const writeTiles = [];
     for (let i = 0; i < tiles.length; i++) {
@@ -4816,12 +4928,6 @@ export class GpuSumiSolver {
       // Tile textures were not rewritten in composite-only pass; keep existing _blitGen intact so pending PBO syncs complete.
     } else {
       // 1. Copy interior box back into sparse tiles at active tileRes
-      gl.useProgram(this.progRectMap);
-      gl.uniform4f(this.locRectMap.u_srcRect, workX, workY, WORK_RES, WORK_RES);
-      gl.uniform4f(this.locRectMap.u_uvSubRect, 0, 0, 1, 1);
-      gl.uniform1i(this.locRectMap.u_tex, 0);
-      gl.activeTexture(gl.TEXTURE0);
-
       const srcBase = this.ppBaseBg.read().tex;
       const srcSurf = this.ppSurf.read().tex;
       const srcSurfPig = this.ppSurfPig.read().tex;
@@ -4829,7 +4935,6 @@ export class GpuSumiSolver {
       const srcPorePig = this.ppPorePig.read().tex;
       const srcDryPig = this.ppDryPig.read().tex;
       const srcVel = this.ppVel.read().tex;
-      const srcCov = this.ppStrokeCov.read().tex;
 
       for (let i = 0; i < tiles.length; i++) {
         const t = tiles[i];
@@ -4851,6 +4956,7 @@ export class GpuSumiSolver {
 
         t.dirty = true;
         t.cpuDirty = true;
+        if (!skipBaseWrite) t.hasBasePixels = true;
         t._blitGen = ++this._tileWriteGen;
         this._hasCpuDirty = true;
         if (lx0 < t.minX) t.minX = lx0;
@@ -4861,23 +4967,20 @@ export class GpuSumiSolver {
         gl.viewport(0, 0, tr, tr);
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(lx0, ly0, texOw, texOh);
-        gl.uniform4f(this.locRectMap.u_dstRect, t.wx, t.wy, TILE_SIZE, TILE_SIZE);
 
         const pairs = [
-          [t.baseBg.fbo, srcBase],
-          [t.surf.fbo, srcSurf],
-          [t.surfPig.fbo, srcSurfPig],
-          [t.pore.fbo, srcPore],
-          [t.porePig.fbo, srcPorePig],
-          [t.dryPig.fbo, srcDryPig],
-          [t.vel.fbo, srcVel],
-          [t.strokeCov.fbo, srcCov]
+          [t.surfPig, srcSurfPig],
+          [t.pore, srcPore],
+          [t.porePig, srcPorePig],
+          [t.dryPig, srcDryPig]
         ];
-        for (let p = 0; p < pairs.length; p++) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, pairs[p][0]);
-          gl.bindTexture(gl.TEXTURE_2D, pairs[p][1]);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        if (!skipSurfVelWrite) {
+          pairs.push([t.surf, srcSurf], [t.vel, srcVel]);
         }
+        if (!skipBaseWrite) {
+          pairs.push([t.baseBg, srcBase]);
+        }
+        this._copyRectsMrt(pairs, workX, workY, WORK_RES, WORK_RES, t.wx, t.wy, TILE_SIZE, TILE_SIZE);
       }
     }
 
@@ -5107,7 +5210,7 @@ export class GpuSumiSolver {
     if (locs.u_bleedBypass) gl.uniform1f(locs.u_bleedBypass, bleedBypass);
   }
 
-  _runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, dt, forceDry, params, sweepTime = -1) {
+  _runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, dt, forceDry, params, sweepTime = -1, physOpts = null) {
     const _sPerf = this._getPerfStats(engine);
     const _tPhys0 = _sPerf ? performance.now() : 0;
     const gl = this.gl;
@@ -5133,6 +5236,8 @@ export class GpuSumiSolver {
     const layer = this.layer >= 0 ? this.layer : engine.activeLayer;
     const layerSet = engine.layerSettings && engine.layerSettings[layer];
     const alphaLock = (layerSet && layerSet.alphaLock) ? 1 : 0;
+    const runSurfVel = !(physOpts && physOpts.skipSurfAndVel && !forceDry);
+    const runBase = !(physOpts && physOpts.skipBaseStep);
 
     gl.disable(gl.BLEND);
     gl.enable(gl.SCISSOR_TEST);
@@ -5140,188 +5245,194 @@ export class GpuSumiSolver {
     gl.bindVertexArray(this.gpuRenderer.vao);
     gl.viewport(0, 0, wr, wr);
 
-    // 1. Velocity Advection
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppVel.write().fbo);
-    gl.useProgram(this.progVelAdvect);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
-    gl.uniform1i(this.locVelAdv.u_vel, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppSurf.read().tex);
-    gl.uniform1i(this.locVelAdv.u_surf, 1);
-    gl.activeTexture(gl.TEXTURE5);
-    gl.bindTexture(gl.TEXTURE_2D, this.texSub.tex);
-    gl.uniform1i(this.locVelAdv.u_sub, 5);
-    gl.activeTexture(gl.TEXTURE8);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppBaseBg.read().tex);
-    gl.uniform1i(this.locVelAdv.u_baseBg, 8);
-    this._bindSurfaceUniforms(this.locVelAdv, engine, params);
-    gl.uniform2f(this.locVelAdv.u_texel, texel, texel);
-    gl.uniform2f(this.locVelAdv.u_worldTexel, worldTexel, worldTexel);
-    gl.uniform1f(this.locVelAdv.u_texelToWorld, this.texelWorld);
-    gl.uniform1f(this.locVelAdv.u_gradScale, simScale);
-    gl.uniform4f(this.locVelAdv.u_uvClamp, minU, minV, maxU, maxV);
-    gl.uniform1f(this.locVelAdv.u_dt, dt);
-    gl.uniform1f(this.locVelAdv.u_glueVisc, glueVisc);
-    const turbNorm = Math.max(0, Math.min(1, (params?.turbulence ?? 0) / 100));
-    gl.uniform1f(this.locVelAdv.u_turb, Math.pow(turbNorm, 2.25) * 0.20);
-    gl.uniform1f(this.locVelAdv.u_time, sweepTime >= 0 ? sweepTime : ((performance.now() * 0.001) % 1000.0));
-    this._bindSelectionMaskUniforms(this.locVelAdv, engine, workX, workY);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    this.ppVel.swap();
-
-    // Scale Jacobi pressure projection passes dynamically per solver resolution & settling stage
-    const jc = this.jacobiCurve || [6, 4, 2];
-    const jacobiIters = forceDry
-      ? 0
-      : (engine.isDrawing ? jc[0] : (this.simActiveFrames > 280 ? jc[1] : (this.simActiveFrames > 160 ? jc[2] : 0)));
-    if (jacobiIters > 0) {
-      // 2. Divergence
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.texDiv.fbo);
-      gl.useProgram(this.progDiv);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
-      gl.uniform1i(this.locDiv.u_vel, 0);
-      gl.uniform2f(this.locDiv.u_texel, texel, texel);
-      gl.uniform4f(this.locDiv.u_uvClamp, minU, minV, maxU, maxV);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-      // 3. Jacobi Pressure Solve
-      gl.useProgram(this.progPress);
-      gl.uniform2f(this.locPress.u_texel, texel, texel);
-      gl.uniform4f(this.locPress.u_uvClamp, minU, minV, maxU, maxV);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.texDiv.tex);
-      gl.uniform1i(this.locPress.u_div, 1);
-      for (let it = 0; it < jacobiIters; it++) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppPress.write().fbo);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.ppPress.read().tex);
-        gl.uniform1i(this.locPress.u_press, 0);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-        this.ppPress.swap();
-      }
-
-      // 4. Pressure Gradient Projection
+    if (runSurfVel) {
+      // 1. Velocity Advection
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppVel.write().fbo);
-      gl.useProgram(this.progGradSub);
+      gl.useProgram(this.progVelAdvect);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.ppPress.read().tex);
-      gl.uniform1i(this.locGradSub.u_press, 0);
-      gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
-      gl.uniform1i(this.locGradSub.u_vel, 1);
-      gl.uniform2f(this.locGradSub.u_texel, texel, texel);
-      gl.uniform4f(this.locGradSub.u_uvClamp, minU, minV, maxU, maxV);
+      gl.uniform1i(this.locVelAdv.u_vel, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppSurf.read().tex);
+      gl.uniform1i(this.locVelAdv.u_surf, 1);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, this.texSub.tex);
+      gl.uniform1i(this.locVelAdv.u_sub, 5);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppBaseBg.read().tex);
+      gl.uniform1i(this.locVelAdv.u_baseBg, 8);
+      this._bindSurfaceUniforms(this.locVelAdv, engine, params);
+      gl.uniform2f(this.locVelAdv.u_texel, texel, texel);
+      gl.uniform2f(this.locVelAdv.u_worldTexel, worldTexel, worldTexel);
+      gl.uniform1f(this.locVelAdv.u_texelToWorld, this.texelWorld);
+      gl.uniform1f(this.locVelAdv.u_gradScale, simScale);
+      gl.uniform4f(this.locVelAdv.u_uvClamp, minU, minV, maxU, maxV);
+      gl.uniform1f(this.locVelAdv.u_dt, dt);
+      gl.uniform1f(this.locVelAdv.u_glueVisc, glueVisc);
+      const turbNorm = Math.max(0, Math.min(1, (params?.turbulence ?? 0) / 100));
+      gl.uniform1f(this.locVelAdv.u_turb, Math.pow(turbNorm, 2.25) * 0.20);
+      gl.uniform1f(this.locVelAdv.u_time, sweepTime >= 0 ? sweepTime : ((performance.now() * 0.001) % 1000.0));
+      this._bindSelectionMaskUniforms(this.locVelAdv, engine, workX, workY);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       this.ppVel.swap();
+
+      // Scale Jacobi pressure projection passes dynamically per solver resolution & settling stage
+      const jc = this.jacobiCurve || [6, 4, 2];
+      const jacobiIters = forceDry
+        ? 0
+        : (engine.isDrawing ? jc[0] : (this.simActiveFrames > 280 ? jc[1] : (this.simActiveFrames > 160 ? jc[2] : 0)));
+      if (jacobiIters > 0) {
+        // 2. Divergence
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.texDiv.fbo);
+        gl.useProgram(this.progDiv);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
+        gl.uniform1i(this.locDiv.u_vel, 0);
+        gl.uniform2f(this.locDiv.u_texel, texel, texel);
+        gl.uniform4f(this.locDiv.u_uvClamp, minU, minV, maxU, maxV);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        // 3. Jacobi Pressure Solve
+        gl.useProgram(this.progPress);
+        gl.uniform2f(this.locPress.u_texel, texel, texel);
+        gl.uniform4f(this.locPress.u_uvClamp, minU, minV, maxU, maxV);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.texDiv.tex);
+        gl.uniform1i(this.locPress.u_div, 1);
+        for (let it = 0; it < jacobiIters; it++) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppPress.write().fbo);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.ppPress.read().tex);
+          gl.uniform1i(this.locPress.u_press, 0);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          this.ppPress.swap();
+        }
+
+        // 4. Pressure Gradient Projection
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppVel.write().fbo);
+        gl.useProgram(this.progGradSub);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.ppPress.read().tex);
+        gl.uniform1i(this.locGradSub.u_press, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
+        gl.uniform1i(this.locGradSub.u_vel, 1);
+        gl.uniform2f(this.locGradSub.u_texel, texel, texel);
+        gl.uniform4f(this.locGradSub.u_uvClamp, minU, minV, maxU, maxV);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        this.ppVel.swap();
+      }
     }
 
-    // 5a. Advect & Diffuse Wet Parent Layer Underpaint (`ppBaseBg`)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppBaseBg.write().fbo);
-    gl.useProgram(this.progBaseStep);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppBaseBg.read().tex);
-    gl.uniform1i(this.locBaseStep.u_baseBg, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppSurf.read().tex);
-    gl.uniform1i(this.locBaseStep.u_surf, 1);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
-    gl.uniform1i(this.locBaseStep.u_vel, 2);
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppPore.read().tex);
-    gl.uniform1i(this.locBaseStep.u_pore, 3);
-    gl.activeTexture(gl.TEXTURE5);
-    gl.bindTexture(gl.TEXTURE_2D, this.texSub.tex);
-    gl.uniform1i(this.locBaseStep.u_sub, 5);
-    gl.uniform2f(this.locBaseStep.u_texel, texel, texel);
-    gl.uniform2f(this.locBaseStep.u_worldTexel, worldTexel, worldTexel);
-    gl.uniform1f(this.locBaseStep.u_diffScale, simScale);
-    gl.uniform4f(this.locBaseStep.u_uvClamp, minU, minV, maxU, maxV);
-    gl.uniform1f(this.locBaseStep.u_dt, dt);
-    gl.uniform1f(this.locBaseStep.u_glueVisc, glueVisc);
-    gl.uniform1i(this.locBaseStep.u_alphaLock, alphaLock);
-    gl.uniform1f(this.locBaseStep.u_bleedRate, bleedRate);
-    gl.uniform1f(this.locBaseStep.u_bleedResist, bleedResist);
-    gl.uniform1f(this.locBaseStep.u_bleedBypass, bleedBypass);
-    this._bindSelectionMaskUniforms(this.locBaseStep, engine, workX, workY);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    this.ppBaseBg.swap();
+    if (runBase) {
+      // 5a. Advect & Diffuse Wet Parent Layer Underpaint (`ppBaseBg`)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppBaseBg.write().fbo);
+      gl.useProgram(this.progBaseStep);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppBaseBg.read().tex);
+      gl.uniform1i(this.locBaseStep.u_baseBg, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppSurf.read().tex);
+      gl.uniform1i(this.locBaseStep.u_surf, 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
+      gl.uniform1i(this.locBaseStep.u_vel, 2);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppPore.read().tex);
+      gl.uniform1i(this.locBaseStep.u_pore, 3);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, this.texSub.tex);
+      gl.uniform1i(this.locBaseStep.u_sub, 5);
+      gl.uniform2f(this.locBaseStep.u_texel, texel, texel);
+      gl.uniform2f(this.locBaseStep.u_worldTexel, worldTexel, worldTexel);
+      gl.uniform1f(this.locBaseStep.u_diffScale, simScale);
+      gl.uniform4f(this.locBaseStep.u_uvClamp, minU, minV, maxU, maxV);
+      gl.uniform1f(this.locBaseStep.u_dt, dt);
+      gl.uniform1f(this.locBaseStep.u_glueVisc, glueVisc);
+      gl.uniform1i(this.locBaseStep.u_alphaLock, alphaLock);
+      gl.uniform1f(this.locBaseStep.u_bleedRate, bleedRate);
+      gl.uniform1f(this.locBaseStep.u_bleedResist, bleedResist);
+      gl.uniform1f(this.locBaseStep.u_bleedBypass, bleedBypass);
+      this._bindSelectionMaskUniforms(this.locBaseStep, engine, workX, workY);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      this.ppBaseBg.swap();
+    }
 
-    // 5b. Surface Shallow-Water Spread + Pigment Advection (2 MRT)
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.mrtFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.ppSurf.write().tex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.ppSurfPig.write().tex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, null, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, null, 0);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    if (runSurfVel) {
+      // 5b. Surface Shallow-Water Spread + Pigment Advection (2 MRT)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.ppSurf.write().tex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.ppSurfPig.write().tex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, null, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, null, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
 
-    gl.useProgram(this.progSurfStep);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppSurf.read().tex);
-    gl.uniform1i(this.locSurfStep.u_surf, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppSurfPig.read().tex);
-    gl.uniform1i(this.locSurfStep.u_surfPig, 1);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
-    gl.uniform1i(this.locSurfStep.u_vel, 2);
-    gl.uniform2f(this.locSurfStep.u_texel, texel, texel);
-    gl.uniform2f(this.locSurfStep.u_worldTexel, worldTexel, worldTexel);
-    gl.uniform1f(this.locSurfStep.u_diffScale, simScale);
-    gl.uniform4f(this.locSurfStep.u_uvClamp, minU, minV, maxU, maxV);
-    gl.uniform1f(this.locSurfStep.u_dt, dt);
-    gl.uniform1f(this.locSurfStep.u_backrunRim, backrunRim);
-    gl.uniform1f(this.locSurfStep.u_evapRate, evapRate);
-    gl.uniform1f(this.locSurfStep.u_maxWater, maxWaterCap);
-    gl.uniform1f(this.locSurfStep.u_forceDry, fdFlag);
-    gl.uniform1f(this.locSurfStep.u_bleedRate, bleedRate);
-    gl.uniform1f(this.locSurfStep.u_bleedResist, bleedResist);
-    gl.uniform1f(this.locSurfStep.u_bleedBypass, bleedBypass);
-    this._bindSelectionMaskUniforms(this.locSurfStep, engine, workX, workY);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    this.ppSurf.swap();
-    this.ppSurfPig.swap();
+      gl.useProgram(this.progSurfStep);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppSurf.read().tex);
+      gl.uniform1i(this.locSurfStep.u_surf, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppSurfPig.read().tex);
+      gl.uniform1i(this.locSurfStep.u_surfPig, 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
+      gl.uniform1i(this.locSurfStep.u_vel, 2);
+      gl.uniform2f(this.locSurfStep.u_texel, texel, texel);
+      gl.uniform2f(this.locSurfStep.u_worldTexel, worldTexel, worldTexel);
+      gl.uniform1f(this.locSurfStep.u_diffScale, simScale);
+      gl.uniform4f(this.locSurfStep.u_uvClamp, minU, minV, maxU, maxV);
+      gl.uniform1f(this.locSurfStep.u_dt, dt);
+      gl.uniform1f(this.locSurfStep.u_backrunRim, backrunRim);
+      gl.uniform1f(this.locSurfStep.u_evapRate, evapRate);
+      gl.uniform1f(this.locSurfStep.u_maxWater, maxWaterCap);
+      gl.uniform1f(this.locSurfStep.u_forceDry, fdFlag);
+      gl.uniform1f(this.locSurfStep.u_bleedRate, bleedRate);
+      gl.uniform1f(this.locSurfStep.u_bleedResist, bleedResist);
+      gl.uniform1f(this.locSurfStep.u_bleedBypass, bleedBypass);
+      this._bindSelectionMaskUniforms(this.locSurfStep, engine, workX, workY);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      this.ppSurf.swap();
+      this.ppSurfPig.swap();
 
-    // 6. Vertical Seepage: Surface -> Capillary Pores (4 MRT)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.ppSurf.write().tex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.ppSurfPig.write().tex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, this.ppPore.write().tex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, this.ppPorePig.write().tex, 0);
-    gl.drawBuffers([
-      gl.COLOR_ATTACHMENT0,
-      gl.COLOR_ATTACHMENT1,
-      gl.COLOR_ATTACHMENT2,
-      gl.COLOR_ATTACHMENT3
-    ]);
+      // 6. Vertical Seepage: Surface -> Capillary Pores (4 MRT)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.ppSurf.write().tex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.ppSurfPig.write().tex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, this.ppPore.write().tex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, this.ppPorePig.write().tex, 0);
+      gl.drawBuffers([
+        gl.COLOR_ATTACHMENT0,
+        gl.COLOR_ATTACHMENT1,
+        gl.COLOR_ATTACHMENT2,
+        gl.COLOR_ATTACHMENT3
+      ]);
 
-    gl.useProgram(this.progSurfSeep);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppSurf.read().tex);
-    gl.uniform1i(this.locSurfSeep.u_surf, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppSurfPig.read().tex);
-    gl.uniform1i(this.locSurfSeep.u_surfPig, 1);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppPore.read().tex);
-    gl.uniform1i(this.locSurfSeep.u_pore, 2);
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppPorePig.read().tex);
-    gl.uniform1i(this.locSurfSeep.u_porePig, 3);
-    gl.activeTexture(gl.TEXTURE5);
-    gl.bindTexture(gl.TEXTURE_2D, this.texSub.tex);
-    gl.uniform1i(this.locSurfSeep.u_sub, 5);
-    this._bindSurfaceUniforms(this.locSurfSeep, engine, params);
-    gl.uniform1f(this.locSurfSeep.u_maxWater, maxWaterCap);
-    gl.uniform1f(this.locSurfSeep.u_dt, dt);
-    gl.uniform1f(this.locSurfSeep.u_forceDry, fdFlag);
-    this._bindSelectionMaskUniforms(this.locSurfSeep, engine, workX, workY);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    this.ppSurf.swap();
-    this.ppSurfPig.swap();
-    this.ppPore.swap();
-    this.ppPorePig.swap();
+      gl.useProgram(this.progSurfSeep);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppSurf.read().tex);
+      gl.uniform1i(this.locSurfSeep.u_surf, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppSurfPig.read().tex);
+      gl.uniform1i(this.locSurfSeep.u_surfPig, 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppPore.read().tex);
+      gl.uniform1i(this.locSurfSeep.u_pore, 2);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.ppPorePig.read().tex);
+      gl.uniform1i(this.locSurfSeep.u_porePig, 3);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, this.texSub.tex);
+      gl.uniform1i(this.locSurfSeep.u_sub, 5);
+      this._bindSurfaceUniforms(this.locSurfSeep, engine, params);
+      gl.uniform1f(this.locSurfSeep.u_maxWater, maxWaterCap);
+      gl.uniform1f(this.locSurfSeep.u_dt, dt);
+      gl.uniform1f(this.locSurfSeep.u_forceDry, fdFlag);
+      this._bindSelectionMaskUniforms(this.locSurfSeep, engine, workX, workY);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      this.ppSurf.swap();
+      this.ppSurfPig.swap();
+      this.ppPore.swap();
+      this.ppPorePig.swap();
+    }
 
     // 7. Lateral Capillary Percolation + Fixation into Fiber Pigments (4 MRT)
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.ppSurfPig.write().tex, 0);
@@ -5509,7 +5620,6 @@ export class GpuSumiSolver {
 
     this.layer = layer;
     this.projectId = projId;
-    this.strokeId = (this.strokeId % 1024) + 1;
     this.active = true;
     const evap = params?.evaporation ?? 28;
     this.simActiveFrames = evap < 2 ? 320 : 480;
@@ -5595,6 +5705,8 @@ export class GpuSumiSolver {
             t.genDepth = 0;
           }
           t.dryProbes = 0;
+          t.surfClean = false;
+          t.drySurfProbes = 0;
           t.wetTicks = Math.max(t.wetTicks || 0, ticks);
         }
       }
@@ -5632,6 +5744,8 @@ export class GpuSumiSolver {
           }
           t.genDepth = 0;
           t.dryProbes = 0;
+          t.surfClean = false;
+          t.drySurfProbes = 0;
           t.wetTicks = Math.max(t.wetTicks || 0, ticks);
         }
       }
@@ -5639,7 +5753,7 @@ export class GpuSumiSolver {
     this._retireExcessWetTiles();
   }
 
-  _expandWetBounds(engine, minX, minY, maxX, maxY, parentTicks, parentGenDepth = 0, ownerSeq = 0) {
+  _expandWetBounds(engine, minX, minY, maxX, maxY, parentTicks, parentGenDepth = 0, ownerSeq = 0, resetSurf = true) {
     const maxWet = this.maxActiveWet || 145;
     if (this._activeWetCount >= maxWet + 8 && parentGenDepth >= 4) return;
     this.dirtyMinX = Math.min(this.dirtyMinX, minX);
@@ -5678,6 +5792,10 @@ export class GpuSumiSolver {
           t.wMaxY = Math.max(t.wMaxY, ly1);
         }
         t.dryProbes = 0;
+        if (!wasWet || resetSurf) {
+          t.surfClean = false;
+          t.drySurfProbes = 0;
+        }
         if (!wasWet) {
           t._ownerSeq = effectiveSeq;
           t.genDepth = Math.min(8, parentGenDepth + 1);
@@ -5784,13 +5902,13 @@ export class GpuSumiSolver {
       this.ppDryPig.swap();
     }
 
-    // PASS 2: Brush Apply (4 MRT: surf, surfPig, vel, strokeCov)
+    // PASS 2: Brush Apply (3 MRT: surf, surfPig, vel)
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.mrtFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.ppSurf.write().tex, 0);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.ppSurfPig.write().tex, 0);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, this.ppVel.write().tex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, this.ppStrokeCov.write().tex, 0);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3]);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, null, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
 
     gl.useProgram(this.progBrushApply);
     gl.activeTexture(gl.TEXTURE0);
@@ -5805,9 +5923,6 @@ export class GpuSumiSolver {
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
     gl.uniform1i(this.locApply.u_vel, 3);
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.ppStrokeCov.read().tex);
-    gl.uniform1i(this.locApply.u_strokeCov, 4);
     gl.activeTexture(gl.TEXTURE5);
     gl.bindTexture(gl.TEXTURE_2D, this.texSub.tex);
     gl.uniform1i(this.locApply.u_sub, 5);
@@ -5815,7 +5930,6 @@ export class GpuSumiSolver {
     this._bindSurfaceUniforms(this.locApply, engine, params);
     gl.uniform1i(this.locApply.u_mode, modeInt);
     gl.uniform2f(this.locApply.u_brushVel, brushVelWorld.x, brushVelWorld.y);
-    gl.uniform1f(this.locApply.u_pressure, pressure);
     gl.uniform1f(this.locApply.u_inkConcentration, (params?.ink ?? 78) / 100);
     gl.uniform1f(this.locApply.u_inkAffection, inkAffection);
     gl.uniform1f(this.locApply.u_waterCharge, (params?.water ?? 65) / 100);
@@ -5824,19 +5938,16 @@ export class GpuSumiSolver {
     gl.uniform1f(this.locApply.u_glueVisc, (params?.glue ?? 42) / 100);
     gl.uniform3f(this.locApply.u_pigmentK, pigmentK[0], pigmentK[1], pigmentK[2]);
     gl.uniform1i(this.locApply.u_physicalMix, engine.physicalColorMix !== false ? 1 : 0);
-    gl.uniform1f(this.locApply.u_strokeId, this.strokeId);
     this._bindSelectionMaskUniforms(this.locApply, engine, workX, workY);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, null, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, null, 0);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
 
     this.ppSurf.swap();
     this.ppSurfPig.swap();
     this.ppVel.swap();
-    this.ppStrokeCov.swap();
   }
 
   _stampOnlyWorkBox(engine, segments, count, workX, workY, boxW, boxH, modeInt, brushVelWorld, pressure, pigmentK, params) {
@@ -5872,6 +5983,8 @@ export class GpuSumiSolver {
       if (!t) continue;
       if (Math.min(innerX + innerW, t.wx + TILE_SIZE) > Math.max(innerX, t.wx) &&
           Math.min(innerY + innerH, t.wy + TILE_SIZE) > Math.max(innerY, t.wy)) {
+        t.surfClean = false;
+        t.drySurfProbes = 0;
         affectedTiles.push(t);
       }
     }
@@ -5879,12 +5992,18 @@ export class GpuSumiSolver {
 
     this._executeStampPasses(engine, segments, count, workX, workY, workTexW, workTexH, modeInt, brushVelWorld, pressure, pigmentK, params);
 
+    const anyReadBase = tiles.some((t) => t.hasBasePixels);
+
     // PASS 3..7: Physics (optional when paused during stroke) + Optical Composite + Direct Chunk Blit
     if (!skipPhysics) {
-      this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, false, params);
+      this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, false, params, -1, {
+        skipBaseStep: !anyReadBase
+      });
     }
     this._compositeWorkBox(engine, workX, workY, boxW, boxH, params);
-    this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, this._strokeSeq);
+    this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, this._strokeSeq, {
+      skipBaseWrite: !anyReadBase
+    });
   }
 
   _runSynchronizedBoxes(engine, boxes, dt, forceDry, activeParams, apron, options = {}) {
@@ -5963,9 +6082,19 @@ export class GpuSumiSolver {
     try {
       for (let i = 0; i < boxJobs.length; i++) {
         const { b, readTiles, writeTiles } = boxJobs[i];
-        this._assembleWorkBox(engine, b.workX, b.workY, b.boxW, b.boxH, activeParams, readTiles, preStepOverrides);
+        let anyReadBase = false;
+        let allSurfClean = !forceDry;
+        for (let r = 0; r < readTiles.length; r++) {
+          const srcT = (preStepOverrides && preStepOverrides.get(readTiles[r])) || readTiles[r];
+          if (srcT.hasBasePixels) anyReadBase = true;
+          if (!srcT.surfClean) allSurfClean = false;
+        }
+        this._assembleWorkBox(engine, b.workX, b.workY, b.boxW, b.boxH, activeParams, readTiles, preStepOverrides, !anyReadBase);
         if (!skipPhysics) {
-          this._runPhysicsOnWorkBox(engine, b.workX, b.workY, b.boxW, b.boxH, dt, forceDry, activeParams, sweepTime);
+          this._runPhysicsOnWorkBox(engine, b.workX, b.workY, b.boxW, b.boxH, dt, forceDry, activeParams, sweepTime, {
+            skipBaseStep: !anyReadBase,
+            skipSurfAndVel: allSurfClean
+          });
         }
         this._compositeWorkBox(engine, b.workX, b.workY, b.boxW, b.boxH, activeParams);
 
@@ -5982,7 +6111,10 @@ export class GpuSumiSolver {
           }
         }
 
-        this._storeTilesAndBlitChunks(engine, writeTiles, b.workX, b.workY, b.boxW, b.boxH, apron, skipTileWrite, boxOwnerSeq);
+        this._storeTilesAndBlitChunks(engine, writeTiles, b.workX, b.workY, b.boxW, b.boxH, apron, skipTileWrite, boxOwnerSeq, {
+          skipBaseWrite: !anyReadBase,
+          skipSurfVelWrite: allSurfClean
+        });
         if (_sPerf && !skipPhysics) _sPerf.simBoxes++;
         if (shouldProbe) {
           this._probeWorkBoxFrontier(
@@ -6159,10 +6291,17 @@ export class GpuSumiSolver {
   _applyProbeResultBytes(engine, pb, wb, job) {
     const wAt = (cx, cy) => pb[(cy * 3 + cx) * 4];
     let anyEdgeWet = false;
+    let anySurf = false;
     for (let i = 0; i < 36; i += 4) {
-      if (pb[i] > 0 || pb[i + 1] > 0) {
-        anyEdgeWet = true;
-        break;
+      if (pb[i] > 0 || pb[i + 1] > 0) anyEdgeWet = true;
+      if (pb[i + 1] > 0) anySurf = true;
+    }
+    if (wb) {
+      for (let i = 0; i < wb.length; i += 4) {
+        if (wb[i + 1] > 0) {
+          anySurf = true;
+          break;
+        }
       }
     }
 
@@ -6177,12 +6316,16 @@ export class GpuSumiSolver {
       const nMaxX = expE ? (job.innerMaxX + STEP_OUT) : job.innerMaxX;
       const nMinY = expS ? (job.innerMinY - STEP_OUT) : job.innerMinY;
       const nMaxY = expN ? (job.innerMaxY + STEP_OUT) : job.innerMaxY;
-      this._expandWetBounds(engine, nMinX, nMinY, nMaxX, nMaxY, job.parentTicks, job.parentGenDepth, job.ownerSeq || 0);
+      this._expandWetBounds(engine, nMinX, nMinY, nMaxX, nMaxY, job.parentTicks, job.parentGenDepth, job.ownerSeq || 0, anySurf);
       if (job.clusterTiles) {
         for (let i = 0; i < job.clusterTiles.length; i++) {
           const ct = job.clusterTiles[i];
           if (ct && (!job.clusterTileGens || ct._syncGen === job.clusterTileGens[i])) {
             ct.dryProbes = 0;
+            if (anySurf) {
+              ct.drySurfProbes = 0;
+              ct.surfClean = false;
+            }
           }
         }
       }
@@ -6199,21 +6342,22 @@ export class GpuSumiSolver {
           }
         }
       }
-      if (anyWet) {
-        for (let i = 0; i < job.clusterTiles.length; i++) {
-          const ct = job.clusterTiles[i];
-          if (ct && (!job.clusterTileGens || ct._syncGen === job.clusterTileGens[i])) {
-            ct.dryProbes = 0;
-          }
+      for (let i = 0; i < job.clusterTiles.length; i++) {
+        const ct = job.clusterTiles[i];
+        if (!ct || (job.clusterTileGens && ct._syncGen !== job.clusterTileGens[i])) continue;
+        if (anySurf) {
+          ct.drySurfProbes = 0;
+          ct.surfClean = false;
+        } else {
+          ct.drySurfProbes = (ct.drySurfProbes || 0) + 1;
+          if (ct.drySurfProbes >= 2) ct.surfClean = true;
         }
-      } else {
-        for (let i = 0; i < job.clusterTiles.length; i++) {
-          const ct = job.clusterTiles[i];
-          if (ct && (!job.clusterTileGens || ct._syncGen === job.clusterTileGens[i])) {
-            ct.dryProbes = (ct.dryProbes || 0) + 1;
-            if (ct.dryProbes >= 6) {
-              ct.wetTicks = 0;
-            }
+        if (anyWet) {
+          ct.dryProbes = 0;
+        } else {
+          ct.dryProbes = (ct.dryProbes || 0) + 1;
+          if (ct.dryProbes >= 6) {
+            ct.wetTicks = 0;
           }
         }
       }
@@ -6457,9 +6601,17 @@ export class GpuSumiSolver {
       const workY = minY - apron;
       const tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH, activeParams);
       if (tiles.length > 0) {
-        this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, dt, forceDry, activeParams);
+        const anyReadBase = tiles.some((t) => t.hasBasePixels);
+        const allSurfClean = !forceDry && tiles.every((t) => t.surfClean);
+        this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, dt, forceDry, activeParams, -1, {
+          skipBaseStep: !anyReadBase,
+          skipSurfAndVel: allSurfClean
+        });
         this._compositeWorkBox(engine, workX, workY, boxW, boxH, activeParams);
-        this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, clusterOwnerSeq);
+        this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, clusterOwnerSeq, {
+          skipBaseWrite: !anyReadBase,
+          skipSurfVelWrite: allSurfClean
+        });
         if (_sPerf) _sPerf.simBoxes++;
         if (shouldProbe) {
           this._probeWorkBoxFrontier(engine, workX, workY, minX, minY, maxX, maxY, maxTicks, minGen, true, clusterTiles, clusterOwnerSeq);
@@ -6560,11 +6712,16 @@ export class GpuSumiSolver {
       const workY = minY - apron;
       const tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH, activeParams);
       if (tiles.length === 0) continue;
+      const anyReadBase = tiles.some((t) => t.hasBasePixels);
       for (let it = 0; it < 2; it++) {
-        this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, true, activeParams);
+        this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, true, activeParams, -1, {
+          skipBaseStep: !anyReadBase
+        });
       }
       this._compositeWorkBox(engine, workX, workY, boxW, boxH, activeParams);
-      this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, t._ownerSeq || this._strokeSeq);
+      this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, t._ownerSeq || this._strokeSeq, {
+        skipBaseWrite: !anyReadBase
+      });
     }
     const _sPerf = this._getPerfStats(engine);
     if (_sPerf && batch.length > 0) {
@@ -8376,11 +8533,16 @@ export class GpuSumiSolver {
 
           const tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH, activeParams);
           if (tiles.length === 0) continue;
+          const anyReadBase = tiles.some((t) => t.hasBasePixels);
           for (let it = 0; it < 2; it++) {
-            this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, true, activeParams);
+            this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, 0.016, true, activeParams, -1, {
+              skipBaseStep: !anyReadBase
+            });
           }
           this._compositeWorkBox(engine, workX, workY, boxW, boxH, activeParams);
-          this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, -1);
+          this._storeTilesAndBlitChunks(engine, tiles, workX, workY, boxW, boxH, apron, false, -1, {
+            skipBaseWrite: !anyReadBase
+          });
         }
       }
     }
@@ -8520,7 +8682,8 @@ export class GpuSumiSolver {
       gl.viewport(0, 0, tr, tr);
 
       // Mask float fluid/mobile channels -> outside selection becomes 0
-      const floatTargets = [t.surf, t.surfPig, t.pore, t.porePig, t.vel, t.strokeCov];
+      t.hasBasePixels = t.hasBasePixels || hasBefBase;
+      const floatTargets = [t.surf, t.surfPig, t.pore, t.porePig, t.vel];
       for (let c = 0; c < floatTargets.length; c++) {
         const ch = floatTargets[c];
         gl.useProgram(this.progRectMap);
@@ -10936,7 +11099,6 @@ export class GpuSumiSolver {
       clearPP(this.ppDryPig);
       clearPP(this.ppVel);
       clearPP(this.ppPress);
-      clearPP(this.ppStrokeCov);
       clearPP(this.ppBaseBg);
       clearTarget(this.texSub);
       clearTarget(this.texDiv);
@@ -11175,7 +11337,6 @@ export class GpuSumiSolver {
     this.ppDryPig = null;
     this.ppVel = null;
     this.ppPress = null;
-    this.ppStrokeCov = null;
     this.ppBaseBg = null;
     this.texSub = null;
     this.texDiv = null;

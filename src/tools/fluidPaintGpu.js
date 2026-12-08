@@ -931,17 +931,25 @@ export class GpuFluidSolver {
 
   async ensureReadyAsync(opts = {}) {
     if (this.ready) return true;
-    if (!this._initResources()) return false;
-    const ok = await compileSpecsAsync(this.gl, this, this._getProgramSpecs(), {
-      tier: 'core',
-      ...opts
-    });
-    if (!ok || !this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) {
-      return false;
+    if (this._initPromise) return this._initPromise;
+    this._initPromise = (async () => {
+      if (!this._initResources()) return false;
+      const ok = await compileSpecsAsync(this.gl, this, this._getProgramSpecs(), {
+        tier: 'core',
+        ...opts
+      });
+      if (!ok || !this.gl || this.gl.isContextLost() || opts.shouldAbort?.()) {
+        return false;
+      }
+      this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+      this.ready = true;
+      return true;
+    })();
+    try {
+      return await this._initPromise;
+    } finally {
+      if (!this.ready) this._initPromise = null;
     }
-    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
-    this.ready = true;
-    return true;
   }
 
   _restoreDefaultGlState() {

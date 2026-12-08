@@ -347,9 +347,12 @@ void main() {
   effH = clamp((effH - 0.5) * mix(1.44, 1.18, wax) + 0.5, 0.0, 1.0);
 
   if (u_drySubMode == 1) {
-    // Blending Stump (Dry Smudge): organic paper-tooth contact so smudging catches grain rather than painting flat ribbons
-    float toothTex = mix(0.36, 1.0, effH);
-    float stumpContact = clamp(shapeMask * (0.40 + 0.60 * press) * toothTex * selA, 0.0, 1.0);
+    // Blending Stump (Dry Smudge): organic paper-tooth contact + tooth catch / S-GRIP sensitivity
+    float toothNorm = clamp(u_toothThresh, 0.0, 1.0);
+    float smudgeFloor = mix(0.14, 0.56, toothNorm);
+    float toothTex = mix(smudgeFloor, 1.0, effH);
+    float gripMod = 0.58 + 0.42 * toothNorm;
+    float stumpContact = clamp(shapeMask * (0.36 + 0.64 * press) * toothTex * gripMod * selA, 0.0, 1.0);
     if (stumpContact <= 0.002) discard;
     outStamp = vec4(0.0, stumpContact, 0.0, shapeMask * selA);
     return;
@@ -485,6 +488,23 @@ bool isWorldInSel(vec2 wp) {
   return texture(u_selMask, mUv).a >= 0.5;
 }
 
+void dryAccumTap(vec2 wp, float weight, vec2 invWork, inout vec4 accum, inout float totalW) {
+  if (isWorldInSel(wp)) {
+    vec2 uv = clamp((wp - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
+    accum += texture(u_simPrev, uv) * weight;
+    totalW += weight;
+  }
+}
+
+vec4 dryBlendSmudgeToAlpha(vec4 sim, vec3 sCol, float srcA, float outA, float smW, int physicalMix) {
+  vec3 dCol = sim.a > 0.002 ? clamp(sim.rgb / sim.a, 0.0, 1.0) : sCol;
+  float colMix = sim.a > 0.002
+    ? smW * clamp(srcA / max(sim.a * 1.15 + srcA, 0.001), 0.06, 0.80)
+    : 1.0;
+  vec3 mx = mixPaintCol(dCol, sCol, colMix, physicalMix);
+  return vec4(clamp(mx, 0.0, 1.0) * outA, outA);
+}
+
 void main() {
   vec4 sim = texture(u_simPrev, v_uv);
   vec4 st = texture(u_stamp, v_uv); // r=solidDeposit, g=contact, b=dustDeposit, a=shapeMask
@@ -525,6 +545,32 @@ void main() {
     return;
   }
 
+  float effSmudge = clamp(u_smudgeAmt, 0.0, 1.0);
+  bool doSmudge = (effSmudge > 0.004 && (velLen > 0.01 || u_drySubMode == 1) && (st.g > 0.008 || st.b > 0.008 || st.r > 0.008));
+  bool doKnock = (u_drySubMode == 0 && u_knockAway > 0.002 && sim.a > 0.002 && u_alphaLock == 0);
+
+  float softSlider = clamp(u_pigmentLoad, 0.0, 1.0);
+  float softVal = 0.50 + 1.50 * softSlider;
+  float solidSoft = clamp(0.26 + 0.74 * pow(softVal, 0.78), 0.55, 1.75);
+  float dustSoft = clamp(0.24 + 0.76 * softVal, 0.55, 1.75);
+  float solidAmt = st.r * solidSoft;
+  float dustAmt = st.b * dustSoft * 0.86;
+  float totalDep = (u_drySubMode == 0)
+    ? clamp(max(solidAmt, solidAmt + dustAmt * (1.0 - min(1.0, solidAmt))), 0.0, 1.0)
+    : 0.0;
+
+  if (!doSmudge && u_drySubMode == 1) {
+    sim = clamp(sim, 0.0, 1.0);
+    sim.rgb = min(sim.rgb, vec3(sim.a));
+    outSim = sim;
+    return;
+  }
+
+  if (!doSmudge && !doKnock && totalDep <= 0.002) {
+    outSim = sim;
+    return;
+  }
+
   float paperH = sampleDryPaperHeight(
     worldPos, v_uv,
     u_surfaceMap, u_poreMap, u_orig,
@@ -532,11 +578,8 @@ void main() {
     u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix, u_coarseness
   );
 
-  // 1. Continuous Longitudinal Velocity-Aligned Dry Smudge + Mass-Respecting Carry Reservoir:
-  //    In Dry Smudge (u_drySubMode == 1), u_smudgeAmt directly controls how much pigment is
-  //    picked up & moved. Carried pigment smears onto paper tooth and runs out as it spends itself.
-  float effSmudge = clamp(u_smudgeAmt, 0.0, 1.0);
-  if (effSmudge > 0.004 && (velLen > 0.01 || u_drySubMode == 1) && (st.g > 0.008 || st.b > 0.008 || st.r > 0.008)) {
+  // 1. Continuous Longitudinal Velocity-Aligned Dry Smudge + Mass-Respecting Carry Reservoir
+  if (doSmudge) {
     vec2 invWork = 1.0 / u_workSize;
     vec4 tapAccum = vec4(0.0);
     float tapW = 0.0;
@@ -547,65 +590,19 @@ void main() {
       float reach = clamp(3.0 + min(velLen, 26.0) * 0.68, 3.0, 20.0) * (0.42 + 0.85 * effSmudge);
       float fanW = reach * (0.14 + 0.14 * effSmudge);
 
-      vec2 p1 = worldPos - dir * (reach * 0.18);
-      if (isWorldInSel(p1)) {
-        vec2 uv1 = clamp((p1 - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-        tapAccum += texture(u_simPrev, uv1) * 0.28;
-        tapW += 0.28;
-      }
-      vec2 p2 = worldPos - dir * (reach * 0.38);
-      if (isWorldInSel(p2)) {
-        vec2 uv2 = clamp((p2 - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-        tapAccum += texture(u_simPrev, uv2) * 0.22;
-        tapW += 0.22;
-      }
-      vec2 p3 = worldPos - dir * (reach * 0.62);
-      if (isWorldInSel(p3)) {
-        vec2 uv3 = clamp((p3 - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-        tapAccum += texture(u_simPrev, uv3) * 0.14;
-        tapW += 0.14;
-      }
-      vec2 p4 = worldPos - dir * (reach * 0.88);
-      if (isWorldInSel(p4)) {
-        vec2 uv4 = clamp((p4 - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-        tapAccum += texture(u_simPrev, uv4) * 0.09;
-        tapW += 0.09;
-      }
-      vec2 p5 = worldPos - dir * reach;
-      if (isWorldInSel(p5)) {
-        vec2 uv5 = clamp((p5 - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-        tapAccum += texture(u_simPrev, uv5) * 0.05;
-        tapW += 0.05;
-      }
-      vec2 p6 = worldPos - dir * (reach * 0.44) + perp * fanW;
-      if (isWorldInSel(p6)) {
-        vec2 uv6 = clamp((p6 - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-        tapAccum += texture(u_simPrev, uv6) * 0.11;
-        tapW += 0.11;
-      }
-      vec2 p7 = worldPos - dir * (reach * 0.44) - perp * fanW;
-      if (isWorldInSel(p7)) {
-        vec2 uv7 = clamp((p7 - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-        tapAccum += texture(u_simPrev, uv7) * 0.11;
-        tapW += 0.11;
-      }
+      dryAccumTap(worldPos - dir * (reach * 0.18), 0.28, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos - dir * (reach * 0.38), 0.22, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos - dir * (reach * 0.62), 0.14, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos - dir * (reach * 0.88), 0.09, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos - dir * reach, 0.05, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos - dir * (reach * 0.44) + perp * fanW, 0.11, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos - dir * (reach * 0.44) - perp * fanW, 0.11, invWork, tapAccum, tapW);
     } else {
-      // Gentle local blending stump tap when dabbed without drag velocity
       float radTap = 1.8 + effSmudge * 1.4;
-      vec2 offsets[4] = vec2[4](
-        vec2(radTap, 0.0),
-        vec2(-radTap, 0.0),
-        vec2(0.0, radTap),
-        vec2(0.0, -radTap)
-      );
-      for (int k = 0; k < 4; k++) {
-        vec2 pk = worldPos + offsets[k];
-        if (isWorldInSel(pk)) {
-          vec2 uvk = clamp((pk - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-          tapAccum += texture(u_simPrev, uvk) * 0.25;
-          tapW += 0.25;
-        }
-      }
+      dryAccumTap(worldPos + vec2(radTap, 0.0), 0.25, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos - vec2(radTap, 0.0), 0.25, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos + vec2(0.0, radTap), 0.25, invWork, tapAccum, tapW);
+      dryAccumTap(worldPos - vec2(0.0, radTap), 0.25, invWork, tapAccum, tapW);
     }
 
     vec4 smeared = tapW > 0.01 ? (tapAccum / tapW) : vec4(0.0);
@@ -646,25 +643,14 @@ void main() {
     float pressScale = mix(0.68, 1.0, clamp(u_stepPress, 0.05, 1.0));
 
     if (u_drySubMode == 1) {
-      // Symmetric local neighborhood average: softens sharp pigment peaks into adjacent empty pores
-      // while keeping dense solid regions at full conserved value (impossible to smudge a hole).
       float localR = mix(1.8, 5.2, effSmudge);
       vec4 localSum = sim * 0.36;
       float localW = 0.36;
-      vec2 lOff[4] = vec2[4](
-        vec2(localR, 0.0),
-        vec2(-localR, 0.0),
-        vec2(0.0, localR),
-        vec2(0.0, -localR)
-      );
-      for (int lk = 0; lk < 4; lk++) {
-        vec2 lp = worldPos + lOff[lk];
-        if (isWorldInSel(lp)) {
-          vec2 luv = clamp((lp - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
-          localSum += texture(u_simPrev, luv) * 0.16;
-          localW += 0.16;
-        }
-      }
+      dryAccumTap(worldPos + vec2(localR, 0.0), 0.16, invWork, localSum, localW);
+      dryAccumTap(worldPos - vec2(localR, 0.0), 0.16, invWork, localSum, localW);
+      dryAccumTap(worldPos + vec2(0.0, localR), 0.16, invWork, localSum, localW);
+      dryAccumTap(worldPos - vec2(0.0, localR), 0.16, invWork, localSum, localW);
+
       vec4 localAvg = localSum / max(localW, 0.001);
       vec4 effSrc = (dragSrc.a > 0.006) ? dragSrc : localAvg;
       float srcAvail = smoothstep(0.006, 0.10, max(dragSrc.a, localAvg.a));
@@ -673,10 +659,7 @@ void main() {
         vec3 sCol = clamp(effSrc.rgb / max(effSrc.a, 0.004), 0.0, 1.0);
         if (u_alphaLock == 1) {
           if (sim.a > 0.002) {
-            vec3 dCol = clamp(sim.rgb / sim.a, 0.0, 1.0);
-            float colMix = smW * clamp(effSrc.a / max(sim.a * 1.15 + effSrc.a, 0.001), 0.06, 0.80);
-            vec3 mx = mixPaintCol(dCol, sCol, colMix, u_physicalMix);
-            sim = vec4(clamp(mx, 0.0, 1.0) * sim.a, sim.a);
+            sim = dryBlendSmudgeToAlpha(sim, sCol, effSrc.a, sim.a, smW, u_physicalMix);
           }
         } else {
           float targetDragA = dragSrc.a * pressScale;
@@ -690,12 +673,7 @@ void main() {
               ? mix(sim.a, eqA, clamp(smW * 0.50, 0.0, 0.52))
               : sim.a;
           }
-          vec3 dCol = sim.a > 0.002 ? clamp(sim.rgb / sim.a, 0.0, 1.0) : sCol;
-          float colMix = sim.a > 0.002
-            ? smW * clamp(effSrc.a / max(sim.a * 1.15 + effSrc.a, 0.001), 0.06, 0.80)
-            : 1.0;
-          vec3 mx = mixPaintCol(dCol, sCol, colMix, u_physicalMix);
-          sim = vec4(clamp(mx, 0.0, 1.0) * outA, outA);
+          sim = dryBlendSmudgeToAlpha(sim, sCol, effSrc.a, outA, smW, u_physicalMix);
         }
       }
     } else {
@@ -705,19 +683,11 @@ void main() {
         vec3 sCol = clamp(dragSrc.rgb / max(dragSrc.a, 0.004), 0.0, 1.0);
         if (u_alphaLock == 1) {
           if (sim.a > 0.002) {
-            vec3 dCol = clamp(sim.rgb / sim.a, 0.0, 1.0);
-            float colMix = smW * clamp(dragSrc.a / max(sim.a * 1.15 + dragSrc.a, 0.001), 0.06, 0.80);
-            vec3 mx = mixPaintCol(dCol, sCol, colMix, u_physicalMix);
-            sim = vec4(clamp(mx, 0.0, 1.0) * sim.a, sim.a);
+            sim = dryBlendSmudgeToAlpha(sim, sCol, dragSrc.a, sim.a, smW, u_physicalMix);
           }
         } else {
           float outA = max(sim.a, mix(sim.a, dragSrc.a, smW * 0.92));
-          vec3 dCol = sim.a > 0.002 ? clamp(sim.rgb / sim.a, 0.0, 1.0) : sCol;
-          float colMix = sim.a > 0.002
-            ? smW * clamp(dragSrc.a / max(sim.a * 1.15 + dragSrc.a, 0.001), 0.06, 0.80)
-            : 1.0;
-          vec3 mx = mixPaintCol(dCol, sCol, colMix, u_physicalMix);
-          sim = vec4(clamp(mx, 0.0, 1.0) * outA, outA);
+          sim = dryBlendSmudgeToAlpha(sim, sCol, dragSrc.a, outA, smW, u_physicalMix);
         }
       }
     }
@@ -730,13 +700,9 @@ void main() {
     return;
   }
 
-  // 2. Velocity & Pressure Physical Layer Displacement (Knock-Away):
-  //    Instead of erasing sim.a down toward white paper (which creates whitening streaks!),
-  //    knock-away physically displaces/weakens underlying contrasting pigment's hold so the new
-  //    opaque fragments replace it cleanly. When no new deposit lands on high outer ridges, only
-  //    a subtle fraction of loose contrasting dust lifts.
+  // 2. Velocity & Pressure Physical Layer Displacement (Knock-Away)
   float knockDisplace = 0.0;
-  if (u_knockAway > 0.002 && sim.a > 0.002 && u_alphaLock == 0) {
+  if (doKnock) {
     vec3 dstStraight = clamp(sim.rgb / sim.a, 0.0, 1.0);
     float colDiff = length(dstStraight - u_color);
     float diffGate = smoothstep(0.14, 0.72, colDiff);
@@ -749,21 +715,10 @@ void main() {
     );
   }
 
-  // 3. Opaque Micro-Fragment Sub-Pixel Masking & Physical Layer Displacement (No Kubelka-Munk):
-  //    Doubled Softness: 8H (0%) = previous HB (0.50), 8B (100%) = rich deep 16B (2.00) darkness.
-  //    Never adds a flat grey wash into uncaught paper valleys; valleys only get pigment via actual smudge.
-  float softSlider = clamp(u_pigmentLoad, 0.0, 1.0);
-  float softVal = 0.50 + 1.50 * softSlider;
-  float solidSoft = clamp(0.26 + 0.74 * pow(softVal, 0.78), 0.55, 1.75);
-  float dustSoft = clamp(0.24 + 0.76 * softVal, 0.55, 1.75);
-  float solidAmt = st.r * solidSoft;
-  float dustAmt = st.b * dustSoft * 0.86;
-  float totalDep = clamp(max(solidAmt, solidAmt + dustAmt * (1.0 - min(1.0, solidAmt))), 0.0, 1.0);
-
+  // 3. Opaque Micro-Fragment Sub-Pixel Masking & Physical Layer Displacement
   if (totalDep > 0.002) {
     float microOcc = mix(0.86, 1.02, paperH);
     vec3 pigCol = clamp(u_color * mix(microOcc, 1.0, u_waxiness * 0.65), 0.0, 1.0);
-    float colorLum = dot(u_color, vec3(0.299, 0.587, 0.114));
 
     if (u_waxiness > 0.12) {
       float pLum = dot(pigCol, vec3(0.299, 0.587, 0.114));
@@ -780,7 +735,7 @@ void main() {
     float displaceBoost = clamp(st.g * (0.55 + 0.45 * velFactor) + knockDisplace * 0.55, 0.25, 1.0);
     float outA = clamp(sim.a + fragCov * (1.0 - sim.a), 0.0, 1.0);
 
-    // Physical layer displacement: new opaque fragments + knock-away displace underlying color directly
+    // Physical layer displacement: new opaque fragments + knock-away replace underlying color directly
     float replaceW = sim.a > 0.002
       ? clamp((fragCov / max(outA, 0.001)) * mix(0.92, 1.55, displaceBoost), 0.0, 1.0)
       : 1.0;
@@ -788,11 +743,6 @@ void main() {
     vec3 placedCol = (u_physicalMix == 1 && sim.a > 0.002 && u_waxiness > 0.35)
       ? mixPaintCol(baseStraight, pigCol, replaceW, 1)
       : mix(baseStraight, pigCol, replaceW);
-
-    // Dry dark charcoal/graphite on top of existing dark strokes never artificially lightens them
-    if (sim.a > 0.002 && u_waxiness < 0.45 && colorLum < 0.45) {
-      placedCol = min(placedCol, mix(baseStraight, min(baseStraight, pigCol), replaceW));
-    }
 
     if (u_alphaLock == 1) {
       if (sim.a > 0.002) {
@@ -1020,12 +970,15 @@ export class GpuDryBrushSolver {
     this.activeTiles = new Map();
     this.tilePool = [];
     this.touchedChunks = new Map();
-    this.prevEndSegs = [];
+    this.prevEndCapData = new Float32Array(64 * FLOATS_PER_SEG);
+    this.prevEndCapCount = 0;
 
     this.curSimIdx = 0;
     this.curStumpIdx = 0;
     this.instanceCap = INITIAL_SEG_CAP;
-    this.instanceData = new Float32Array(this.instanceCap * FLOATS_PER_SEG);
+    this._activeSegData = new Float32Array(INITIAL_SEG_CAP * FLOATS_PER_SEG);
+    this._subSegData = new Float32Array(INITIAL_SEG_CAP * FLOATS_PER_SEG);
+    this._prewarmSeg = new Float32Array(FLOATS_PER_SEG);
 
     if (!opts.deferCompile) {
       this.ensureReadySync();
@@ -1208,7 +1161,7 @@ export class GpuDryBrushSolver {
 
     this.stampInstVbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.instanceData.byteLength, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, this.instanceCap * FLOATS_PER_SEG * 4, gl.DYNAMIC_DRAW);
 
     const stride = FLOATS_PER_SEG * 4;
     gl.enableVertexAttribArray(1);
@@ -1285,10 +1238,9 @@ export class GpuDryBrushSolver {
     let nextCap = this.instanceCap;
     while (nextCap < count) nextCap *= 2;
     this.instanceCap = nextCap;
-    this.instanceData = new Float32Array(nextCap * FLOATS_PER_SEG);
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.instanceData.byteLength, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, nextCap * FLOATS_PER_SEG * 4, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
@@ -1351,7 +1303,7 @@ export class GpuDryBrushSolver {
     this.activeTiles.clear();
   }
 
-  _bindSurfaceUniforms(locs, engine, params, surfaceUnit = 5, poreUnit = 6) {
+  _resolveSurfaceState(engine) {
     const gl = this.gl;
     const surfMgr = engine ? engine.surfaceManager : null;
     const sp = surfMgr ? surfMgr.getSumiPhysicsParams() : null;
@@ -1359,20 +1311,34 @@ export class GpuDryBrushSolver {
     let mapTex = null;
     let poreTex = null;
     if (hasSurface) {
-      gl.activeTexture(gl.TEXTURE0 + surfaceUnit);
       const texes = surfMgr.ensureGpuTextures(gl);
       mapTex = texes.mapTex;
       poreTex = texes.poreTex;
     }
-    const dummyArr = getDummySurfaceArrayTex(gl);
+    return {
+      sp,
+      hasSurface,
+      mapTex,
+      poreTex,
+      dummyArr: getDummySurfaceArrayTex(gl)
+    };
+  }
+
+  _bindSurfaceUniforms(locs, surfState, params, surfaceUnit = 5, poreUnit = 6, bindTextures = true) {
+    const gl = this.gl;
+    const { sp, hasSurface, mapTex, poreTex, dummyArr } = surfState;
     if (locs.u_surfaceMap) {
-      gl.activeTexture(gl.TEXTURE0 + surfaceUnit);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, mapTex || dummyArr);
+      if (bindTextures) {
+        gl.activeTexture(gl.TEXTURE0 + surfaceUnit);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, mapTex || dummyArr);
+      }
       gl.uniform1i(locs.u_surfaceMap, surfaceUnit);
     }
     if (locs.u_poreMap) {
-      gl.activeTexture(gl.TEXTURE0 + poreUnit);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, poreTex || mapTex || dummyArr);
+      if (bindTextures) {
+        gl.activeTexture(gl.TEXTURE0 + poreUnit);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, poreTex || mapTex || dummyArr);
+      }
       gl.uniform1i(locs.u_poreMap, poreUnit);
     }
     if (locs.u_hasSurface) gl.uniform1i(locs.u_hasSurface, (hasSurface && mapTex) ? 1 : 0);
@@ -1661,7 +1627,7 @@ export class GpuDryBrushSolver {
     this._restoreDefaultGlState();
   }
 
-  _runBatch(engine, segs, minX, minY, maxX, maxY, brushVel, colorHex, params) {
+  _runBatch(engine, segData, count, minX, minY, maxX, maxY, brushVel, colorHex, params, surfState = null) {
     const workX = Math.floor(minX) - 6;
     const workY = Math.floor(minY) - 6;
     const boxW = Math.min(WORK_SIZE, Math.max(8, Math.ceil(maxX) + 6 - workX));
@@ -1675,35 +1641,20 @@ export class GpuDryBrushSolver {
     const tiles = this._assembleWorkBox(engine, workX, workY, boxW, boxH);
     if (!tiles) return;
 
-    const count = segs.length;
     this._ensureInstanceCapacity(count);
-    const data = this.instanceData;
-    for (let i = 0; i < count; i++) {
-      const s = segs[i];
-      const base = i * FLOATS_PER_SEG;
-      data[base] = s.x0;
-      data[base + 1] = s.y0;
-      data[base + 2] = s.x1;
-      data[base + 3] = s.y1;
-      data[base + 4] = s.halfW;
-      data[base + 5] = s.halfH;
-      data[base + 6] = s.angleRad;
-      data[base + 7] = s.wearFlat;
-      data[base + 8] = s.pressure;
-      data[base + 9] = s.gain;
-      data[base + 10] = s.shapeMode;
-      data[base + 11] = s.seed;
-    }
 
     const gl = this.gl;
     const layerSet = engine.layerSettings ? engine.layerSettings[engine.activeLayer] : null;
     const alphaLock = (layerSet && layerSet.alphaLock) ? 1 : 0;
     const physicalMix = (engine.physicalColorMix !== false) ? 1 : 0;
     const rgb = parseRgb01(colorHex || engine.brush?.color || '#1c1c1c');
+    const resolvedSurf = surfState || this._resolveSurfaceState(engine);
 
     const waxiness = Math.max(0, Math.min(1, (params?.waxiness ?? 6) / 100));
     const rawTooth = Math.max(0, Math.min(1, (params?.toothThreshold ?? 14) / 100));
-    const toothThresh = 0.50 + 0.50 * rawTooth;
+    const toothThresh = Number.isFinite(params?.effToothThresh)
+      ? Math.max(0.0, Math.min(1.0, params.effToothThresh))
+      : (0.50 + 0.50 * rawTooth);
     const knockAway = Math.max(0, Math.min(1, (params?.knockAway ?? 32) / 100));
     const subModeInt = params?.subTool === 'smudge' ? 1 : (params?.subTool === 'eraser' ? 2 : 0);
     const smudgeSliderVal = subModeInt === 1 ? (params?.drySmudgeToolAmount ?? 65) : (params?.drySmudge ?? 38);
@@ -1733,7 +1684,7 @@ export class GpuDryBrushSolver {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.workOrig.tex);
       gl.uniform1i(this.stampLocs.u_orig, 0);
-      this._bindSurfaceUniforms(this.stampLocs, engine, params, 5, 6);
+      this._bindSurfaceUniforms(this.stampLocs, resolvedSurf, params, 5, 6, true);
 
       gl.activeTexture(gl.TEXTURE1);
       if (selInfo.mode === 'mask' && selInfo.tex) {
@@ -1750,7 +1701,7 @@ export class GpuDryBrushSolver {
 
       gl.bindVertexArray(this.stampVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, count * FLOATS_PER_SEG));
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, segData.subarray(0, count * FLOATS_PER_SEG));
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
       gl.enable(gl.BLEND);
@@ -1760,19 +1711,24 @@ export class GpuDryBrushSolver {
 
       // 1b. Optional Join-Cap Overlap Stamp into workJoinCap (same progStamp + gl.MAX)
       let hasJoinCap = 0;
-      const jcSegs = this.prevEndSegs;
-      if (jcSegs && jcSegs.length > 0) {
+      const jcCount = this.prevEndCapCount;
+      if (jcCount > 0) {
+        const jcData = this.prevEndCapData;
         let jcIntersects = false;
         const jMaxX = workX + boxW;
         const jMaxY = workY + boxH;
-        for (let i = 0; i < jcSegs.length; i++) {
-          const js = jcSegs[i];
-          const jPad = Math.max(js.halfW * (1 + js.wearFlat * 0.7), js.halfH) * 1.6 + 6;
+        for (let i = 0; i < jcCount; i++) {
+          const jb = i * FLOATS_PER_SEG;
+          const jx0 = jcData[jb];
+          const jy0 = jcData[jb + 1];
+          const jx1 = jcData[jb + 2];
+          const jy1 = jcData[jb + 3];
+          const jPad = Math.max(jcData[jb + 4] * (1 + jcData[jb + 7] * 0.7), jcData[jb + 5]) * 1.6 + 6;
           if (
-            Math.max(js.x0, js.x1) + jPad >= workX &&
-            Math.min(js.x0, js.x1) - jPad <= jMaxX &&
-            Math.max(js.y0, js.y1) + jPad >= workY &&
-            Math.min(js.y0, js.y1) - jPad <= jMaxY
+            Math.max(jx0, jx1) + jPad >= workX &&
+            Math.min(jx0, jx1) - jPad <= jMaxX &&
+            Math.max(jy0, jy1) + jPad >= workY &&
+            Math.min(jy0, jy1) - jPad <= jMaxY
           ) {
             jcIntersects = true;
             break;
@@ -1780,25 +1736,7 @@ export class GpuDryBrushSolver {
         }
         if (jcIntersects) {
           hasJoinCap = 1;
-          const jcCount = jcSegs.length;
           this._ensureInstanceCapacity(jcCount);
-          const jcData = this.instanceData;
-          for (let i = 0; i < jcCount; i++) {
-            const s = jcSegs[i];
-            const base = i * FLOATS_PER_SEG;
-            jcData[base] = s.x0;
-            jcData[base + 1] = s.y0;
-            jcData[base + 2] = s.x1;
-            jcData[base + 3] = s.y1;
-            jcData[base + 4] = s.halfW;
-            jcData[base + 5] = s.halfH;
-            jcData[base + 6] = s.angleRad;
-            jcData[base + 7] = s.wearFlat;
-            jcData[base + 8] = s.pressure;
-            jcData[base + 9] = s.gain;
-            jcData[base + 10] = s.shapeMode;
-            jcData[base + 11] = s.seed;
-          }
           gl.disable(gl.BLEND);
           gl.bindFramebuffer(gl.FRAMEBUFFER, this.workJoinCap.fbo);
           gl.clearColor(0, 0, 0, 0);
@@ -1816,7 +1754,7 @@ export class GpuDryBrushSolver {
       gl.disable(gl.BLEND);
       gl.blendEquation(gl.FUNC_ADD);
 
-      // 2. Apply Pass: Join-Cap Subtract + Smudge + Contrast Knock-Away + Kubelka-Munk Layering
+      // 2. Apply Pass: Join-Cap Subtract + Smudge + Contrast Knock-Away + Layering
       gl.bindVertexArray(this.gpuRenderer.vao);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this._dstSim().fbo);
       gl.useProgram(this.progApply);
@@ -1836,7 +1774,8 @@ export class GpuDryBrushSolver {
       gl.uniform1i(this.applyLocs.u_joinCap, 4);
       gl.uniform1i(this.applyLocs.u_hasJoinCap, hasJoinCap);
 
-      this._bindSurfaceUniforms(this.applyLocs, engine, params, 5, 6);
+      // TEXTURE5 & TEXTURE6 already bound from stamp pass
+      this._bindSurfaceUniforms(this.applyLocs, resolvedSurf, params, 5, 6, false);
 
       gl.activeTexture(gl.TEXTURE3);
       if (selInfo.mode === 'mask' && selInfo.tex) {
@@ -1967,6 +1906,7 @@ export class GpuDryBrushSolver {
       this._commitCanvas.width = TILE_SIZE;
       this._commitCanvas.height = TILE_SIZE;
       this._commitCtx = this._commitCanvas.getContext('2d');
+      this._commitImageData = this._commitCtx.createImageData(TILE_SIZE, TILE_SIZE);
       this._readBuf = new Uint8Array(TILE_SIZE * TILE_SIZE * 4);
     }
   }
@@ -2008,7 +1948,8 @@ export class GpuDryBrushSolver {
       gl.uniform1i(this.rectLocs.u_tex, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (stepIdx === 1) {
-      this.instanceData.set([2, 2, 4, 4, 3, 3, 0, 0.2, 0.8, 0.9, 0, 0.5]);
+      this._prewarmSeg.set([2, 2, 4, 4, 3, 3, 0, 0.2, 0.8, 0.9, 0, 0.5]);
+      const surfState = this._resolveSurfaceState(null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.workStamp.fbo);
       gl.useProgram(this.progStamp);
       gl.uniform4f(this.stampLocs.u_dstRect, 0, 0, WORK_SIZE, WORK_SIZE);
@@ -2021,7 +1962,7 @@ export class GpuDryBrushSolver {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.workOrig.tex);
       gl.uniform1i(this.stampLocs.u_orig, 0);
-      this._bindSurfaceUniforms(this.stampLocs, null, null, 5, 6);
+      this._bindSurfaceUniforms(this.stampLocs, surfState, null, 5, 6, true);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
       gl.uniform1i(this.stampLocs.u_selMask, 1);
@@ -2030,10 +1971,11 @@ export class GpuDryBrushSolver {
 
       gl.bindVertexArray(this.stampVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.stampInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instanceData.subarray(0, FLOATS_PER_SEG));
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this._prewarmSeg);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
     } else if (stepIdx === 2) {
+      const surfState = this._resolveSurfaceState(null);
       gl.bindVertexArray(this.gpuRenderer.vao);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.workSimB.fbo);
       gl.useProgram(this.progApply);
@@ -2050,7 +1992,7 @@ export class GpuDryBrushSolver {
       gl.bindTexture(gl.TEXTURE_2D, this.workJoinCap.tex);
       gl.uniform1i(this.applyLocs.u_joinCap, 4);
       gl.uniform1i(this.applyLocs.u_hasJoinCap, 0);
-      this._bindSurfaceUniforms(this.applyLocs, null, null, 5, 6);
+      this._bindSurfaceUniforms(this.applyLocs, surfState, null, 5, 6, true);
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
       gl.uniform1i(this.applyLocs.u_selMask, 3);
@@ -2182,7 +2124,7 @@ export class GpuDryBrushSolver {
     if (!this.ready || !this.gl || this.gl.isContextLost()) return false;
     this._releaseAllTiles();
     this.touchedChunks.clear();
-    this.prevEndSegs = [];
+    this.prevEndCapCount = 0;
     this.curSimIdx = 0;
     this.curStumpIdx = 0;
     const gl = this.gl;
@@ -2204,25 +2146,47 @@ export class GpuDryBrushSolver {
     return true;
   }
 
-  stepSegments(engine, segments, brushVel, colorHex, params, endCaps = null) {
-    if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !segments || segments.length === 0) return;
+  _savePrevEndCaps(endCapData, endCapCount) {
+    if (!endCapData || endCapCount <= 0) {
+      this.prevEndCapCount = 0;
+      return;
+    }
+    const needed = endCapCount * FLOATS_PER_SEG;
+    if (needed > this.prevEndCapData.length) {
+      this.prevEndCapData = new Float32Array(needed);
+    }
+    this.prevEndCapData.set(endCapData.subarray(0, needed));
+    this.prevEndCapCount = endCapCount;
+  }
+
+  stepSegments(engine, segData, segCount, brushVel, colorHex, params, endCapData = null, endCapCount = 0) {
+    if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !segData || segCount <= 0) return;
 
     const selBounds = hasActivePaintMask(engine) ? getActivePaintMaskBounds(engine) : null;
     if (selBounds && selBounds.empty) return;
 
     const staticHalfW = engine.isStatic ? engine.staticWidth * 0.5 : 0;
     const staticHalfH = engine.isStatic ? engine.staticHeight * 0.5 : 0;
+    const needCull = !!(selBounds || engine.isStatic);
+
+    if (needCull && segCount * FLOATS_PER_SEG > this._activeSegData.length) {
+      this._activeSegData = new Float32Array(segCount * FLOATS_PER_SEG);
+    }
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    const activeSegs = (selBounds || engine.isStatic) ? [] : segments;
+    let activeCount = 0;
 
-    for (let i = 0; i < segments.length; i++) {
-      const s = segments[i];
-      const pad = Math.max(s.halfW * (1 + s.wearFlat * 0.7), s.halfH) * 1.6 + 6;
-      const sx0 = Math.min(s.x0, s.x1) - pad;
-      const sy0 = Math.min(s.y0, s.y1) - pad;
-      const sx1 = Math.max(s.x0, s.x1) + pad;
-      const sy1 = Math.max(s.y0, s.y1) + pad;
+    for (let i = 0; i < segCount; i++) {
+      const b = i * FLOATS_PER_SEG;
+      const x0 = segData[b];
+      const y0 = segData[b + 1];
+      const x1 = segData[b + 2];
+      const y1 = segData[b + 3];
+      const pad = Math.max(segData[b + 4] * (1 + segData[b + 7] * 0.7), segData[b + 5]) * 1.6 + 6;
+      const sx0 = Math.min(x0, x1) - pad;
+      const sy0 = Math.min(y0, y1) - pad;
+      const sx1 = Math.max(x0, x1) + pad;
+      const sy1 = Math.max(y0, y1) + pad;
 
       if (engine.isStatic) {
         if (sx1 < -staticHalfW || sx0 > staticHalfW || sy1 < -staticHalfH || sy0 > staticHalfH) continue;
@@ -2230,7 +2194,10 @@ export class GpuDryBrushSolver {
       if (selBounds) {
         if (sx1 <= selBounds.minX || sx0 >= selBounds.maxX || sy1 <= selBounds.minY || sy0 >= selBounds.maxY) continue;
       }
-      if (selBounds || engine.isStatic) activeSegs.push(s);
+      if (needCull) {
+        this._activeSegData.set(segData.subarray(b, b + FLOATS_PER_SEG), activeCount * FLOATS_PER_SEG);
+        activeCount++;
+      }
 
       if (sx0 < minX) minX = sx0;
       if (sy0 < minY) minY = sy0;
@@ -2238,8 +2205,11 @@ export class GpuDryBrushSolver {
       if (sy1 > maxY) maxY = sy1;
     }
 
-    if (activeSegs.length === 0 || minX >= maxX || minY >= maxY) {
-      if (endCaps) this.prevEndSegs = endCaps;
+    const activeData = needCull ? this._activeSegData : segData;
+    if (!needCull) activeCount = segCount;
+
+    if (activeCount === 0 || minX >= maxX || minY >= maxY) {
+      this._savePrevEndCaps(endCapData, endCapCount);
       return;
     }
 
@@ -2249,17 +2219,21 @@ export class GpuDryBrushSolver {
       maxX = Math.min(maxX, Math.ceil(selBounds.maxX) + 4);
       maxY = Math.min(maxY, Math.ceil(selBounds.maxY) + 4);
       if (minX >= maxX || minY >= maxY) {
-        if (endCaps) this.prevEndSegs = endCaps;
+        this._savePrevEndCaps(endCapData, endCapCount);
         return;
       }
     }
 
+    const surfState = this._resolveSurfaceState(engine);
     const totalW = Math.ceil(maxX) - Math.floor(minX) + 12;
     const totalH = Math.ceil(maxY) - Math.floor(minY) + 12;
 
     if (totalW <= WORK_SIZE && totalH <= WORK_SIZE) {
-      this._runBatch(engine, activeSegs, minX, minY, maxX, maxY, brushVel, colorHex, params);
+      this._runBatch(engine, activeData, activeCount, minX, minY, maxX, maxY, brushVel, colorHex, params, surfState);
     } else {
+      if (activeCount * FLOATS_PER_SEG > this._subSegData.length) {
+        this._subSegData = new Float32Array(activeCount * FLOATS_PER_SEG);
+      }
       const xStart = Math.floor(minX);
       const yStart = Math.floor(minY);
       const xEnd = Math.ceil(maxX);
@@ -2270,25 +2244,28 @@ export class GpuDryBrushSolver {
         const wy2 = Math.min(yEnd, wy + stepSpan);
         for (let wx = xStart; wx < xEnd; wx += stepSpan) {
           const wx2 = Math.min(xEnd, wx + stepSpan);
-          const sub = [];
-          for (let i = 0; i < activeSegs.length; i++) {
-            const s = activeSegs[i];
-            const pad = Math.max(s.halfW * (1 + s.wearFlat * 0.7), s.halfH) * 1.6 + 6;
-            if (Math.max(s.x0, s.x1) + pad >= wx && Math.min(s.x0, s.x1) - pad <= wx2 &&
-                Math.max(s.y0, s.y1) + pad >= wy && Math.min(s.y0, s.y1) - pad <= wy2) {
-              sub.push(s);
+          let subCount = 0;
+          for (let i = 0; i < activeCount; i++) {
+            const b = i * FLOATS_PER_SEG;
+            const x0 = activeData[b];
+            const y0 = activeData[b + 1];
+            const x1 = activeData[b + 2];
+            const y1 = activeData[b + 3];
+            const pad = Math.max(activeData[b + 4] * (1 + activeData[b + 7] * 0.7), activeData[b + 5]) * 1.6 + 6;
+            if (Math.max(x0, x1) + pad >= wx && Math.min(x0, x1) - pad <= wx2 &&
+                Math.max(y0, y1) + pad >= wy && Math.min(y0, y1) - pad <= wy2) {
+              this._subSegData.set(activeData.subarray(b, b + FLOATS_PER_SEG), subCount * FLOATS_PER_SEG);
+              subCount++;
             }
           }
-          if (sub.length > 0) {
-            this._runBatch(engine, sub, wx, wy, wx2, wy2, brushVel, colorHex, params);
+          if (subCount > 0) {
+            this._runBatch(engine, this._subSegData, subCount, wx, wy, wx2, wy2, brushVel, colorHex, params, surfState);
           }
         }
       }
     }
 
-    if (endCaps) {
-      this.prevEndSegs = endCaps;
-    }
+    this._savePrevEndCaps(endCapData, endCapCount);
     this.gpuRenderer.requestRender();
   }
 
@@ -2301,13 +2278,9 @@ export class GpuDryBrushSolver {
     const alphaLock = !!(layerSet && layerSet.alphaLock);
     const keepExistingGpuTex = (!engine.isStatic || (engine.dpiScale || 1) <= 1);
 
-    if (!this._commitCanvas) {
-      this._commitCanvas = document.createElement('canvas');
-      this._commitCanvas.width = TILE_SIZE;
-      this._commitCanvas.height = TILE_SIZE;
-      this._commitCtx = this._commitCanvas.getContext('2d');
-      this._readBuf = new Uint8Array(TILE_SIZE * TILE_SIZE * 4);
-    }
+    this._preparePrewarmState();
+    const imgData = this._commitImageData;
+    const dstData = imgData.data;
 
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.gpuRenderer.vao);
@@ -2338,8 +2311,16 @@ export class GpuDryBrushSolver {
       const view = this._readBuf.subarray(0, byteLen);
       gl.readPixels(rx0, ry0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, view);
 
-      const imgData = new ImageData(new Uint8ClampedArray(view), rw, rh);
-      this._commitCtx.putImageData(imgData, 0, 0);
+      if (rw === TILE_SIZE && rh === TILE_SIZE) {
+        dstData.set(view);
+      } else {
+        const rowBytes = rw * 4;
+        for (let row = 0; row < rh; row++) {
+          const sOff = row * rowBytes;
+          dstData.set(view.subarray(sOff, sOff + rowBytes), row * TILE_SIZE * 4);
+        }
+      }
+      this._commitCtx.putImageData(imgData, 0, 0, 0, 0, rw, rh);
 
       const worldMinX = t.wx + rx0;
       const worldMinY = t.wy + ry0;
@@ -2405,7 +2386,7 @@ export class GpuDryBrushSolver {
     this._commitTilesToChunks(engine);
     this._releaseAllTiles();
     this.touchedChunks.clear();
-    this.prevEndSegs = [];
+    this.prevEndCapCount = 0;
     this.active = false;
     this.gpuRenderer.requestRender();
   }
@@ -2423,7 +2404,7 @@ export class GpuDryBrushSolver {
     }
     this._releaseAllTiles();
     this.touchedChunks.clear();
-    this.prevEndSegs = [];
+    this.prevEndCapCount = 0;
     this.active = false;
     this._restoreDefaultGlState();
     if (this.gpuRenderer) this.gpuRenderer.requestRender();
@@ -2487,6 +2468,7 @@ export class GpuDryBrushSolver {
 
     this._commitCanvas = null;
     this._commitCtx = null;
+    this._commitImageData = null;
     this._readBuf = null;
     this.ready = false;
     this._resourcesReady = false;

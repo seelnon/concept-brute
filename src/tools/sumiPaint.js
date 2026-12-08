@@ -282,6 +282,7 @@ class AlphaBristleBrush {
     this._lastTipRef = null;
     this._lastTipVer = -1;
     this._lastCount = -1;
+    this._segPool = [];
     this.angleTracker = new FollowStrokeAngleTracker(0);
 
     this.rebuildTufts(28, null);
@@ -478,7 +479,9 @@ class AlphaBristleBrush {
     dryAmt = 0.0,
     inkScale = 1.0,
     snapDir = false,
-    minTuftR = 0.62
+    minTuftR = 0.62,
+    outSegments = null,
+    poolOffset = 0
   }) {
     const dx = toX - fromX;
     const dy = toY - fromY;
@@ -560,7 +563,8 @@ class AlphaBristleBrush {
         (28 / Math.max(12, count)) * Math.min(1.10, Math.max(0.84, Math.pow(40 / Math.max(14, effectiveSizePx), 0.06)))
       )
     );
-    const segments = [];
+    const segments = outSegments || [];
+    const segStart = segments.length;
     const idealRadii = new Float32Array(count);
     let anyClamped = false;
     let inkSum = 0;
@@ -649,27 +653,32 @@ class AlphaBristleBrush {
       inkSum += b.inkLoad;
       waterSum += b.waterLoad;
 
-      segments.push({
-        x0,
-        y0,
-        x1,
-        y1,
-        r: rPx,
-        inkW,
-        waterW,
-        contactW,
-        seed: i * 0.37
-      });
+      const pIdx = poolOffset + i;
+      let seg = this._segPool[pIdx];
+      if (!seg) {
+        seg = { x0, y0, x1, y1, r: rPx, inkW, waterW, contactW };
+        this._segPool[pIdx] = seg;
+      } else {
+        seg.x0 = x0;
+        seg.y0 = y0;
+        seg.x1 = x1;
+        seg.y1 = y1;
+        seg.r = rPx;
+        seg.inkW = inkW;
+        seg.waterW = waterW;
+        seg.contactW = contactW;
+      }
+      segments.push(seg);
     }
 
     // Compensate for additive multi-tuft stacking when brush size is small and tufts clamp at safeMinR
     if (anyClamped && count > 1) {
       for (let i = 0; i < count; i++) {
-        const si = segments[i];
+        const si = segments[segStart + i];
         let idealSum = 0;
         let actualSum = 0;
         for (let j = 0; j < count; j++) {
-          const sj = segments[j];
+          const sj = segments[segStart + j];
           const dxJ = si.x1 - sj.x1;
           const dyJ = si.y1 - sj.y1;
           const d2 = dxJ * dxJ + dyJ * dyJ;
@@ -690,7 +699,7 @@ class AlphaBristleBrush {
     }
 
     for (let i = 0; i < count; i++) {
-      const si = segments[i];
+      const si = segments[segStart + i];
       si.inkW = Math.max(0, Math.min(4, si.inkW));
       si.waterW = Math.max(0, Math.min(4, si.waterW));
       si.contactW = Math.max(0, Math.min(4, si.contactW));
@@ -1342,7 +1351,7 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
   const tuftsPerStep = Math.max(8, _brush.tufts.length);
   const maxStepsPerDispatch = Math.max(8, Math.floor(3800 / tuftsPerStep));
 
-  let batchSegs = [];
+  const batchSegs = [];
   let batchSteps = 0;
   let batchWaterSum = 0;
   let batchInkSum = 0;
@@ -1367,7 +1376,7 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
       pigmentK,
       stepParams
     );
-    batchSegs = [];
+    batchSegs.length = 0;
     batchSteps = 0;
     batchWaterSum = 0;
     batchInkSum = 0;
@@ -1407,7 +1416,7 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
     const stepWeight = Math.min(2.2, subDist / Math.max(0.85, stepSize * 0.20));
     const bridgeCapsule = subDist > Math.max(0.35, stepSize * 0.055);
 
-    const segs = _brush.buildSegments({
+    _brush.buildSegments({
       fromX: prevX,
       fromY: prevY,
       toX: nx,
@@ -1427,10 +1436,11 @@ function _emitQuadraticCurveBatch(engine, solver, pStart, pCtrl, pEnd, modeInt, 
       dryAmt: swProf.dryAmt,
       inkScale: stepInkMod,
       snapDir: _isFirstMove,
-      minTuftR
+      minTuftR,
+      outSegments: batchSegs,
+      poolOffset: batchSegs.length
     });
     _isFirstMove = false;
-    for (let k = 0; k < segs.length; k++) batchSegs.push(segs[k]);
 
     prevX = nx;
     prevY = ny;

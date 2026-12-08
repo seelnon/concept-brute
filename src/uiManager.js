@@ -1700,6 +1700,14 @@ export function setupUI(app) {
         app.updateActiveSetting('speedWater', val);
     };
 
+    const sGrip = document.getElementById('speed-grip');
+    if (sGrip) sGrip.oninput = (e) => {
+        const val = parseInt(e.target.value, 10) || 0;
+        const el = document.getElementById('s-grip-val');
+        if (el) el.innerText = String(val);
+        app.updateActiveSetting('speedGrip', val);
+    };
+
     const speedMaxSlider = document.getElementById('adv-speed-max');
     const speedMaxVal = document.getElementById('adv-speed-max-val');
     if (speedMaxSlider) {
@@ -1826,11 +1834,24 @@ export function setupUI(app) {
         };
     }
 
+    const btnPerfLoadFast = document.getElementById('btn-perf-load-fast');
+    const btnPerfLoadAll = document.getElementById('btn-perf-load-all');
+    if (btnPerfLoadFast) {
+        btnPerfLoadFast.onclick = () => {
+            app.setStartupLoadMode?.('fast', { persist: true, triggerPrewarm: false });
+        };
+    }
+    if (btnPerfLoadAll) {
+        btnPerfLoadAll.onclick = () => {
+            app.setStartupLoadMode?.('full', { persist: true, triggerPrewarm: true });
+        };
+    }
+
     const btnPerfPrewarmNow = document.getElementById('btn-perf-prewarm-now');
     if (btnPerfPrewarmNow) {
         btnPerfPrewarmNow.onclick = () => {
             if (typeof app.prewarmAllTools === 'function') {
-                app.prewarmAllTools(true);
+                app.prewarmAllTools(true, { mode: 'full', showOverlay: true });
             }
         };
     }
@@ -2346,11 +2367,24 @@ export function setupUI(app) {
         const btn = document.getElementById(`btn-sumi-mode-${mode}`);
         if (btn) {
             btn.onclick = () => {
-                if (app.activeTool !== TOOLS.SUMI) app.setTool(TOOLS.SUMI);
-                app.updateActiveSetting('sumiMode', mode);
-                syncSumiLive(false);
-                updateSumiSubtoolUI(mode);
-                app._status(`SUMI MODE: ${mode.toUpperCase()}`);
+                if (typeof app.setSumiMode === 'function') {
+                    app.setSumiMode(mode);
+                    return;
+                }
+                const applyMode = () => {
+                    app.updateActiveSetting('sumiMode', mode);
+                    syncSumiLive(false);
+                    updateSumiSubtoolUI(mode);
+                    app._status(`SUMI MODE: ${mode.toUpperCase()}`);
+                };
+                if (app.activeTool !== TOOLS.SUMI) {
+                    if (app._unloadedHeavyTools?.has(TOOLS.SUMI) && !app._isToolCompiled?.(TOOLS.SUMI)) {
+                        app.setTool(TOOLS.SUMI, false, { onLoaded: applyMode });
+                        return;
+                    }
+                    app.setTool(TOOLS.SUMI);
+                }
+                applyMode();
             };
         }
     });
@@ -2401,10 +2435,23 @@ export function setupUI(app) {
         const btn = document.getElementById(`btn-dry-mode-${presetName}`);
         if (btn) {
             btn.onclick = () => {
-                if (app.activeTool !== TOOLS.DRY) app.setTool(TOOLS.DRY);
-                app.updateActiveSetting('drySubTool', 'draw', null, true);
-                applyDryMediaPreset(app, presetName);
-                app._status(`DRY MEDIA: ${presetName.toUpperCase()} DRAW`);
+                if (typeof app.setDrySubtool === 'function') {
+                    app.setDrySubtool(presetName);
+                    return;
+                }
+                const applyPreset = () => {
+                    app.updateActiveSetting('drySubTool', 'draw', null, true);
+                    applyDryMediaPreset(app, presetName);
+                    app._status(`DRY MEDIA: ${presetName.toUpperCase()} DRAW`);
+                };
+                if (app.activeTool !== TOOLS.DRY) {
+                    if (app._unloadedHeavyTools?.has(TOOLS.DRY) && !app._isToolCompiled?.(TOOLS.DRY)) {
+                        app.setTool(TOOLS.DRY, false, { onLoaded: applyPreset });
+                        return;
+                    }
+                    app.setTool(TOOLS.DRY);
+                }
+                applyPreset();
             };
         }
     });
@@ -2412,13 +2459,26 @@ export function setupUI(app) {
         const btn = document.getElementById(`btn-dry-mode-${subName}`);
         if (btn) {
             btn.onclick = () => {
-                if (app.activeTool !== TOOLS.DRY) app.setTool(TOOLS.DRY);
-                app.updateActiveSetting('drySubTool', subName);
-                const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
-                if (ts) syncDrySettingsFromTip(ts, true);
-                if (app.engine) syncDryTip(app.engine);
-                updateDryMediaUI(app);
-                app._status(`DRY MEDIA: DRY ${subName.toUpperCase()}`);
+                if (typeof app.setDrySubtool === 'function') {
+                    app.setDrySubtool(subName);
+                    return;
+                }
+                const applySub = () => {
+                    app.updateActiveSetting('drySubTool', subName);
+                    const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
+                    if (ts) syncDrySettingsFromTip(ts, true);
+                    if (app.engine) syncDryTip(app.engine);
+                    updateDryMediaUI(app);
+                    app._status(`DRY MEDIA: DRY ${subName.toUpperCase()}`);
+                };
+                if (app.activeTool !== TOOLS.DRY) {
+                    if (app._unloadedHeavyTools?.has(TOOLS.DRY) && !app._isToolCompiled?.(TOOLS.DRY)) {
+                        app.setTool(TOOLS.DRY, false, { onLoaded: applySub });
+                        return;
+                    }
+                    app.setTool(TOOLS.DRY);
+                }
+                applySub();
             };
         }
     });
@@ -2432,6 +2492,7 @@ export function setupUI(app) {
             };
         }
     });
+    bindSumiSlider('slider-dry-randomness', 'val-dry-randomness', 'dryRandomness', '%', true);
     bindSumiSlider('slider-dry-load', 'val-dry-load', 'dryPigmentLoad', '%', false);
     bindSumiSlider('slider-dry-wax', 'val-dry-wax', 'dryWaxiness', '%', false);
     bindSumiSlider('slider-dry-tooth', 'val-dry-tooth', 'dryToothThreshold', '%', false);

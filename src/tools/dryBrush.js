@@ -1,15 +1,12 @@
 import { GpuDryBrushSolver } from './dryBrushGpu.js';
-import { backupChunkRect } from '../engine/backupPool.js';
-import { doesBoxIntersectSelection, applySelectionMaskToCtx, hasActivePaintMask } from './selection.js';
 import { TOOLS } from '../constants.js';
 import { FollowStrokeAngleTracker } from './followAngle.js';
 
 /**
  * Dry Media Engine (Chalk, Charcoal, Graphite Pencil, Pastel, Wax Crayon)
  *
- * Standalone CPU manager + angular tuft wear/chipping system + Canvas2D fallback,
- * feeding angular cross-section segments (squares, triangles, and chipped dust shards)
- * into `GpuDryBrushSolver` (no Navier-Stokes, no Darcy flow, no Kubelka-Munk).
+ * CPU angular tuft wear/chipping manager feeding flat-packed cross-section segments
+ * (squares, triangles, and chipped dust shards) into `GpuDryBrushSolver`.
  */
 
 export const DRY_PRESETS = {
@@ -23,6 +20,7 @@ export const DRY_PRESETS = {
     dustChipping: 64,
     knockAway: 32,
     drySmudge: 38,
+    randomness: 28,
     pressureGate: 18
   },
   graphite: {
@@ -35,6 +33,7 @@ export const DRY_PRESETS = {
     dustChipping: 24,
     knockAway: 18,
     drySmudge: 34,
+    randomness: 28,
     pressureGate: 16
   },
   wax: {
@@ -47,6 +46,7 @@ export const DRY_PRESETS = {
     dustChipping: 4,
     knockAway: 12,
     drySmudge: 48,
+    randomness: 28,
     pressureGate: 14
   }
 };
@@ -72,7 +72,8 @@ export const drySettings = {
   knockAway: 32,           // 0..100 (velocity-driven particle knock & contrasting ridge displacement)
   drySmudge: 38,           // 0..100 (draw tool velocity smear)
   drySmudgeToolAmount: 65, // 0..100 (unique pickup & smear strength for Dry Smudge tool)
-  tufts: 24,               // 8..48
+  randomness: 28,          // 0..100 (grain spread, scale 30%-170%, spin up to 360°)
+  tufts: 24,               // 8..96
   pressureGate: 18,        // 0..100
   autoSharpen: false,      // auto-restore crisp angular edge at stroke start
   followStroke: false,
@@ -109,18 +110,25 @@ function extractTipCoordinates(tipCanvas) {
   _tipSampleCtx.drawImage(tipCanvas, 0, 0, TIP_SAMPLE_RES, TIP_SAMPLE_RES);
   const data = _tipSampleCtx.getImageData(0, 0, TIP_SAMPLE_RES, TIP_SAMPLE_RES).data;
 
+  const mask = new Float32Array(TIP_SAMPLE_RES * TIP_SAMPLE_RES);
   const coords = [];
   let sumX = 0, sumY = 0, sumW = 0;
   for (let y = 0; y < TIP_SAMPLE_RES; y++) {
     for (let x = 0; x < TIP_SAMPLE_RES; x++) {
-      const a = data[(y * TIP_SAMPLE_RES + x) * 4 + 3] / 255.0;
-      if (a >= 0.14) {
+      const idx = (y * TIP_SAMPLE_RES + x) * 4;
+      const a = data[idx + 3] / 255.0;
+      if (a < 0.05) continue;
+      const lum = (0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2]) / 255.0;
+      // Black over white/transparent = 1.0 (allowed, lowest Z); white/transparent = 0.0 (forbidden); greyscale = higher Z
+      const darkness = a * (1.0 - lum);
+      if (darkness >= 0.05) {
+        mask[y * TIP_SAMPLE_RES + x] = darkness;
         const nx = ((x + 0.5) / TIP_SAMPLE_RES) * 2.0 - 1.0;
         const ny = ((y + 0.5) / TIP_SAMPLE_RES) * 2.0 - 1.0;
-        coords.push({ x: nx, y: ny, a });
-        sumX += nx * a;
-        sumY += ny * a;
-        sumW += a;
+        coords.push({ x: nx, y: ny, a, darkness });
+        sumX += nx * darkness;
+        sumY += ny * darkness;
+        sumW += darkness;
       }
     }
   }
@@ -132,8 +140,17 @@ function extractTipCoordinates(tipCanvas) {
     const d = Math.hypot(coords[i].x - cx, coords[i].y - cy);
     if (d > maxDist) maxDist = d;
   }
-  return { coords, cx, cy, maxDist };
+  return { coords, mask, cx, cy, maxDist };
 }
+
+function sampleTipMask(extracted, nx, ny) {
+  const gx = Math.floor((nx * 0.5 + 0.5) * TIP_SAMPLE_RES);
+  const gy = Math.floor((ny * 0.5 + 0.5) * TIP_SAMPLE_RES);
+  if (gx < 0 || gx >= TIP_SAMPLE_RES || gy < 0 || gy >= TIP_SAMPLE_RES) return 0.0;
+  return extracted.mask[gy * TIP_SAMPLE_RES + gx];
+}
+
+const DRY_MAX_GRAINS = 96;
 
 class DryTuftBundle {
   constructor() {
@@ -151,11 +168,12 @@ class DryTuftBundle {
     this._lastTipVer = -1;
     this._lastCount = -1;
     this._lastCentered = false;
+    this._lastRandomness = -1;
     this._extractedCache = null;
     this._previewDust = [];
     this.angleTracker = new FollowStrokeAngleTracker(0);
 
-    this.rebuildTufts(24, null);
+    this.rebuildTufts(24, null, 28);
   }
 
   _nextRand() {
@@ -165,7 +183,7 @@ class DryTuftBundle {
     return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
   }
 
-  _buildSlice(targetCount, tipCanvas, sliceIdx, centeredMode = false) {
+  _buildSlice(targetCount, tipCanvas, sliceIdx, centeredMode = false, randomnessPct = 28) {
     const tipVer = tipCanvas ? (tipCanvas._tipVersion || 1) : 0;
     if (tipCanvas && (this._lastTipRef !== tipCanvas || this._lastTipVer !== tipVer)) {
       this._extractedCache = extractTipCoordinates(tipCanvas);
@@ -173,61 +191,118 @@ class DryTuftBundle {
       this._extractedCache = null;
     }
 
+    const rnd = Math.max(0, Math.min(1, (randomnessPct ?? 28) / 100));
+    const rndPos = rnd <= 0.28 ? (rnd / 0.28) : (1.0 + ((rnd - 0.28) / 0.72) * 1.85);
+    const angleSpan = Math.pow(rnd, 1.90) * Math.PI * 2.0; // 0% -> 0°, 28% -> ~32°, 100% -> 360°
+    const scaleDev = 0.70 * rnd;                           // 0% -> 1.0x uniform, 100% -> 0.30x..1.70x
+    const zVar = 0.18 + 0.82 * Math.min(1.0, rnd / 0.28);
+
     const extracted = this._extractedCache;
-    const rand = mulberry32(4242 + targetCount * 41 + tipVer * 89 + sliceIdx * 7919 + (centeredMode ? 131 : 0));
+    const rndSeed = Math.round(rnd * 100);
+    const rand = mulberry32(4242 + targetCount * 41 + tipVer * 89 + sliceIdx * 7919 + (centeredMode ? 131 : 0) + rndSeed * 17);
     const slice = [];
 
     if (extracted && extracted.coords.length >= 4) {
       const pool = extracted.coords;
-      const selected = [];
-      const selectedIdx = new Set();
+      const step = pool.length <= 380 ? 1 : Math.max(1, Math.floor(pool.length / 360));
+      const candidates = [];
+      for (let i = 0; i < pool.length; i += step) {
+        candidates.push(pool[i]);
+      }
 
-      // Rotate seed offset per deeper slice so each layer reveals subtly fresh facets
-      let bestSeedIdx = Math.floor(rand() * Math.min(pool.length, 32));
-      let bestSeedDist = Infinity;
-      for (let i = 0; i < pool.length; i++) {
-        const d = Math.hypot(pool[i].x - extracted.cx, pool[i].y - extracted.cy);
-        if (d < bestSeedDist + rand() * 0.08) {
-          bestSeedDist = d;
+      const selected = [];
+      const candUsed = new Uint8Array(candidates.length);
+      const minD2 = new Float32Array(candidates.length);
+      minD2.fill(Infinity);
+
+      // Seed 1st grain: deterministic darkest point nearest centroid at 0% randomness, slightly shifted as randomness rises
+      let bestSeedIdx = 0;
+      let bestSeedScore = Infinity;
+      for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i];
+        const d = Math.hypot(c.x - extracted.cx, c.y - extracted.cy) - c.darkness * 0.18 + rand() * 0.14 * rndPos;
+        if (d < bestSeedScore) {
+          bestSeedScore = d;
           bestSeedIdx = i;
         }
       }
-      selected.push(pool[bestSeedIdx]);
-      selectedIdx.add(bestSeedIdx);
+      const firstPt = candidates[bestSeedIdx];
+      selected.push(firstPt);
+      candUsed[bestSeedIdx] = 1;
+      for (let i = 0; i < candidates.length; i++) {
+        const dx = candidates[i].x - firstPt.x;
+        const dy = candidates[i].y - firstPt.y;
+        minD2[i] = dx * dx + dy * dy;
+      }
 
-      const step = Math.max(1, Math.floor(pool.length / 260));
-      while (selected.length < targetCount && selected.length < pool.length) {
+      // O(N * candidates) incremental farthest-point sampling biased toward black/dark zones
+      const pickJitter = rnd <= 0.01 ? 0.0 : (0.30 * rndPos);
+      while (selected.length < targetCount && selected.length < candidates.length) {
         let bestIdx = -1;
-        let bestMinD = -1;
-        for (let i = 0; i < pool.length; i += step) {
-          if (selectedIdx.has(i)) continue;
-          const pt = pool[i];
-          let minD = Infinity;
-          for (let j = 0; j < selected.length; j++) {
-            const d2 = (pt.x - selected[j].x) ** 2 + (pt.y - selected[j].y) ** 2;
-            if (d2 < minD) minD = d2;
-          }
+        let bestScore = -1;
+        for (let i = 0; i < candidates.length; i++) {
+          if (candUsed[i]) continue;
+          const pt = candidates[i];
+          let score = minD2[i] * (0.65 + 0.35 * pt.darkness);
           if (centeredMode) {
             const centerDist = Math.hypot(pt.x - extracted.cx, pt.y - extracted.cy);
-            minD *= (1.35 - Math.min(0.85, centerDist * 0.65));
+            score *= (1.35 - Math.min(0.85, centerDist * 0.65));
           }
-          if (minD > bestMinD) {
-            bestMinD = minD;
+          if (pickJitter > 0) {
+            score *= Math.max(0.15, 1.0 + (rand() - 0.5) * pickJitter);
+          }
+          if (score > bestScore) {
+            bestScore = score;
             bestIdx = i;
           }
         }
         if (bestIdx === -1) break;
-        selected.push(pool[bestIdx]);
-        selectedIdx.add(bestIdx);
+        const picked = candidates[bestIdx];
+        selected.push(picked);
+        candUsed[bestIdx] = 1;
+        for (let i = 0; i < candidates.length; i++) {
+          if (candUsed[i]) continue;
+          const dx = candidates[i].x - picked.x;
+          const dy = candidates[i].y - picked.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < minD2[i]) minD2[i] = d2;
+        }
+      }
+
+      // If tip has fewer valid non-white pixels than requested grains, cycle through darkest valid pixels
+      if (selected.length < targetCount) {
+        const sortedPool = candidates.slice().sort((a, b) => b.darkness - a.darkness);
+        let extraIdx = 0;
+        while (selected.length < targetCount && sortedPool.length > 0) {
+          selected.push(sortedPool[extraIdx % sortedPool.length]);
+          extraIdx++;
+        }
       }
 
       const normScale = Math.max(0.25, extracted.maxDist);
+      const jitterBase = centeredMode ? 0.035 : 0.06;
+      const cellSize = 2.0 / TIP_SAMPLE_RES;
       for (let i = 0; i < selected.length; i++) {
         const pt = selected[i];
-        const jx = (rand() - 0.5) * (centeredMode ? 0.035 : 0.06);
-        const jy = (rand() - 0.5) * (centeredMode ? 0.035 : 0.06);
-        let dx = ((pt.x - extracted.cx) / normScale) * 0.88 + jx;
-        let dy = ((pt.y - extracted.cy) / normScale) * 0.88 + jy;
+        const jAmp = jitterBase * rndPos + (i >= candidates.length ? cellSize * 0.75 : 0.0);
+        let jx = (rand() - 0.5) * jAmp;
+        let jy = (rand() - 0.5) * jAmp;
+        let sx = pt.x + jx;
+        let sy = pt.y + jy;
+        let sampleD = jAmp > 0 ? sampleTipMask(extracted, sx, sy) : pt.darkness;
+        if (sampleD < 0.05) {
+          sx = pt.x + jx * 0.45;
+          sy = pt.y + jy * 0.45;
+          sampleD = sampleTipMask(extracted, sx, sy);
+          if (sampleD < 0.05) {
+            sx = pt.x;
+            sy = pt.y;
+            sampleD = pt.darkness;
+          }
+        }
+
+        let dx = ((sx - extracted.cx) / normScale) * 0.88;
+        let dy = ((sy - extracted.cy) / normScale) * 0.88;
         if (centeredMode) {
           const rr = Math.hypot(dx, dy);
           const pull = rr > 0.001 ? (Math.pow(Math.min(1.0, rr), 1.38) * 0.62) / rr : 0.62;
@@ -239,20 +314,30 @@ class DryTuftBundle {
         const radialDist = Math.min(1.0, Math.hypot(bx, by));
         const initMat = 0.78 + 0.22 * rand();
         const coreBias = centeredMode ? (1.0 - Math.min(0.45, radialDist * 0.45)) : 1.0;
+
+        const d = Math.max(0.05, Math.min(1.0, sampleD));
+        const zRand = Math.pow(rand(), centeredMode ? 0.65 : 0.72);
+        const rawZ = centeredMode
+          ? (0.42 + 0.58 * (1.0 - zVar * (1.0 - zRand)) * coreBias)
+          : (0.34 + 0.66 * (1.0 - zVar * (1.0 - zRand)));
+        // Greyscale pixel -> higher physical Z-axis (lower zHeight protrusion) -> harder surface interaction
+        const zHeight = Math.max(0.02, Math.min(1.0, rawZ * (0.08 + 0.92 * Math.pow(d, 1.32))));
+
+        const scaleMult = Math.max(0.30, Math.min(1.70, 1.0 + (rand() * 2.0 - 1.0) * scaleDev));
+        const baseRad = 0.19 * (centeredMode ? 0.82 : 1.0);
+
         slice.push({
           baseX: bx,
           baseY: by,
           curX: bx,
           curY: by,
           radialDist,
-          zHeight: centeredMode
-            ? Math.min(1.0, 0.34 + 0.66 * Math.pow(rand(), 0.65) * coreBias * (0.70 + 0.30 * pt.a))
-            : (0.22 + 0.78 * Math.pow(rand(), 0.75) * (0.65 + 0.35 * pt.a)),
-          alphaWeight: Math.max(0.36, pt.a),
+          zHeight,
+          alphaWeight: Math.max(0.24, Math.pow(d, 0.72)),
           weight: 1.0,
-          radiusScale: (0.14 + 0.10 * rand()) * (0.85 + 0.22 * pt.a) * (centeredMode ? 0.82 : 1.0),
-          localAngle: (rand() - 0.5) * (centeredMode ? 0.42 : 0.65),
-          shapeBias: rand() > 0.5 ? 1 : 0,
+          radiusScale: baseRad * scaleMult * (0.86 + 0.16 * d),
+          localAngle: (rand() - 0.5) * angleSpan,
+          shapeBias: rnd <= 0.01 ? ((i + sliceIdx) & 1) : (rand() > 0.5 ? 1 : 0),
           wear: 0.0,
           material: initMat,
           maxMaterial: initMat,
@@ -264,27 +349,30 @@ class DryTuftBundle {
     } else if (centeredMode) {
       // Concentrated precision graphite core: dense central cluster with soft radial taper
       const goldenAngle = 2.399963229728653;
-      const sliceShiftX = (rand() - 0.5) * 0.06;
-      const sliceShiftY = (rand() - 0.5) * 0.06;
+      const sliceShiftX = (rand() - 0.5) * 0.06 * rndPos;
+      const sliceShiftY = (rand() - 0.5) * 0.06 * rndPos;
       for (let i = 0; i < targetCount; i++) {
-        const u = (i + 0.35 + (rand() - 0.5) * 0.32) / targetCount;
+        const u = (i + 0.35 + (rand() - 0.5) * 0.32 * rndPos) / targetCount;
         const r = Math.pow(Math.max(0.0, Math.min(1.0, u)), 0.72) * 0.56;
-        const theta = i * goldenAngle + sliceIdx * 1.17 + (rand() - 0.5) * 0.45;
+        const theta = i * goldenAngle + (rnd > 0.01 ? sliceIdx * 1.17 : 0) + (rand() - 0.5) * 0.45 * rndPos;
         const bx = Math.max(-0.85, Math.min(0.85, Math.cos(theta) * r + sliceShiftX));
         const by = Math.max(-0.85, Math.min(0.85, Math.sin(theta) * r + sliceShiftY));
         const radialDist = Math.min(1.0, Math.hypot(bx, by));
         const initMat = 0.78 + 0.22 * rand();
+        const scaleMult = Math.max(0.30, Math.min(1.70, 1.0 + (rand() * 2.0 - 1.0) * scaleDev));
+        const zRand = Math.pow(rand(), 0.62);
+        const zHeight = Math.min(1.0, 0.34 + 0.66 * (1.0 - zVar * (1.0 - zRand)) * (1.05 - radialDist * 0.35));
         slice.push({
           baseX: bx,
           baseY: by,
           curX: bx,
           curY: by,
           radialDist,
-          zHeight: Math.min(1.0, 0.32 + 0.68 * Math.pow(rand(), 0.62) * (1.05 - radialDist * 0.35)),
+          zHeight,
           alphaWeight: Math.min(1.0, 0.90 + 0.10 * (1.0 - radialDist)),
           weight: 1.0,
-          radiusScale: (0.13 + 0.08 * rand()) * (1.0 - radialDist * 0.14),
-          localAngle: (rand() - 0.5) * 0.36,
+          radiusScale: 0.17 * scaleMult * (1.0 - radialDist * 0.14),
+          localAngle: (rand() - 0.5) * angleSpan,
           shapeBias: ((i + sliceIdx) & 1),
           wear: 0.0,
           material: initMat,
@@ -297,27 +385,30 @@ class DryTuftBundle {
     } else {
       // Wild fractured charcoal/wax 2D cross-section slice inside rigid stick column
       const gridN = Math.ceil(Math.sqrt(targetCount));
-      const sliceShiftX = (rand() - 0.5) * 0.16;
-      const sliceShiftY = (rand() - 0.5) * 0.16;
+      const sliceShiftX = (rand() - 0.5) * 0.16 * rndPos;
+      const sliceShiftY = (rand() - 0.5) * 0.16 * rndPos;
       for (let i = 0; i < targetCount; i++) {
         const gx = ((i % gridN) + 0.5) / gridN * 2.0 - 1.0;
         const gy = (Math.floor(i / gridN) + 0.5) / gridN * 2.0 - 1.0;
-        const bx = Math.max(-0.90, Math.min(0.90, gx * 0.74 + (rand() - 0.5) * 0.28 + sliceShiftX * 0.5));
-        const by = Math.max(-0.90, Math.min(0.90, gy * 0.72 + (rand() - 0.5) * 0.28 + sliceShiftY * 0.5));
+        const bx = Math.max(-0.90, Math.min(0.90, gx * 0.74 + (rand() - 0.5) * 0.28 * rndPos + sliceShiftX * 0.5));
+        const by = Math.max(-0.90, Math.min(0.90, gy * 0.72 + (rand() - 0.5) * 0.28 * rndPos + sliceShiftY * 0.5));
         const radialDist = Math.min(1.0, Math.max(Math.abs(bx), Math.abs(by)));
         const edgeBoost = 1.0 - radialDist * 0.10;
         const initMat = 0.76 + 0.24 * rand();
+        const scaleMult = Math.max(0.30, Math.min(1.70, 1.0 + (rand() * 2.0 - 1.0) * scaleDev));
+        const zRand = Math.pow(rand(), 0.72);
+        const zHeight = 0.22 + 0.78 * (1.0 - zVar * (1.0 - zRand));
         slice.push({
           baseX: bx,
           baseY: by,
           curX: bx,
           curY: by,
           radialDist,
-          zHeight: 0.20 + 0.80 * Math.pow(rand(), 0.72),
+          zHeight,
           alphaWeight: 0.84 + 0.16 * edgeBoost,
           weight: 1.0,
-          radiusScale: (0.17 + 0.11 * rand()) * (1.0 - radialDist * 0.08),
-          localAngle: (rand() - 0.5) * 0.48,
+          radiusScale: 0.22 * scaleMult * (1.0 - radialDist * 0.08),
+          localAngle: (rand() - 0.5) * angleSpan,
           shapeBias: ((i + sliceIdx) & 1),
           wear: 0.0,
           material: initMat,
@@ -331,8 +422,9 @@ class DryTuftBundle {
     return slice;
   }
 
-  rebuildTufts(count, tipCanvas) {
-    const targetCount = Math.min(48, Math.max(8, Math.round(count || 24)));
+  rebuildTufts(count, tipCanvas, randomnessPct = drySettings.randomness ?? 28) {
+    const targetCount = Math.min(DRY_MAX_GRAINS, Math.max(8, Math.round(count || 24)));
+    const targetRnd = Math.max(0, Math.min(100, Math.round(randomnessPct ?? 28)));
     const tipVer = tipCanvas ? (tipCanvas._tipVersion || 1) : 0;
     const centeredMode = drySettings.preset === 'graphite';
     if (
@@ -340,6 +432,7 @@ class DryTuftBundle {
       this._lastTipRef === tipCanvas &&
       this._lastTipVer === tipVer &&
       this._lastCentered === centeredMode &&
+      this._lastRandomness === targetRnd &&
       this.tufts.length === targetCount
     ) {
       return;
@@ -349,11 +442,12 @@ class DryTuftBundle {
     this._lastTipRef = tipCanvas;
     this._lastTipVer = tipVer;
     this._lastCentered = centeredMode;
+    this._lastRandomness = targetRnd;
     this.sliceIndex = 0;
     this.avgWear = 0.0;
     this.remainingRatio = 1.0;
-    this.tufts = this._buildSlice(targetCount, tipCanvas, 0, centeredMode);
-    this.queuedTufts = this._buildSlice(targetCount, tipCanvas, 1, centeredMode);
+    this.tufts = this._buildSlice(targetCount, tipCanvas, 0, centeredMode, targetRnd);
+    this.queuedTufts = this._buildSlice(targetCount, tipCanvas, 1, centeredMode, targetRnd);
   }
 
   sharpen() {
@@ -363,24 +457,28 @@ class DryTuftBundle {
     this.hasPrevDir = false;
     this._previewDust = [];
     this.angleTracker.reset(0);
-    const targetCount = Math.max(8, this._lastCount || 24);
+    const targetCount = Math.min(DRY_MAX_GRAINS, Math.max(8, this._lastCount || 24));
     const centeredMode = drySettings.preset === 'graphite';
+    const targetRnd = Math.max(0, Math.min(100, this._lastRandomness >= 0 ? this._lastRandomness : (drySettings.randomness ?? 28)));
     this._lastCentered = centeredMode;
-    this.tufts = this._buildSlice(targetCount, this._lastTipRef, 0, centeredMode);
-    this.queuedTufts = this._buildSlice(targetCount, this._lastTipRef, 1, centeredMode);
+    this._lastRandomness = targetRnd;
+    this.tufts = this._buildSlice(targetCount, this._lastTipRef, 0, centeredMode, targetRnd);
+    this.queuedTufts = this._buildSlice(targetCount, this._lastTipRef, 1, centeredMode, targetRnd);
   }
 
   _promoteNextSlice() {
-    const targetCount = Math.max(8, this._lastCount || this.tufts.length || 24);
+    const targetCount = Math.min(DRY_MAX_GRAINS, Math.max(8, this._lastCount || this.tufts.length || 24));
     const centeredMode = drySettings.preset === 'graphite';
+    const targetRnd = Math.max(0, Math.min(100, this._lastRandomness >= 0 ? this._lastRandomness : (drySettings.randomness ?? 28)));
     this._lastCentered = centeredMode;
+    this._lastRandomness = targetRnd;
     this.sliceIndex += 1;
     if (this.queuedTufts && this.queuedTufts.length === targetCount) {
       this.tufts = this.queuedTufts;
     } else {
-      this.tufts = this._buildSlice(targetCount, this._lastTipRef, this.sliceIndex, centeredMode);
+      this.tufts = this._buildSlice(targetCount, this._lastTipRef, this.sliceIndex, centeredMode, targetRnd);
     }
-    this.queuedTufts = this._buildSlice(targetCount, this._lastTipRef, this.sliceIndex + 1, centeredMode);
+    this.queuedTufts = this._buildSlice(targetCount, this._lastTipRef, this.sliceIndex + 1, centeredMode, targetRnd);
     this.remainingRatio = 1.0;
   }
 
@@ -390,7 +488,7 @@ class DryTuftBundle {
     return 0;
   }
 
-  buildSegments({
+  buildSegmentsInto({
     fromX,
     fromY,
     toX,
@@ -402,12 +500,14 @@ class DryTuftBundle {
     velX,
     velY,
     stepDist,
-    engineAngleRad = 0
-  }) {
-    const segs = [];
+    engineAngleRad = 0,
+    rawPressure = null,
+    toothThreshOverride = null,
+    speedOpacMod = 1.0
+  }, segSink) {
     const tufts = this.tufts;
     const count = tufts.length;
-    if (count === 0) return segs;
+    if (count === 0) return 0;
 
     const rBundle = Math.max(0.32, sizePx * 0.5);
     const velMag = Math.hypot(velX || 0, velY || 0);
@@ -443,7 +543,9 @@ class DryTuftBundle {
     const isDrawTool = !isSmudgeTool && !isEraserTool;
     const isGraphite = isDrawTool && drySettings.preset === 'graphite';
 
-    const press = Math.max(0.05, Math.min(1.0, pressure ?? 1.0));
+    const press = Math.max(0.03, Math.min(1.0, pressure ?? 1.0));
+    const gatePress = Math.max(0.03, Math.min(1.0, rawPressure ?? press));
+    const spdOpac = Math.max(0.06, Math.min(1.8, speedOpacMod ?? 1.0));
     const softness = Math.max(0.0, Math.min(1.0, (drySettings.pigmentLoad ?? 82) / 100));
     // Doubled softness curve: 0% (8H) = old HB (0.50), 100% (8B) = 16B (2.00)
     const softDoubled = 0.50 + 1.50 * softness;
@@ -452,9 +554,11 @@ class DryTuftBundle {
     const wax = (drySettings.waxiness ?? 6) / 100;
     const chipRate = (drySettings.dustChipping ?? 64) / 100;
     const knockAmt = (drySettings.knockAway ?? 32) / 100;
-    // Slider 0..100% maps to physical upper range 50..100% (50% is the light low-catch floor, 100% is full catch)
+    // Slider 0..100% maps to physical upper range 50..100% (modulated dynamically by S-GRIP if provided)
     const rawTooth = Math.max(0.0, Math.min(1.0, (drySettings.toothThreshold ?? 14) / 100));
-    const tooth = 0.50 + 0.50 * rawTooth;
+    const tooth = Number.isFinite(toothThreshOverride)
+      ? Math.max(0.06, Math.min(1.0, toothThreshOverride))
+      : (0.50 + 0.50 * rawTooth);
     const brittle = Math.max(0.0, 1.0 - wax * 0.88);
     const effToothCatch = Math.min(
       1.0,
@@ -541,7 +645,7 @@ class DryTuftBundle {
 
       // Rigid stick tilt contact + lifted heel cutoff
       const tiltDot = rx * tiltBiasX + ry * tiltBiasY;
-      if (tiltMag > 0.14 && tiltDot < -0.58 * (1.0 - press * 0.42)) {
+      if (tiltMag > 0.14 && tiltDot < -0.58 * (1.0 - gatePress * 0.42)) {
         if (isDrawTool) {
           b.touching = false;
           b.weight = 0.0;
@@ -573,12 +677,15 @@ class DryTuftBundle {
         touchingCount++;
 
         const edgeGate = Math.max(0.0, (b.radialDist - (1.0 - gateThresh)) / Math.max(0.05, gateThresh));
-        const pContact = Math.max(0.22, Math.min(1.0, (press - edgeGate * 0.30) / Math.max(0.22, 1.0 - edgeGate * 0.30)));
+        const gateAtten = edgeGate > 0.0
+          ? Math.max(0.22, Math.min(1.0, (gatePress - edgeGate * 0.34) / Math.max(0.22, 1.0 - edgeGate * 0.34)))
+          : 1.0;
+        const pContact = Math.max(0.16, Math.min(1.0, press * gateAtten));
         const toothBite = Math.max(0.32, Math.min(1.0, catchMargin * 2.2 + 0.48));
         const matRatio = Math.max(0.0, Math.min(1.0, b.material / Math.max(0.01, b.maxMaterial || 1.0)));
         const depletionFade = 0.22 + 0.78 * Math.pow(matRatio, 0.78);
         b.weight = Math.max(0.0, Math.min(1.0, b.alphaWeight * (0.42 + 0.58 * pContact) * (0.46 + 0.54 * toothBite) * Math.min(1.25, tiltContact) * depletionFade));
-        segGain = b.weight;
+        segGain = Math.max(0.04, Math.min(1.35, b.weight * spdOpac));
 
         const leadDot = rx * dirX + ry * dirY;
         const turnDot = rx * turnX + ry * turnY;
@@ -597,20 +704,11 @@ class DryTuftBundle {
         const halfW = baseHalf * (shapeMode === 0 ? 1.02 : 0.90) * (1.0 + tiltMag * 0.14);
         const halfH = baseHalf * (shapeMode === 0 ? 0.86 : 0.88);
 
-        segs.push({
-          x0,
-          y0,
-          x1,
-          y1,
-          halfW,
-          halfH,
-          angleRad: rotAngle + b.localAngle,
-          wearFlat: b.wear,
-          pressure: press,
-          gain: segGain,
-          shapeMode,
-          seed: b.seed
-        });
+        segSink.push(
+          x0, y0, x1, y1,
+          halfW, halfH, rotAngle + b.localAngle, b.wear,
+          press, segGain, shapeMode, b.seed
+        );
 
         // Physical material consumption & wild stochastic fracture
         if (stepDist > 0.25) {
@@ -692,23 +790,17 @@ class DryTuftBundle {
                 const dustSize = Math.max(0.24, Math.min(sizeLimit, 0.24 + r1 * (sk === 0 ? 0.95 : 0.64)));
                 const skidLen = dustSize * (0.22 + 0.85 * knockAmt * (0.25 + 0.85 * speedNorm));
 
-                segs.push({
-                  x0: sx0,
-                  y0: sy0,
-                  x1: sx0 + kDirX * skidLen,
-                  y1: sy0 + kDirY * skidLen,
-                  halfW: dustSize,
-                  halfH: dustSize * (0.62 + 0.34 * r2),
-                  angleRad: scatterAng + (r2 - 0.5) * 1.1,
-                  wearFlat: 0.08,
-                  pressure: press,
-                  gain: Math.min(
-                    0.85,
-                    press * b.alphaWeight * (0.32 + 0.68 * chipRate) * brittle * (0.42 + 0.58 * softness) * (0.55 + 0.45 * r3)
+                segSink.push(
+                  sx0, sy0, sx0 + kDirX * skidLen, sy0 + kDirY * skidLen,
+                  dustSize, dustSize * (0.62 + 0.34 * r2), scatterAng + (r2 - 0.5) * 1.1, 0.08,
+                  press,
+                  Math.min(
+                    1.0,
+                    press * b.alphaWeight * (0.32 + 0.68 * chipRate) * brittle * (0.42 + 0.58 * softness) * (0.55 + 0.45 * r3) * spdOpac
                   ),
-                  shapeMode: 3, // Shattered micro-dust fleck
-                  seed: r1
-                });
+                  3, // Shattered micro-dust fleck
+                  r1
+                );
 
                 if (sk < 2 && newDust.length < 24) {
                   newDust.push({
@@ -735,10 +827,14 @@ class DryTuftBundle {
       } else {
         // Non-depleting Dry Smudge Stump / Dry Eraser segment emission
         touchingCount++;
+        const edgeGate = Math.max(0.0, (b.radialDist - (1.0 - gateThresh)) / Math.max(0.05, gateThresh));
+        const gateAtten = edgeGate > 0.0
+          ? Math.max(0.24, Math.min(1.0, (gatePress - edgeGate * 0.30) / Math.max(0.24, 1.0 - edgeGate * 0.30)))
+          : 1.0;
         const radialSoft = Math.max(0.35, 1.0 - b.radialDist * 0.28);
         segGain = Math.max(
-          0.25,
-          Math.min(1.0, b.alphaWeight * (isSmudgeTool ? (0.45 + 0.55 * press) : (0.35 + 0.65 * press)) * radialSoft * Math.min(1.2, tiltContact))
+          0.08,
+          Math.min(1.35, b.alphaWeight * (isSmudgeTool ? (0.45 + 0.55 * press) : (0.35 + 0.65 * press)) * gateAtten * radialSoft * Math.min(1.2, tiltContact) * spdOpac)
         );
 
         const offX = rx * rBundle;
@@ -746,20 +842,11 @@ class DryTuftBundle {
         const rawHalf = Math.max(0.32, rBundle * b.radiusScale * countScale * (0.78 + 0.28 * press) * (isSmudgeTool ? 1.16 : 1.06));
         const baseHalf = Math.min(rawHalf, Math.max(0.35, rBundle * 0.44));
         const shapeMode = this._resolveShapeInt(b);
-        segs.push({
-          x0: fromX + offX,
-          y0: fromY + offY,
-          x1: toX + offX,
-          y1: toY + offY,
-          halfW: baseHalf * (shapeMode === 0 ? 1.04 : 0.94),
-          halfH: baseHalf * 0.90,
-          angleRad: rotAngle + b.localAngle,
-          wearFlat: 0.0,
-          pressure: press,
-          gain: segGain,
-          shapeMode,
-          seed: b.seed
-        });
+        segSink.push(
+          fromX + offX, fromY + offY, toX + offX, toY + offY,
+          baseHalf * (shapeMode === 0 ? 1.04 : 0.94), baseHalf * 0.90, rotAngle + b.localAngle, 0.0,
+          press, segGain, shapeMode, b.seed
+        );
       }
     }
 
@@ -793,7 +880,7 @@ class DryTuftBundle {
 
       this.avgWear = wearSum / Math.max(1, tufts.length);
     }
-    return segs;
+    return segSink.count;
   }
 }
 
@@ -803,7 +890,60 @@ let _lastRawPt = null;
 let _lastMidPt = null;
 let _lastStrokeTime = 0;
 let _lastPreviewTime = 0;
-let _cpuActiveStroke = false;
+
+const FLOATS_PER_SEG = 12;
+const _segSink = {
+  data: new Float32Array(2048 * FLOATS_PER_SEG),
+  cap: 2048,
+  count: 0,
+  push(x0, y0, x1, y1, halfW, halfH, angleRad, wearFlat, pressure, gain, shapeMode, seed) {
+    if (this.count >= this.cap) {
+      this.cap *= 2;
+      const next = new Float32Array(this.cap * FLOATS_PER_SEG);
+      next.set(this.data);
+      this.data = next;
+    }
+    const base = this.count * FLOATS_PER_SEG;
+    const d = this.data;
+    d[base] = x0;
+    d[base + 1] = y0;
+    d[base + 2] = x1;
+    d[base + 3] = y1;
+    d[base + 4] = halfW;
+    d[base + 5] = halfH;
+    d[base + 6] = angleRad;
+    d[base + 7] = wearFlat;
+    d[base + 8] = pressure;
+    d[base + 9] = gain;
+    d[base + 10] = shapeMode;
+    d[base + 11] = seed;
+    this.count++;
+  }
+};
+
+let _capBuf = new Float32Array(64 * FLOATS_PER_SEG);
+function _extractEndCapBuf(startIdx, endIdx) {
+  let capCount = 0;
+  const src = _segSink.data;
+  const maxNeeded = endIdx - startIdx;
+  if (maxNeeded * FLOATS_PER_SEG > _capBuf.length) {
+    _capBuf = new Float32Array(maxNeeded * FLOATS_PER_SEG);
+  }
+  for (let i = startIdx; i < endIdx; i++) {
+    const sb = i * FLOATS_PER_SEG;
+    if (src[sb + 10] === 3) continue; // skip dust shards
+    const db = capCount * FLOATS_PER_SEG;
+    _capBuf[db] = src[sb + 2];
+    _capBuf[db + 1] = src[sb + 3];
+    _capBuf[db + 2] = src[sb + 2];
+    _capBuf[db + 3] = src[sb + 3];
+    for (let k = 4; k < FLOATS_PER_SEG; k++) {
+      _capBuf[db + k] = src[sb + k];
+    }
+    capCount++;
+  }
+  return capCount;
+}
 
 export function syncDrySettingsFromTip(tipSettings, enabledOverride = null) {
   if (!tipSettings) return;
@@ -824,6 +964,7 @@ export function syncDrySettingsFromTip(tipSettings, enabledOverride = null) {
   drySettings.knockAway = tipSettings.dryKnockAway ?? 32;
   drySettings.drySmudge = tipSettings.drySmudge ?? 38;
   drySettings.drySmudgeToolAmount = tipSettings.drySmudgeToolAmount ?? 65;
+  drySettings.randomness = tipSettings.dryRandomness ?? 28;
   drySettings.tufts = tipSettings.sumiBristles ?? 24;
   drySettings.pressureGate = tipSettings.sumiPressureGate ?? 18;
   drySettings.autoSharpen = !!tipSettings.dryAutoSharpen;
@@ -921,11 +1062,12 @@ export function renderDryBristlePreview(engine = null) {
       continue;
     }
 
+    const zVis = 0.28 + 0.72 * Math.min(1.0, (b.zHeight ?? 0.8) * 1.05);
     const alpha = !isDrawTool
-      ? (subTool === 'eraser' ? 0.55 : 0.72)
+      ? (subTool === 'eraser' ? 0.55 * zVis : 0.72 * zVis)
       : (!b.touching
           ? 0.22
-          : Math.max(0.35, Math.min(0.96, 0.42 + 0.52 * (b.weight ?? 1.0) * Math.max(0.35, b.material ?? 1.0))));
+          : Math.max(0.24, Math.min(0.96, (0.42 + 0.52 * (b.weight ?? 1.0) * Math.max(0.35, b.material ?? 1.0)) * zVis)));
     ctx.fillStyle = `rgba(${shade}, ${shade}, ${shade + 4}, ${alpha.toFixed(2)})`;
 
     if (shape === 1) {
@@ -959,7 +1101,7 @@ export function renderDryBristlePreview(engine = null) {
 
 export function syncDryTip(engine) {
   _lastKnownTip = engine?.brush?.tip || _lastKnownTip || null;
-  _dryBundle.rebuildTufts(drySettings.tufts, _lastKnownTip);
+  _dryBundle.rebuildTufts(drySettings.tufts, _lastKnownTip, drySettings.randomness);
   if (drySettings.enabled) {
     renderDryBristlePreview(engine);
   }
@@ -967,15 +1109,19 @@ export function syncDryTip(engine) {
 
 export function sharpenDryTool(engine) {
   _lastKnownTip = engine?.brush?.tip || _lastKnownTip || null;
-  _dryBundle.rebuildTufts(drySettings.tufts, _lastKnownTip);
+  _dryBundle.rebuildTufts(drySettings.tufts, _lastKnownTip, drySettings.randomness);
   _dryBundle.sharpen();
   renderDryBristlePreview(engine);
 }
 
 export function applyDryMediaPreset(app, presetName) {
   const normalized = presetName === 'chalk' ? 'charcoal' : presetName;
+  if (!app || !DRY_PRESETS[normalized]) return;
+  if (typeof app.setDrySubtool === 'function') {
+    app.setDrySubtool(normalized);
+    return;
+  }
   const basePreset = DRY_PRESETS[normalized];
-  if (!basePreset || !app) return;
   if (app.activeTool !== TOOLS.DRY && app.setTool) {
     app.setTool(TOOLS.DRY);
   }
@@ -998,6 +1144,7 @@ export function applyDryMediaPreset(app, presetName) {
     dryDustChipping: cfg.dustChipping,
     dryKnockAway: cfg.knockAway,
     drySmudge: cfg.drySmudge,
+    dryRandomness: cfg.randomness ?? 28,
     sumiPressureGate: cfg.pressureGate
   });
   for (let i = 0; i < entries.length; i++) {
@@ -1065,12 +1212,18 @@ export function updateDryMediaUI(app) {
   // Sidebar & Advanced category visibility sync
   const spanCtrl = document.getElementById('sumi-span-control');
   const bristlesCtrl = document.getElementById('sumi-bristles-control');
+  const bristlesLbl = document.getElementById('lbl-sumi-bristles');
+  const bristlesSlider = document.getElementById('brush-sumi-bristles');
   const splitCtrl = document.getElementById('sumi-split-control');
+  const dryRandCtrl = document.getElementById('dry-randomness-control');
   const dryLoadCtrl = document.getElementById('dry-load-control');
   const dryToothCtrl = document.getElementById('dry-tooth-control');
   if (spanCtrl) spanCtrl.style.display = (isSumiOrDry && !isDry) ? 'block' : 'none';
   if (bristlesCtrl) bristlesCtrl.style.display = isSumiOrDry ? 'block' : 'none';
+  if (bristlesLbl && isSumiOrDry) bristlesLbl.innerText = isDry ? 'GRAINS' : 'BRISTLES';
+  if (bristlesSlider && isSumiOrDry) bristlesSlider.max = isDry ? '96' : '48';
   if (splitCtrl) splitCtrl.style.display = (isSumiOrDry && !isDry) ? 'block' : 'none';
+  if (dryRandCtrl) dryRandCtrl.style.display = (isSumiOrDry && isDry) ? 'block' : 'none';
   if (dryLoadCtrl) dryLoadCtrl.style.display = (isSumiOrDry && isDry) ? 'block' : 'none';
   if (dryToothCtrl) dryToothCtrl.style.display = (isSumiOrDry && isDry) ? 'block' : 'none';
 
@@ -1097,13 +1250,14 @@ export function updateDryMediaUI(app) {
       const v = document.getElementById(valId);
       if (v) v.innerText = `${Math.round(val)}${unit}`;
     };
+    syncSlider('slider-dry-randomness', 'val-dry-randomness', drySettings.randomness ?? 28, '%');
     syncSlider('slider-dry-load', 'val-dry-load', drySettings.pigmentLoad, '%');
     syncSlider('slider-dry-wax', 'val-dry-wax', drySettings.waxiness, '%');
     syncSlider('slider-dry-tooth', 'val-dry-tooth', drySettings.toothThreshold, '%');
     syncSlider('slider-dry-wear', 'val-dry-wear', drySettings.tipWearRate, '%');
     syncSlider('slider-dry-chip', 'val-dry-chip', drySettings.dustChipping, '%');
     syncSlider('slider-dry-knock', 'val-dry-knock', drySettings.knockAway, '%');
-    syncSlider('brush-sumi-bristles', 'sumi-bristles-val', drySettings.tufts ?? 24, '');
+    syncSlider('brush-sumi-bristles', 'sumi-bristles-val', Math.min(96, Math.max(8, drySettings.tufts ?? 24)), '');
     const isSmudgeSub = (drySettings.subTool || 'draw') === 'smudge';
     syncSlider(
       'slider-dry-smudge',
@@ -1211,167 +1365,50 @@ export async function warmDryBrushSolverAsync(engine, opts = {}) {
   return solver.ready ? solver : null;
 }
 
-function getDryPressureMod(engine, pressure, e) {
-  if (!engine || !engine.brush || engine.brush.pressureEnabled === false) return 1.0;
-  if (e && e.pointerType && e.pointerType !== 'pen') return 1.0;
-  if ((!e || !e.pointerType) && (pressure === undefined || pressure >= 0.999)) return 1.0;
-  return Math.max(0.08, Math.min(1.0, pressure ?? 1.0));
+function getDryPressureState(engine, rawPressure, e) {
+  if (!engine || !engine.brush || engine.brush.pressureEnabled === false) {
+    return { rawPress: 1.0, catchPress: 1.0 };
+  }
+  if (e && e.pointerType && e.pointerType !== 'pen') {
+    return { rawPress: 1.0, catchPress: 1.0 };
+  }
+  if ((!e || !e.pointerType) && (rawPressure === undefined || rawPressure >= 0.999)) {
+    return { rawPress: 1.0, catchPress: 1.0 };
+  }
+  const rawPress = Math.max(0.04, Math.min(1.0, rawPressure ?? 1.0));
+  const rawInf = engine.brush.pressureOpacityInfluence;
+  const inf = Math.max(0.0, Math.min(2.0, rawInf !== undefined ? rawInf : 1.0));
+  let catchPress = 1.0;
+  if (inf > 0.001) {
+    catchPress = inf <= 1.0
+      ? ((1.0 - inf) + rawPress * inf)
+      : Math.pow(rawPress, inf);
+  }
+  catchPress = Math.max(0.03, Math.min(1.0, catchPress));
+  return { rawPress, catchPress };
 }
 
-function _paintCpuFallback(engine, segments, colorHex) {
-  if (!engine || !segments || segments.length === 0) return;
-  const subTool = drySettings.subTool || 'draw';
-  if (subTool === 'smudge') return;
-  const isEraser = subTool === 'eraser';
-  const layer = engine.activeLayer;
-  if (layer === 0) return;
-  const wax = (drySettings.waxiness ?? 6) / 100;
-  const softness = Math.max(0.0, Math.min(1.0, (drySettings.pigmentLoad ?? 82) / 100));
-  const softDoubled = 0.50 + 1.50 * softness;
-  const tooth = 0.50 + 0.50 * Math.max(0, Math.min(1, (drySettings.toothThreshold ?? 14) / 100));
-  const layerSet = engine.layerSettings?.[layer];
-  const alphaLock = !!(layerSet && layerSet.alphaLock);
-  if (isEraser && alphaLock) return;
-
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (let i = 0; i < segments.length; i++) {
-    const s = segments[i];
-    const pad = Math.max(s.halfW * 1.6, s.halfH) + 3;
-    minX = Math.min(minX, Math.min(s.x0, s.x1) - pad);
-    minY = Math.min(minY, Math.min(s.y0, s.y1) - pad);
-    maxX = Math.max(maxX, Math.max(s.x0, s.x1) + pad);
-    maxY = Math.max(maxY, Math.max(s.y0, s.y1) + pad);
+function computeEffectiveDryToothThresh(toothPct, speedGripVal, vFactor) {
+  const rawTooth = Math.max(0.0, Math.min(1.0, (toothPct ?? 14) / 100));
+  const basePhys = 0.50 + 0.50 * rawTooth;
+  const sg = Math.max(-100, Math.min(100, speedGripVal || 0)) / 100;
+  const v = Math.max(0.0, Math.min(1.0, vFactor || 0));
+  if (Math.abs(sg) < 0.001 || v < 0.001) return basePhys;
+  const spd = Math.pow(v, 0.78);
+  if (sg < 0) {
+    return Math.max(0.06, Math.min(1.0, basePhys + sg * spd * 0.48));
   }
-  if (minX >= maxX || minY >= maxY) return;
-
-  engine.strokeMinX = Math.min(engine.strokeMinX ?? Infinity, minX);
-  engine.strokeMaxX = Math.max(engine.strokeMaxX ?? -Infinity, maxX);
-  engine.strokeMinY = Math.min(engine.strokeMinY ?? Infinity, minY);
-  engine.strokeMaxY = Math.max(engine.strokeMaxY ?? -Infinity, maxY);
-
-  const sCX = engine.isStatic ? 0 : Math.floor(minX / engine.chunkSize);
-  const eCX = engine.isStatic ? 0 : Math.floor(maxX / engine.chunkSize);
-  const sCY = engine.isStatic ? 0 : Math.floor(minY / engine.chunkSize);
-  const eCY = engine.isStatic ? 0 : Math.floor(maxY / engine.chunkSize);
-
-  const hasMask = hasActivePaintMask(engine);
-  const scale = engine.isStatic ? (engine.dpiScale || 1.0) : 1.0;
-
-  for (let cx = sCX; cx <= eCX; cx++) {
-    for (let cy = sCY; cy <= eCY; cy++) {
-      const chunk = engine._getChunk(cx, cy);
-      if (!chunk) continue;
-      if ((alphaLock || isEraser) && chunk.isEmpty?.[layer]) continue;
-
-      const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
-      const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
-      if (hasMask && !doesBoxIntersectSelection(engine, lx, ly, lx + chunk.width, ly + chunk.height)) continue;
-
-      const ox = Math.max(lx, minX);
-      const oy = Math.max(ly, minY);
-      const ox2 = Math.min(lx + chunk.width, maxX);
-      const oy2 = Math.min(ly + chunk.height, maxY);
-      const dirtyRectPx = (ox2 > ox && oy2 > oy)
-        ? { x: (ox - lx) * scale, y: (oy - ly) * scale, w: (ox2 - ox) * scale, h: (oy2 - oy) * scale }
-        : null;
-
-      backupChunkRect(engine, chunk, `${cx},${cy}`, dirtyRectPx, { layer, dirtyIsEmpty: false });
-      const ctx = chunk.ctxs[layer];
-      let targetCtx = ctx;
-      let scCanvas = null;
-      const cwPx = chunk.canvases[layer]?.width || Math.round(chunk.width * scale);
-      const chPx = chunk.canvases[layer]?.height || Math.round(chunk.height * scale);
-
-      if (hasMask) {
-        if (!engine._dryBrushCpuMaskScratch) {
-          engine._dryBrushCpuMaskScratch = document.createElement('canvas');
-        }
-        scCanvas = engine._dryBrushCpuMaskScratch;
-        if (scCanvas.width !== cwPx || scCanvas.height !== chPx) {
-          scCanvas.width = cwPx;
-          scCanvas.height = chPx;
-        }
-        targetCtx = scCanvas.getContext('2d', { alpha: true });
-        targetCtx.save();
-        targetCtx.setTransform(1, 0, 0, 1, 0, 0);
-        targetCtx.clearRect(0, 0, cwPx, chPx);
-        targetCtx.setTransform(scale, 0, 0, scale, 0, 0);
-        targetCtx.globalCompositeOperation = 'source-over';
-        targetCtx.fillStyle = isEraser ? '#000000' : (colorHex || engine.brush?.color || '#1c1c1c');
-      } else {
-        targetCtx.save();
-        targetCtx.beginPath();
-        targetCtx.rect(0, 0, chunk.width, chunk.height);
-        targetCtx.clip();
-        targetCtx.globalCompositeOperation = isEraser ? 'destination-out' : (alphaLock ? 'source-atop' : 'source-over');
-        targetCtx.fillStyle = isEraser ? '#000000' : (colorHex || engine.brush?.color || '#1c1c1c');
-      }
-
-      for (let i = 0; i < segments.length; i++) {
-        const s = segments[i];
-        const effTooth = Math.min(1.0, tooth * (0.42 + 0.58 * s.pressure) + s.pressure * 0.28);
-        const peakProb = Math.min(1.0, (0.30 + 0.70 * s.pressure) * (0.48 + 0.52 * effTooth) * (0.72 + 0.28 * wax));
-        if (s.shapeMode === 3 && ((i + Math.floor(s.seed * 13)) % 2 === 1)) continue;
-        targetCtx.globalAlpha = isEraser
-          ? Math.max(0.08, Math.min(0.85, s.gain * (0.35 + 0.65 * s.pressure) * 0.65))
-          : Math.max(0.05, Math.min(0.95, s.gain * (0.28 + 0.72 * Math.pow(softDoubled * 0.65, 0.75)) * peakProb * 0.58));
-        targetCtx.save();
-        targetCtx.translate(s.x1 - lx, s.y1 - ly);
-        targetCtx.rotate(s.angleRad);
-        const hw = s.halfW * (1 + s.wearFlat * 0.65);
-        const hh = s.halfH * (1 - s.wearFlat * 0.15);
-        if (s.shapeMode === 1) {
-          targetCtx.beginPath();
-          targetCtx.moveTo(0, -hh);
-          targetCtx.lineTo(hw, hh);
-          targetCtx.lineTo(-hw, hh);
-          targetCtx.closePath();
-          targetCtx.fill();
-        } else {
-          targetCtx.fillRect(-hw, -hh, hw * 2, hh * 2);
-        }
-        targetCtx.restore();
-      }
-      targetCtx.restore();
-
-      if (hasMask && scCanvas) {
-        const anyInside = applySelectionMaskToCtx(engine, targetCtx, lx, ly, 0, 0, cwPx, chPx, scale, 'destination-in');
-        if (!anyInside) continue;
-        ctx.save();
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.globalAlpha = 1.0;
-        ctx.globalCompositeOperation = isEraser ? 'destination-out' : (alphaLock ? 'source-atop' : 'source-over');
-        ctx.drawImage(scCanvas, 0, 0);
-        ctx.restore();
-      }
-      if (!isEraser && chunk.isEmpty) chunk.isEmpty[layer] = false;
-      engine._markDirty(`${cx},${cy}`, layer, false, false, false, false, dirtyRectPx);
-    }
-  }
+  return Math.max(0.06, Math.min(1.0, basePhys + sg * spd * 0.52));
 }
 
-function _extractEndCapSegs(stepSegs) {
-  if (!stepSegs || stepSegs.length === 0) return [];
-  const caps = [];
-  for (let i = 0; i < stepSegs.length; i++) {
-    const s = stepSegs[i];
-    if (s.shapeMode === 3) continue;
-    caps.push({
-      x0: s.x1,
-      y0: s.y1,
-      x1: s.x1,
-      y1: s.y1,
-      halfW: s.halfW,
-      halfH: s.halfH,
-      angleRad: s.angleRad,
-      wearFlat: s.wearFlat,
-      pressure: s.pressure,
-      gain: s.gain,
-      shapeMode: s.shapeMode,
-      seed: s.seed
-    });
+function computeDrySpeedOpacityMod(speedOpacityVal, vFactor) {
+  const so = Math.max(-100, Math.min(100, speedOpacityVal || 0));
+  const v = Math.max(0.0, Math.min(1.0, vFactor || 0));
+  if (Math.abs(so) < 0.01 || v < 0.001) return 1.0;
+  if (so > 0) {
+    return Math.min(1.8, 1.0 + v * (so / 100));
   }
-  return caps;
+  return Math.max(0.08, 1.0 + v * (so / 100) * 0.9);
 }
 
 export function startDryBrushStroke(engine, worldPos, e = null) {
@@ -1383,7 +1420,7 @@ export function startDryBrushStroke(engine, worldPos, e = null) {
   }
 
   _lastKnownTip = engine.brush?.tip || _lastKnownTip || null;
-  _dryBundle.rebuildTufts(drySettings.tufts, _lastKnownTip);
+  _dryBundle.rebuildTufts(drySettings.tufts, _lastKnownTip, drySettings.randomness);
   if (drySettings.autoSharpen) {
     _dryBundle.sharpen();
   } else if ((_dryBundle.remainingRatio ?? 1.0) <= 0.34) {
@@ -1392,19 +1429,28 @@ export function startDryBrushStroke(engine, worldPos, e = null) {
   _dryBundle.angleTracker.resetAt(worldPos.x, worldPos.y, 0);
 
   const solver = getGpuDryBrushSolver(engine);
-  _cpuActiveStroke = !(solver && solver.ready && solver.beginStroke());
+  if (!solver || !solver.ready || !solver.beginStroke()) {
+    _lastRawPt = null;
+    _lastMidPt = null;
+    return;
+  }
 
-  const startPres = getDryPressureMod(engine, worldPos.pressure ?? 1.0, e);
+  const pState = getDryPressureState(engine, worldPos.pressure ?? 1.0, e);
+  const startPres = pState.catchPress;
+  const startRawPres = pState.rawPress;
   const baseSize = engine.brush.size || worldPos.size || 40;
   const effectiveSize = Math.max(0.5, worldPos.size ?? baseSize);
   const tiltX = (e && Number.isFinite(e.tiltX)) ? e.tiltX / 90 : 0;
   const tiltY = (e && Number.isFinite(e.tiltY)) ? e.tiltY / 90 : 0;
+  const startTooth = computeEffectiveDryToothThresh(drySettings.toothThreshold, engine.brush?.speedGrip ?? 0, 0);
 
   _lastRawPt = {
     x: worldPos.x,
     y: worldPos.y,
     size: effectiveSize,
     pressure: startPres,
+    rawPressure: startRawPres,
+    vFactor: 0,
     color: worldPos.color || engine.brush.color,
     tiltX,
     tiltY
@@ -1412,50 +1458,55 @@ export function startDryBrushStroke(engine, worldPos, e = null) {
   _lastMidPt = null;
   _lastStrokeTime = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
 
-  const segs = _dryBundle.buildSegments({
+  _segSink.count = 0;
+  _dryBundle.buildSegmentsInto({
     fromX: worldPos.x,
     fromY: worldPos.y,
     toX: worldPos.x,
     toY: worldPos.y,
     sizePx: effectiveSize,
     pressure: startPres,
+    rawPressure: startRawPres,
+    toothThreshOverride: startTooth,
+    speedOpacMod: 1.0,
     tiltX,
     tiltY,
     velX: 0,
     velY: 0,
     stepDist: 0,
     engineAngleRad: engine.rotation || 0
-  });
+  }, _segSink);
 
-  if (!_cpuActiveStroke && solver && solver.active) {
-    solver.stepSegments(
-      engine,
-      segs,
-      {
-        x: 0,
-        y: 0,
-        segFromX: worldPos.x,
-        segFromY: worldPos.y,
-        segToX: worldPos.x,
-        segToY: worldPos.y,
-        brushRadius: Math.max(1, effectiveSize * 0.5),
-        rotAngle: _dryBundle.lastRotAngle || 0,
-        stepDist: 0,
-        pressure: startPres
-      },
-      _lastRawPt.color,
-      drySettings,
-      _extractEndCapSegs(segs)
-    );
-  } else {
-    _paintCpuFallback(engine, segs, _lastRawPt.color);
-  }
+  const segCount = _segSink.count;
+  const capCount = _extractEndCapBuf(0, segCount);
+  solver.stepSegments(
+    engine,
+    _segSink.data,
+    segCount,
+    {
+      x: 0,
+      y: 0,
+      segFromX: worldPos.x,
+      segFromY: worldPos.y,
+      segToX: worldPos.x,
+      segToY: worldPos.y,
+      brushRadius: Math.max(1, effectiveSize * 0.5),
+      rotAngle: _dryBundle.lastRotAngle || 0,
+      stepDist: 0,
+      pressure: startPres
+    },
+    _lastRawPt.color,
+    { ...drySettings, effToothThresh: startTooth },
+    _capBuf,
+    capCount
+  );
 
   _lastPreviewTime = performance.now();
   renderDryBristlePreview(engine);
 }
 
 function _emitDryQuadraticBatch(engine, solver, pStart, pCtrl, pEnd, velMag, color) {
+  if (!solver || !solver.active) return;
   const arcEst =
     Math.hypot(pCtrl.x - pStart.x, pCtrl.y - pStart.y) +
     Math.hypot(pEnd.x - pCtrl.x, pEnd.y - pCtrl.y);
@@ -1465,18 +1516,56 @@ function _emitDryQuadraticBatch(engine, solver, pStart, pCtrl, pEnd, velMag, col
   const maxSubStep = Math.max(3.5, Math.min(22.0, avgSize * 0.20));
   const steps = Math.max(1, Math.min(24, Math.ceil(arcEst / maxSubStep)));
   const isSmudgeTool = (drySettings.subTool || 'draw') === 'smudge';
+  const speedGripVal = engine?.brush?.speedGrip ?? 0;
+  const speedOpacVal = engine?.brush?.speedOpacity ?? 0;
 
   let prevX = pStart.x;
   let prevY = pStart.y;
   let batchFromX = pStart.x;
   let batchFromY = pStart.y;
   let batchDist = 0;
-  let allSegs = [];
-  let lastStepSegs = null;
+  let lastStepStart = 0;
+  let lastStepEnd = 0;
   let lastVelX = 0;
   let lastVelY = 0;
   let lastStepSize = avgSize;
   let lastStepPres = pEnd.pressure;
+  let lastStepTooth = computeEffectiveDryToothThresh(drySettings.toothThreshold, speedGripVal, pEnd.vFactor || 0);
+
+  _segSink.count = 0;
+
+  const flushBatch = (stepSize, stepPres, batchTooth) => {
+    const count = _segSink.count;
+    if (count <= 0) return;
+    const capCount = _extractEndCapBuf(lastStepStart, lastStepEnd);
+    solver.stepSegments(
+      engine,
+      _segSink.data,
+      count,
+      {
+        x: lastVelX,
+        y: lastVelY,
+        segFromX: batchFromX,
+        segFromY: batchFromY,
+        segToX: prevX,
+        segToY: prevY,
+        brushRadius: Math.max(1, stepSize * 0.5),
+        rotAngle: _dryBundle.lastRotAngle || 0,
+        stepDist: batchDist,
+        pressure: stepPres
+      },
+      color,
+      { ...drySettings, effToothThresh: batchTooth },
+      _capBuf,
+      capCount
+    );
+    _segSink.count = 0;
+    lastStepStart = 0;
+    lastStepEnd = 0;
+    batchFromX = prevX;
+    batchFromY = prevY;
+    batchDist = 0;
+  };
 
   for (let s = 0; s < steps; s++) {
     const t1 = (s + 1) / steps;
@@ -1494,92 +1583,49 @@ function _emitDryQuadraticBatch(engine, solver, pStart, pCtrl, pEnd, velMag, col
 
     const stepSize = pStart.size + (pEnd.size - pStart.size) * t1;
     const stepPres = pStart.pressure + (pEnd.pressure - pStart.pressure) * t1;
+    const stepRawPres = (pStart.rawPressure ?? pStart.pressure) + ((pEnd.rawPressure ?? pEnd.pressure) - (pStart.rawPressure ?? pStart.pressure)) * t1;
+    const stepVFactor = (pStart.vFactor || 0) + ((pEnd.vFactor || 0) - (pStart.vFactor || 0)) * t1;
+    const stepTooth = computeEffectiveDryToothThresh(drySettings.toothThreshold, speedGripVal, stepVFactor);
+    const stepOpacMod = computeDrySpeedOpacityMod(speedOpacVal, stepVFactor);
     const stepTiltX = (pStart.tiltX || 0) + ((pEnd.tiltX || 0) - (pStart.tiltX || 0)) * t1;
     const stepTiltY = (pStart.tiltY || 0) + ((pEnd.tiltY || 0) - (pStart.tiltY || 0)) * t1;
     lastStepSize = stepSize;
     lastStepPres = stepPres;
+    lastStepTooth = stepTooth;
 
-    const segs = _dryBundle.buildSegments({
+    lastStepStart = _segSink.count;
+    lastStepEnd = _dryBundle.buildSegmentsInto({
       fromX: prevX,
       fromY: prevY,
       toX: nx,
       toY: ny,
       sizePx: stepSize,
       pressure: stepPres,
+      rawPressure: stepRawPres,
+      toothThreshOverride: stepTooth,
+      speedOpacMod: stepOpacMod,
       tiltX: stepTiltX,
       tiltY: stepTiltY,
       velX: lastVelX,
       velY: lastVelY,
       stepDist: subDist,
       engineAngleRad: engine.rotation || 0
-    });
-    lastStepSegs = segs;
-    for (let k = 0; k < segs.length; k++) allSegs.push(segs[k]);
+    }, _segSink);
 
     prevX = nx;
     prevY = ny;
     batchDist += subDist;
 
     const smudgeFlush = isSmudgeTool && batchDist >= Math.max(4.0, stepSize * 0.35);
-    if (allSegs.length >= 1600 || smudgeFlush) {
-      if (!_cpuActiveStroke && solver && solver.active) {
-        solver.stepSegments(
-          engine,
-          allSegs,
-          {
-            x: lastVelX,
-            y: lastVelY,
-            segFromX: batchFromX,
-            segFromY: batchFromY,
-            segToX: prevX,
-            segToY: prevY,
-            brushRadius: Math.max(1, stepSize * 0.5),
-            rotAngle: _dryBundle.lastRotAngle || 0,
-            stepDist: batchDist,
-            pressure: stepPres
-          },
-          color,
-          drySettings,
-          _extractEndCapSegs(lastStepSegs)
-        );
-      } else {
-        _paintCpuFallback(engine, allSegs, color);
-      }
-      allSegs = [];
-      batchFromX = prevX;
-      batchFromY = prevY;
-      batchDist = 0;
+    if (_segSink.count >= 1600 || smudgeFlush) {
+      flushBatch(stepSize, stepPres, stepTooth);
     }
   }
 
-  if (allSegs.length > 0) {
-    if (!_cpuActiveStroke && solver && solver.active) {
-      solver.stepSegments(
-        engine,
-        allSegs,
-        {
-          x: lastVelX,
-          y: lastVelY,
-          segFromX: batchFromX,
-          segFromY: batchFromY,
-          segToX: prevX,
-          segToY: prevY,
-          brushRadius: Math.max(1, lastStepSize * 0.5),
-          rotAngle: _dryBundle.lastRotAngle || 0,
-          stepDist: batchDist,
-          pressure: lastStepPres
-        },
-        color,
-        drySettings,
-        _extractEndCapSegs(lastStepSegs)
-      );
-    } else {
-      _paintCpuFallback(engine, allSegs, color);
-    }
-  }
+  flushBatch(lastStepSize, lastStepPres, lastStepTooth);
 }
 
-export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color, pressure, e = null) {
+export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color, pressure, e = null, vFactor = null) {
   if (!engine || !_lastRawPt || engine.activeLayer === 0) return;
 
   const dx = worldTo.x - _lastRawPt.x;
@@ -1592,24 +1638,30 @@ export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color,
   const now = performance.now();
   const dt = Math.max(0.004, Math.min(0.05, (evNow - _lastStrokeTime) / 1000));
   const velMag = Math.min(28, (dist / dt) * 0.04);
+  const resolvedVFactor = Number.isFinite(vFactor)
+    ? Math.max(0, Math.min(1, vFactor))
+    : Math.pow(Math.min(1, (dist / Math.max(1, (evNow - _lastStrokeTime))) / Math.max(1, (engine.brush?.speedMax || 5.0) * 1.5)), 1.5);
   const tiltX = (e && Number.isFinite(e.tiltX)) ? e.tiltX / 90 : 0;
   const tiltY = (e && Number.isFinite(e.tiltY)) ? e.tiltY / 90 : 0;
 
   const baseSize = engine.brush.size || dynamicSize || 40;
   const effectiveSize = Math.max(0.5, dynamicSize ?? baseSize);
-  const curPres = getDryPressureMod(engine, pressure ?? 1.0, e);
+  const pState = getDryPressureState(engine, pressure ?? 1.0, e);
 
   const pNew = {
     x: worldTo.x,
     y: worldTo.y,
     size: effectiveSize,
-    pressure: curPres,
+    pressure: pState.catchPress,
+    rawPressure: pState.rawPress,
+    vFactor: resolvedVFactor,
     color: color || engine.brush.color,
     tiltX,
     tiltY
   };
 
-  const solver = !_cpuActiveStroke ? engine.gpuRenderer?.dryBrushSolver : null;
+  const solver = engine.gpuRenderer?.dryBrushSolver;
+  if (!solver || !solver.active) return;
 
   if (!_lastMidPt) {
     const mid1 = {
@@ -1617,6 +1669,8 @@ export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color,
       y: (_lastRawPt.y + pNew.y) * 0.5,
       size: (_lastRawPt.size + pNew.size) * 0.5,
       pressure: (_lastRawPt.pressure + pNew.pressure) * 0.5,
+      rawPressure: ((_lastRawPt.rawPressure ?? _lastRawPt.pressure) + pNew.rawPressure) * 0.5,
+      vFactor: ((_lastRawPt.vFactor || 0) + pNew.vFactor) * 0.5,
       tiltX: (_lastRawPt.tiltX + pNew.tiltX) * 0.5,
       tiltY: (_lastRawPt.tiltY + pNew.tiltY) * 0.5
     };
@@ -1632,6 +1686,8 @@ export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color,
       y: (_lastRawPt.y + pNew.y) * 0.5,
       size: (_lastRawPt.size + pNew.size) * 0.5,
       pressure: (_lastRawPt.pressure + pNew.pressure) * 0.5,
+      rawPressure: ((_lastRawPt.rawPressure ?? _lastRawPt.pressure) + pNew.rawPressure) * 0.5,
+      vFactor: ((_lastRawPt.vFactor || 0) + pNew.vFactor) * 0.5,
       tiltX: (_lastRawPt.tiltX + pNew.tiltX) * 0.5,
       tiltY: (_lastRawPt.tiltY + pNew.tiltY) * 0.5
     };
@@ -1649,8 +1705,8 @@ export function paintDryBrushMove(engine, worldTo, dynamicSize, _opacMod, color,
 }
 
 export function endDryBrushStroke(engine, e = null) {
-  const solver = !_cpuActiveStroke ? engine?.gpuRenderer?.dryBrushSolver : null;
-  if (_lastMidPt && _lastRawPt) {
+  const solver = engine?.gpuRenderer?.dryBrushSolver;
+  if (solver && solver.active && _lastMidPt && _lastRawPt) {
     const remDist = Math.hypot(_lastRawPt.x - _lastMidPt.x, _lastRawPt.y - _lastMidPt.y);
     if (remDist > 0.35) {
       const endTs = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
@@ -1666,7 +1722,6 @@ export function endDryBrushStroke(engine, e = null) {
 
   _lastRawPt = null;
   _lastMidPt = null;
-  _cpuActiveStroke = false;
 
   if (solver && solver.active) {
     solver.endStroke(engine);
@@ -1677,7 +1732,6 @@ export function endDryBrushStroke(engine, e = null) {
 export function cancelDryBrushStroke(engine) {
   _lastRawPt = null;
   _lastMidPt = null;
-  _cpuActiveStroke = false;
   const solver = engine?.gpuRenderer?.dryBrushSolver;
   if (solver) {
     solver.cancel(engine);
