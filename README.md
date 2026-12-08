@@ -65,15 +65,13 @@ Overall every tool can be used as main one. And all tools could be used well in 
 
 Future (WIP)
 
-Sumi needs optimisations... overall optimisations...
-More work on Fluid Paint, needs much more tuning.
-No more big feature / tools. Idea is that you should be able to take one of the tool and do weird stuff with it by playing with sliders.
-Better exports (right now just .png and no settings for it)
-Export of a gif directly from the app, so it is easy to share.
-Better renderer for .MP4 (takes a while sometimes)
-Fixes for things running at the same time to not disrupt workflow. (need a lot of findings, for now it is sumi that needs most attension)
-Procedural brushes giving fun generations for settings, so you can get wild brushes out of nowhere.
-Better procedural surfaces tunings / settings.
-UI adjustments for important sliders to be 'closer' and advanced to be for smaller tunings.
-Magic Wand selector + Key selector (selects a color completely)
-And some other schizo stuff I will find interesting... but I'm pretty much at the end of things I like about painting and I think tools are distinct enough. So tool updates will be a thing, but no new tools. I shall leave it as a council of 9.
+- [ ] Sumi needs optimisations... overall optimisations... [working on]
+- [-] More work on Fluid Paint, needs much more tuning.  [working on, kind of good]
+- [-] No more big feature / tools. Idea is that you should be able to take one of the tool and do weird stuff with it by playing with sliders.  [stencils came in, I won't be testing them much.]
+- [ ] Better exports (right now just .png and no settings for it) 
+- [ ] Better renderer for .MP4 (takes a while sometimes)
+
+- [ ] Procedural brushes giving fun generations for settings, so you can get wild brushes out of nowhere. [need to figure out]
+- [-] Better procedural surfaces tunings / settings.
+- [ ] UI adjustments for important sliders to be 'closer' and advanced to be for smaller tunings.
+- [-] Magic Wand selector + Key selector (selects a color completely)
