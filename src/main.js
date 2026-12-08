@@ -168,8 +168,7 @@ class App {
                 this.engine.brush.airHeightSource = ((tipSettings.airHeightSource || currentSettings.airHeightSource) === 'layer') ? 'layer' : 'surface';
                 this.engine.brush.airBackrunEnabled = !!(tipSettings.airBackrunEnabled ?? currentSettings.airBackrunEnabled);
                 this.engine.brush.airBackrun = tipSettings.airBackrun ?? currentSettings.airBackrun ?? 55;
-                this.engine.brush.airGravityDripEnabled = !!(tipSettings.airGravityDripEnabled ?? currentSettings.airGravityDripEnabled);
-                this.engine.brush.airGravityDrip = tipSettings.airGravityDrip ?? currentSettings.airGravityDrip ?? 50;
+                this.engine.brush.airGravityDrip = tipSettings.airGravityDrip ?? currentSettings.airGravityDrip ?? 0;
                 this.engine.brush.airWaterTension = tipSettings.airWaterTension ?? currentSettings.airWaterTension ?? 55;
                 
                 // Sensitivity
@@ -185,7 +184,7 @@ class App {
                 // Impasto & Airbrush
                 this.engine.brush.paintHeight = (tool === TOOLS.BRUSH) ? (tipSettings.paintHeight ?? currentSettings.paintHeight ?? 0) : 0;
                 this.engine.brush.oiliness = (tool === TOOLS.BRUSH) ? (tipSettings.oiliness ?? currentSettings.oiliness ?? 0.5) : 0;
-                this.engine.brush.airbrush = (tool === TOOLS.BRUSH || tool === TOOLS.SMUDGE) ? (tipSettings.airbrush ?? currentSettings.airbrush ?? 0) : 0;
+                this.engine.brush.airbrush = (tool === TOOLS.BRUSH || tool === TOOLS.SMUDGE || tool === TOOLS.ERASER) ? (tipSettings.airbrush ?? currentSettings.airbrush ?? 0) : 0;
                 
                 // Spacing, Pressure, Jitter
                 this.engine.brush.spacing = tipSettings.spacing ?? currentSettings.spacing ?? 0.05;
@@ -455,10 +454,12 @@ class App {
         fluidBleed: 50,
         fluidTipHardness: 50,
         fluidPressureFlow: 35,
+        fluidPressureHeight: 0,
         oilClumps: valid === 'blender' ? 24 : 22,
         oilClumpSize: 100,
         oilLoadSpan: 750,
         oilAutoReload: true,
+        oilSpatulaHold: 0,
         oilDeplete: true,
         oilImpasto: valid === 'blender' ? 0 : 75,
         oilViscosity: valid === 'blender' ? 65 : 70,
@@ -530,7 +531,7 @@ class App {
                 ['fluidity', 'bristles', 'fluidFlow', 'fluidVortex', 'fluidTurb', 'fluidRetention',
                  'fluidPickup', 'fluidDepth', 'fluidHeightShield', 'fluidGloss', 'fluidShading',
                  'fluidFollowStroke', 'fluidTipAngle', 'fluidBristleContrast', 'fluidBleed',
-                 'fluidTipHardness', 'fluidPressureFlow'].forEach((k) => {
+                 'fluidTipHardness', 'fluidPressureFlow', 'fluidPressureHeight'].forEach((k) => {
                     if (src[k] !== undefined) dst[k] = src[k];
                 });
             } else if (mode === 'blender') {
@@ -1048,8 +1049,7 @@ class App {
             airGranulation: 30,
             airBackrunEnabled: false,
             airBackrun: 55,
-            airGravityDripEnabled: false,
-            airGravityDrip: 50,
+            airGravityDrip: 0,
             airWaterTension: 55,
             airTipPour: 100,
             airFollowStroke: false,
@@ -1143,8 +1143,7 @@ class App {
     map[TOOLS.AIR].airGranulation = 30;
     map[TOOLS.AIR].airBackrunEnabled = false;
     map[TOOLS.AIR].airBackrun = 55;
-    map[TOOLS.AIR].airGravityDripEnabled = false;
-    map[TOOLS.AIR].airGravityDrip = 50;
+    map[TOOLS.AIR].airGravityDrip = 0;
     map[TOOLS.AIR].airWaterTension = 55;
     map[TOOLS.AIR].airTipPour = 100;
     map[TOOLS.AIR].airFollowStroke = false;
@@ -2000,7 +1999,7 @@ class App {
     if (b.tip && (tool === TOOLS.BRUSH || tool === TOOLS.WIREFRAME || tool === TOOLS.ERASER)) {
       const bSize = Math.round(b.size || 20);
       const cacheSize = this.engine._getCacheSize(bSize);
-      const airbrush = (tool === TOOLS.ERASER) ? 0 : (b.airbrush || 0);
+      const airbrush = b.airbrush || 0;
       const sharpen = b.brushSharpen || 0;
       const tipVer = b.tip._tipVersion || 0;
       const color = b.color || '#000000';
@@ -3057,8 +3056,7 @@ class App {
                                 if (!obj.airHeightSource) obj.airHeightSource = 'surface';
                                 if (obj.airBackrunEnabled === undefined) obj.airBackrunEnabled = false;
                                 if (obj.airBackrun === undefined) obj.airBackrun = 55;
-                                if (obj.airGravityDripEnabled === undefined) obj.airGravityDripEnabled = false;
-                                if (obj.airGravityDrip === undefined) obj.airGravityDrip = 50;
+                                if (obj.airGravityDrip === undefined) obj.airGravityDrip = 0;
                                 if (obj.airWaterTension === undefined) obj.airWaterTension = 55;
                             };
                             patchAirV5(migrated);
@@ -3171,6 +3169,20 @@ class App {
                         }
                     } else if (tool === TOOLS.SUMI) {
                         if (this._migrateSumiSubtools(mergedTool)) {
+                            changed = true;
+                        }
+                    } else if (tool === TOOLS.AIR) {
+                        if (!mergedTool._airDripSliderV2) {
+                            const patchAirDrip = (obj) => {
+                                if (!obj || typeof obj !== 'object') return;
+                                if (obj.airGravityDripEnabled === false) obj.airGravityDrip = 0;
+                                delete obj.airGravityDripEnabled;
+                            };
+                            patchAirDrip(mergedTool);
+                            if (mergedTool.tips && typeof mergedTool.tips === 'object') {
+                                Object.keys(mergedTool.tips).forEach((tid) => patchAirDrip(mergedTool.tips[tid]));
+                            }
+                            mergedTool._airDripSliderV2 = true;
                             changed = true;
                         }
                     } else if (mergedTool.tips && typeof mergedTool.tips === 'object') {
@@ -3712,9 +3724,12 @@ class App {
           break;
         case 'z': 
           if (hasCtrl) {
+              e.preventDefault();
+              if (this.engine.isDrawing || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
+                  break;
+              }
               if (e.shiftKey) this.engine.redo();
               else this.engine.undo();
-              e.preventDefault();
           }
           break;
         case 'enter':
@@ -3743,7 +3758,15 @@ class App {
           this.engine.isCapturingTip = false;
           document.getElementById('capture-reticle').style.display = 'none';
           break;
-        case 'y': if (hasCtrl) { this.engine.redo(); e.preventDefault(); } break;
+        case 'y':
+          if (hasCtrl) {
+              e.preventDefault();
+              if (this.engine.isDrawing || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
+                  break;
+              }
+              this.engine.redo();
+          }
+          break;
         case 'w': if (noMod) this._adjSize(-8, e.repeat); break; 
         case 'e': if (noMod) this._adjSize(8, e.repeat); break;  
         case '[': if (noMod) this._adjSize(-5, e.repeat); break;
@@ -4141,7 +4164,17 @@ class App {
     setDisp('oiliness-control', isBrush ? 'block' : 'none');
     setDisp('smudge-alpha-control', isSmudge ? 'block' : 'none');
     setDisp('smudge-pickup-control', isSmudge ? 'block' : 'none');
-    setDisp('airbrush-control', (isBrush || isSmudge) ? 'block' : 'none');
+    setDisp('airbrush-control', (isBrush || isSmudge || isEraser) ? 'block' : 'none');
+    setDisp('wire-density-control', isWire ? 'block' : 'none');
+    setDisp('wire-range-control', isWire ? 'block' : 'none');
+    setDisp('wire-min-dist-control', isWire ? 'block' : 'none');
+    setDisp('air-tip-wetness-control', isAir ? 'block' : 'none');
+    setDisp('air-tip-gravity-drip-control', isAir ? 'block' : 'none');
+    setDisp('air-tip-pour-control', isAir ? 'block' : 'none');
+    setDisp('fluid-tip-flow-control', isClassicFluid ? 'block' : 'none');
+    setDisp('fluid-tip-pickup-control', isClassicFluid ? 'block' : 'none');
+    setDisp('fluid-tip-depth-control', isClassicFluid ? 'block' : 'none');
+    setDisp('oil-spatula-hold-control', (isFluid && activeFluidMode === 'spatula') ? 'block' : 'none');
     setDisp('sumi-span-control', isSumi ? 'block' : 'none');
     setDisp('sumi-bristles-control', isSumiOrDry ? 'block' : 'none');
     const bristlesLbl = el('lbl-sumi-bristles');
@@ -4169,9 +4202,12 @@ class App {
     setDisp('btn-advanced-brush', hasAdv ? 'block' : 'none');
 
     setDisp('cat-pressure', hasAdv ? 'block' : 'none');
+    setDisp('group-fluid-pressure-height', isClassicFluid ? '' : 'none');
+    setDisp('group-air-pressure-flow', isAir ? '' : 'none');
     setDisp('cat-jitter', (isBrush || isSmudge || isWire || isEraser || isAir || isFluid) ? 'block' : 'none');
+    setDisp('group-jitter-hue', (isSmudge || isEraser) ? 'none' : '');
     setDisp('cat-smudge', (isBrush || isSmudge) ? 'block' : 'none');
-    setDisp('cat-wireframe', isWire ? 'block' : 'none');
+    setDisp('cat-wireframe', 'none');
     setDisp('cat-fluid', isClassicFluid ? 'block' : 'none');
     setDisp('cat-oil', isOilFluid ? 'block' : 'none');
     setDisp('cat-air', isAir ? 'block' : 'none');
@@ -4228,27 +4264,31 @@ class App {
         }
     }
 
-    if (isBrush || isSmudge) {
+    if (isBrush || isSmudge || isEraser) {
         if (isBrush) {
             setValSlider('brush-height', 'height-val', (tipSettings.paintHeight || 0) * 100, (v) => `${Math.round(v)}%`);
             setValSlider('brush-oiliness', 'oiliness-val', (tipSettings.oiliness ?? 0.5) * 100, (v) => `${Math.round(v)}%`);
         }
         setValSlider('brush-airbrush', 'airbrush-val', (tipSettings.airbrush || 0) * 100, (v) => `${Math.round(v)}%`);
 
-        const smudgeAlphaEl = el('brush-smudge-alpha');
-        if (smudgeAlphaEl) {
-            const isAlphaOn = (tipSettings.smudgeAlpha !== undefined) ? !!tipSettings.smudgeAlpha : true;
-            smudgeAlphaEl.value = isAlphaOn ? 1 : 0;
-            const valEl = el('smudge-alpha-val');
-            if (valEl) valEl.innerText = isAlphaOn ? 'ON' : 'OFF';
+        if (isSmudge) {
+            const smudgeAlphaEl = el('brush-smudge-alpha');
+            if (smudgeAlphaEl) {
+                const isAlphaOn = (tipSettings.smudgeAlpha !== undefined) ? !!tipSettings.smudgeAlpha : true;
+                smudgeAlphaEl.value = isAlphaOn ? 1 : 0;
+                const valEl = el('smudge-alpha-val');
+                if (valEl) valEl.innerText = isAlphaOn ? 'ON' : 'OFF';
+            }
+            setValSlider('brush-smudge-pickup', 'smudge-pickup-val', tipSettings.smudgePickup ?? 2.0, (v) => v.toFixed(1));
+            setValSlider('adv-smudge-flow-boost', 'adv-smudge-flow-boost-val', getVal('smudgeFlowBoost', 1.0), (v) => v.toFixed(1));
         }
-        setValSlider('brush-smudge-pickup', 'smudge-pickup-val', tipSettings.smudgePickup ?? 2.0, (v) => v.toFixed(1));
-        setValSlider('adv-smudge-flow-boost', 'adv-smudge-flow-boost-val', getVal('smudgeFlowBoost', 1.0), (v) => v.toFixed(1));
     }
 
     if (hasAdv) {
         setValSlider('speed-size', 's-size-val', tipSettings.speedSize, (v) => String(Math.round(v)));
         setValSlider('speed-opacity', 's-opac-val', tipSettings.speedOpacity, (v) => String(Math.round(v)));
+        setDisp('s-val-container', (isSmudge || isEraser) ? 'none' : '');
+        setDisp('s-hue-container', (isSmudge || isEraser) ? 'none' : '');
         setValSlider('speed-value', 's-val-val', tipSettings.speedValue, (v) => String(Math.round(v)));
         setValSlider('speed-hue', 's-hue-val', tipSettings.speedHue, (v) => String(Math.round(v)));
 
@@ -4258,6 +4298,11 @@ class App {
         }
 
         setDisp('s-water-container', (isAir || isSumi) ? '' : 'none');
+        const sWaterLbl = el('lbl-s-water');
+        if (sWaterLbl) {
+            sWaterLbl.innerText = isAir ? 'S-FLOW' : 'S-WATER';
+            sWaterLbl.title = isAir ? 'Speed Flow Sensitivity' : 'Speed Water Sensitivity';
+        }
         if (isAir || isSumi) {
             setValSlider('speed-water', 's-water-val', tipSettings.speedWater ?? (isSumi ? -45 : 0), (v) => String(Math.round(v)));
         }
@@ -4362,16 +4407,11 @@ class App {
         if (sliderAirBackrun) sliderAirBackrun.style.opacity = airBackrunOn ? '1' : '0.45';
         if (this.engine?.brush) this.engine.brush.airBackrunEnabled = airBackrunOn;
 
-        const airDripOn = !!getVal('airGravityDripEnabled', false);
-        const chkAirDrip = el('chk-air-gravity-drip');
-        if (chkAirDrip) chkAirDrip.checked = airDripOn;
-        syncAirUi('adv-air-gravity-drip', 'adv-air-gravity-drip-val', 'airGravityDrip', 50);
+        const dripVal = getVal('airGravityDrip', 0);
+        syncAirUi('adv-air-gravity-drip', 'adv-air-gravity-drip-val', 'airGravityDrip', 0);
         syncAirUi('adv-air-water-tension', 'adv-air-water-tension-val', 'airWaterTension', 55);
-        const sliderAirDrip = el('adv-air-gravity-drip');
-        if (sliderAirDrip) sliderAirDrip.style.opacity = airDripOn ? '1' : '0.45';
         const sliderAirTension = el('adv-air-water-tension');
-        if (sliderAirTension) sliderAirTension.style.opacity = airDripOn ? '1' : '0.45';
-        if (this.engine?.brush) this.engine.brush.airGravityDripEnabled = airDripOn;
+        if (sliderAirTension) sliderAirTension.style.opacity = dripVal > 0 ? '1' : '0.45';
 
         const airPourVal = getVal('airTipPour', 100);
         setValSlider('adv-air-tip-pour', 'adv-air-tip-pour-val', airPourVal, (v) => `${Math.round(v)}%`);
@@ -4433,6 +4473,7 @@ class App {
         syncFluidUiSlider('adv-fluid-bleed', 'adv-fluid-bleed-val', 'fluidBleed', 50);
         syncFluidUiSlider('adv-fluid-tip-hardness', 'adv-fluid-tip-hardness-val', 'fluidTipHardness', 50);
         syncFluidUiSlider('adv-fluid-pressure-flow', 'adv-fluid-pressure-flow-val', 'fluidPressureFlow', 35);
+        syncFluidUiSlider('adv-fluid-pressure-height', 'adv-fluid-pressure-height-val', 'fluidPressureHeight', 0);
 
         // Oil Paint (Subtools 2..5) UI Sync (each subtool reads strictly from its own isolated bucket)
         const isBlenderMode = activeFluidMode === 'blender';
@@ -4474,6 +4515,8 @@ class App {
         syncFluidUiSlider('slider-oil-tip-hardness', 'val-oil-tip-hardness', 'oilTipHardness', isBlenderMode ? 55 : 75);
         syncFluidUiSlider('slider-oil-tip-angle', 'val-oil-tip-angle', 'oilTipAngle', 0, '°');
         syncFluidUiSlider('slider-oil-height-shield', 'val-oil-height-shield', 'fluidHeightShield', 65);
+        const holdVal = Math.max(0, Math.min(10, Math.round(getVal('oilSpatulaHold', 0))));
+        setValSlider('slider-oil-spatula-hold', 'val-oil-spatula-hold', holdVal, (v) => (v <= 0 ? 'AUTO CLEAN' : `${Math.round(v)}x`));
 
         const chkOilStack = el('chk-oil-stack');
         if (chkOilStack) chkOilStack.checked = getVal('oilStackHeight', true);
@@ -4682,8 +4725,7 @@ class App {
             airGranulation: settings.airGranulation ?? 30,
             airBackrunEnabled: settings.airBackrunEnabled ?? false,
             airBackrun: settings.airBackrun ?? 55,
-            airGravityDripEnabled: settings.airGravityDripEnabled ?? false,
-            airGravityDrip: settings.airGravityDrip ?? 50,
+            airGravityDrip: settings.airGravityDrip ?? 0,
             airWaterTension: settings.airWaterTension ?? 55,
             airTipPour: settings.airTipPour ?? 100,
             airFollowStroke: settings.airFollowStroke ?? false,
@@ -4709,11 +4751,13 @@ class App {
             fluidBleed: settings.fluidBleed ?? 50,
             fluidTipHardness: settings.fluidTipHardness ?? 50,
             fluidPressureFlow: settings.fluidPressureFlow ?? 35,
+            fluidPressureHeight: settings.fluidPressureHeight ?? 0,
             fluidMode: isFluidTool ? activeFluidMode : (settings.fluidMode ?? 'fluid'),
             oilClumps: settings.oilClumps ?? (activeFluidMode === 'blender' ? 24 : 22),
             oilClumpSize: settings.oilClumpSize ?? 100,
             oilLoadSpan: settings.oilLoadSpan ?? 750,
             oilAutoReload: settings.oilAutoReload ?? true,
+            oilSpatulaHold: settings.oilSpatulaHold ?? 0,
             oilDeplete: settings.oilDeplete ?? true,
             oilImpasto: settings.oilImpasto ?? (activeFluidMode === 'blender' ? 0 : 75),
             oilViscosity: settings.oilViscosity ?? (activeFluidMode === 'blender' ? 65 : 70),
@@ -5631,8 +5675,7 @@ class App {
             settings.airGranulation = 30;
             settings.airBackrunEnabled = false;
             settings.airBackrun = 55;
-            settings.airGravityDripEnabled = false;
-            settings.airGravityDrip = 50;
+            settings.airGravityDrip = 0;
             settings.airWaterTension = 55;
             settings.airTipPour = 100;
             settings.airFollowStroke = false;

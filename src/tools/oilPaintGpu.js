@@ -234,6 +234,7 @@ uniform float u_prevDistTotal;
 uniform float u_stepJitter;
 uniform vec3 u_canvasBg;
 uniform int u_hasBelow;
+uniform float u_spatulaHold;
 
 ${GLSL_RYB_MIX}
 
@@ -600,8 +601,9 @@ void main() {
     // Steady, physical film transfer across the entire blade as paint coats the canvas (~2-3x blade widths)
     float viscHold = mix(1.18, 0.76, u_viscosity);
     float cutShield = 1.0 - smoothstep(0.02, 0.22, cutAreaFrac);
-    float releaseRate = clamp((0.085 + 0.115 * max(u_pressure, digFrac)) * viscHold * depositTravel * cutShield, 0.0, 0.48);
-    float floorDrain = (resVol > 0.0 && pickWet < 0.5) ? (0.014 * depositTravel * viscHold) : 0.0;
+    float holdDiv = max(1.0, u_spatulaHold);
+    float releaseRate = clamp((0.085 + 0.115 * max(u_pressure, digFrac)) * viscHold * depositTravel * cutShield, 0.0, 0.48) / holdDiv;
+    float floorDrain = (resVol > 0.0 && pickWet < 0.5) ? ((0.014 * depositTravel * viscHold) / holdDiv) : 0.0;
     float depleted = min(resVol, resVol * releaseRate + floorDrain);
     resVol = clamp(resVol + lifted - depleted, 0.0, 1.0);
     if (resVol <= 0.005 || !hasSelfCol || resAlpha <= 0.002) {
@@ -2341,7 +2343,7 @@ export class GpuOilSolver {
           'u_workOrigin', 'u_workSize', 'u_uvClamp', 'u_clumpCount', 'u_mode',
           'u_pickupRatio', 'u_viscosity', 'u_pressure', 'u_pressureCrush', 'u_impasto', 'u_depleteStep', 'u_depleteEnabled',
           'u_physicalMix', 'u_stackHeight', 'u_hasSelMask', 'u_selMaskRect', 'u_tubeColor', 'u_prevTubeColor', 'u_to', 'u_radius', 'u_safeDist', 'u_prevDistTotal', 'u_stepJitter',
-          'u_canvasBg', 'u_hasBelow'
+          'u_canvasBg', 'u_hasBelow', 'u_spatulaHold'
         ]
       },
       {
@@ -3174,6 +3176,7 @@ export class GpuOilSolver {
       gl.uniform1f(this.pickupLocs.u_stepJitter, 0.5);
       gl.uniform3f(this.pickupLocs.u_canvasBg, 1.0, 1.0, 1.0);
       gl.uniform1i(this.pickupLocs.u_hasBelow, 0);
+      gl.uniform1f(this.pickupLocs.u_spatulaHold, 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (stepIdx === 2) {
       gl.enable(gl.SCISSOR_TEST);
@@ -4663,6 +4666,7 @@ export class GpuOilSolver {
       gl.uniform1f(this.pickupLocs.u_stepJitter, Math.random());
       gl.uniform3f(this.pickupLocs.u_canvasBg, canvasBg01[0], canvasBg01[1], canvasBg01[2]);
       gl.uniform1i(this.pickupLocs.u_hasBelow, hasBelow);
+      gl.uniform1f(this.pickupLocs.u_spatulaHold, params.spatulaHold || 0.0);
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       this._swapRes();

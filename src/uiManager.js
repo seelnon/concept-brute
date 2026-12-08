@@ -2123,7 +2123,18 @@ export function setupUI(app) {
     bindAirSlider('adv-air-edge', 'adv-air-edge-val', 'airEdge', '%');
     bindAirSlider('adv-air-granulation', 'adv-air-granulation-val', 'airGranulation', '%');
     bindAirSlider('adv-air-backrun', 'adv-air-backrun-val', 'airBackrun', '%');
-    bindAirSlider('adv-air-gravity-drip', 'adv-air-gravity-drip-val', 'airGravityDrip', '%');
+    const airGravityDripEl = document.getElementById('adv-air-gravity-drip');
+    if (airGravityDripEl) {
+        airGravityDripEl.oninput = (e) => {
+            const val = parseFloat(e.target.value) || 0;
+            const valEl = document.getElementById('adv-air-gravity-drip-val');
+            if (valEl) valEl.innerText = `${Math.round(val)}%`;
+            const tensionEl = document.getElementById('adv-air-water-tension');
+            if (tensionEl) tensionEl.style.opacity = val > 0 ? '1' : '0.45';
+            app.updateActiveSetting('airGravityDrip', val);
+            syncAirLive();
+        };
+    }
     bindAirSlider('adv-air-water-tension', 'adv-air-water-tension-val', 'airWaterTension', '%');
 
     const bindAirEffectToggle = (chkId, sliderId, settingKey, extraSliderIds = []) => {
@@ -2142,7 +2153,6 @@ export function setupUI(app) {
         };
     };
     bindAirEffectToggle('chk-air-backruns', 'adv-air-backrun', 'airBackrunEnabled');
-    bindAirEffectToggle('chk-air-gravity-drip', 'adv-air-gravity-drip', 'airGravityDripEnabled', ['adv-air-water-tension']);
 
     const applyAirTipPour = (rawVal) => {
         const val = Math.max(0, Math.min(100, Math.round(parseFloat(rawVal) || 0)));
@@ -2697,6 +2707,7 @@ export function setupUI(app) {
     bindAdvFluidSlider('adv-fluid-bleed', 'adv-fluid-bleed-val', 'fluidBleed', '%');
     bindAdvFluidSlider('adv-fluid-tip-hardness', 'adv-fluid-tip-hardness-val', 'fluidTipHardness', '%');
     bindAdvFluidSlider('adv-fluid-pressure-flow', 'adv-fluid-pressure-flow-val', 'fluidPressureFlow', '%');
+    bindAdvFluidSlider('adv-fluid-pressure-height', 'adv-fluid-pressure-height-val', 'fluidPressureHeight', '%');
 
     // Oil Paint 5-Subtool Switcher & Controls
     ['fluid', 'oil', 'spatula', 'blender', 'scraper'].forEach((mode) => {
@@ -2755,6 +2766,18 @@ export function setupUI(app) {
     bindOilSlider('slider-oil-tip-hardness', 'val-oil-tip-hardness', 'oilTipHardness', '%', true);
     bindOilSlider('slider-oil-tip-angle', 'val-oil-tip-angle', 'oilTipAngle', '°', true);
     bindOilSlider('slider-oil-height-shield', 'val-oil-height-shield', 'fluidHeightShield', '%', false);
+
+    const spatulaHoldSlider = document.getElementById('slider-oil-spatula-hold');
+    if (spatulaHoldSlider) {
+        spatulaHoldSlider.oninput = (e) => {
+            const val = Math.max(0, Math.min(10, parseInt(e.target.value, 10) || 0));
+            const valEl = document.getElementById('val-oil-spatula-hold');
+            if (valEl) valEl.innerText = val <= 0 ? 'AUTO CLEAN' : `${val}x`;
+            app.updateActiveSetting('oilSpatulaHold', val);
+            app.updateActiveSetting('oilAutoReload', val <= 0, null, true);
+            syncOilLive(false);
+        };
+    }
 
     const bindOilCheck = (inputId, settingKey) => {
         const el = document.getElementById(inputId);

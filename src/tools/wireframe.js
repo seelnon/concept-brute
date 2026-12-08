@@ -353,6 +353,7 @@ function _drawWireframeWebConnections(engine, state, p) {
     const baseConnWidth = Math.max(0.35, Math.min(2.5, dynamicSize * 0.04));
 
     const connPoints = [];
+    const jAngle = engine.brush.jitterAngle || 0;
     let minX = p.x;
     let maxX = p.x;
     let minY = p.y;
@@ -364,11 +365,20 @@ function _drawWireframeWebConnections(engine, state, p) {
         const dy = prevP.y - p.y;
         const d = Math.hypot(dx, dy);
         if (d > thresholdMin && d < thresholdMax) {
-            connPoints.push(prevP);
-            if (prevP.x < minX) minX = prevP.x;
-            if (prevP.x > maxX) maxX = prevP.x;
-            if (prevP.y < minY) minY = prevP.y;
-            if (prevP.y > maxY) maxY = prevP.y;
+            let cx = prevP.x;
+            let cy = prevP.y;
+            if (jAngle > 0) {
+                const a = (Math.random() - 0.5) * jAngle * 2;
+                const ca = Math.cos(a);
+                const sa = Math.sin(a);
+                cx = p.x + dx * ca - dy * sa;
+                cy = p.y + dx * sa + dy * ca;
+            }
+            connPoints.push({ x: cx, y: cy });
+            if (cx < minX) minX = cx;
+            if (cx > maxX) maxX = cx;
+            if (cy < minY) minY = cy;
+            if (cy > maxY) maxY = cy;
         }
     }
 
@@ -745,15 +755,25 @@ function _buildWireframeWebSegs(engine, state, p) {
     const b = rgb.b * inv255;
 
     const webSegs = [];
+    const jAngle = engine.brush.jitterAngle || 0;
     for (let i = Math.max(0, j - maxSeek); i < j - 1; i++) {
         const prevP = wireNodes[i];
         const dx = prevP.x - p.x;
         const dy = prevP.y - p.y;
         const d = Math.hypot(dx, dy);
         if (d > thresholdMin && d < thresholdMax) {
+            let cx = prevP.x;
+            let cy = prevP.y;
+            if (jAngle > 0) {
+                const a = (Math.random() - 0.5) * jAngle * 2;
+                const ca = Math.cos(a);
+                const sa = Math.sin(a);
+                cx = p.x + dx * ca - dy * sa;
+                cy = p.y + dx * sa + dy * ca;
+            }
             webSegs.push({
-                x0: prevP.x,
-                y0: prevP.y,
+                x0: cx,
+                y0: cy,
                 x1: p.x,
                 y1: p.y,
                 radius,

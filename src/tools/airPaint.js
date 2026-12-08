@@ -17,8 +17,7 @@ export const airSettings = {
   granulation: 30,  // 0..100
   backrunEnabled: false,
   backrun: 55,      // 0..100
-  gravityDripEnabled: false,
-  gravityDrip: 50,  // 0..100
+  gravityDrip: 0,   // 0 = off, >0 = on (0..100)
   waterTension: 55, // 0..100
   tipPour: 100,     // 0..100 (0 = crisp Draw silhouette, 100 = wet Pour puddle)
   followStroke: false,
@@ -38,8 +37,7 @@ export function syncAirSettingsFromTip(tipSettings) {
   airSettings.granulation = tipSettings.airGranulation ?? 30;
   airSettings.backrunEnabled = !!tipSettings.airBackrunEnabled;
   airSettings.backrun = tipSettings.airBackrun ?? 55;
-  airSettings.gravityDripEnabled = !!tipSettings.airGravityDripEnabled;
-  airSettings.gravityDrip = tipSettings.airGravityDrip ?? 50;
+  airSettings.gravityDrip = tipSettings.airGravityDrip ?? 0;
   airSettings.waterTension = tipSettings.airWaterTension ?? 55;
   airSettings.tipPour = tipSettings.airTipPour ?? 100;
   airSettings.followStroke = !!tipSettings.airFollowStroke;
@@ -144,7 +142,6 @@ function syncAirSettingsFromEngine(engine) {
   if (b.airGranulation !== undefined) airSettings.granulation = b.airGranulation;
   if (b.airBackrunEnabled !== undefined) airSettings.backrunEnabled = !!b.airBackrunEnabled;
   if (b.airBackrun !== undefined) airSettings.backrun = b.airBackrun;
-  if (b.airGravityDripEnabled !== undefined) airSettings.gravityDripEnabled = !!b.airGravityDripEnabled;
   if (b.airGravityDrip !== undefined) airSettings.gravityDrip = b.airGravityDrip;
   if (b.airWaterTension !== undefined) airSettings.waterTension = b.airWaterTension;
   if (b.airTipPour !== undefined) airSettings.tipPour = b.airTipPour;
@@ -268,16 +265,17 @@ function computeAirTipAngle(engine, dirX, dirY, pointAngle = null, followRadOver
 }
 
 function getNormalizedAirParams(engine = null, vFactor = 0) {
-  const speedWater = engine?.brush?.speedWater ?? 0;
-  const waterScale = Math.max(0.10, 1.0 + vFactor * (speedWater / 100.0) * 0.85);
+  const speedFlow = engine?.brush?.speedWater ?? 0;
+  const speedFlowScale = Math.max(0.08, 1.0 + vFactor * (speedFlow / 100.0) * 0.85);
   return {
-    wetness: Math.max(0.0, Math.min(1.0, (airSettings.wetness / 100.0) * waterScale)),
+    wetness: Math.max(0.0, Math.min(1.0, airSettings.wetness / 100.0)),
+    speedFlowScale,
     streamFlow: Math.max(0.0, Math.min(1.0, airSettings.streamFlow / 100.0)),
     bloom: Math.max(0.0, Math.min(1.0, airSettings.bloom / 100.0)),
     edge: Math.max(0.0, Math.min(1.0, airSettings.edge / 100.0)),
     granulation: Math.max(0.0, Math.min(1.0, airSettings.granulation / 100.0)),
     backrun: airSettings.backrunEnabled ? Math.max(0.0, Math.min(1.0, (airSettings.backrun ?? 55) / 100.0)) : 0.0,
-    gravityDrip: airSettings.gravityDripEnabled ? Math.max(0.0, Math.min(1.0, (airSettings.gravityDrip ?? 50) / 100.0)) : 0.0,
+    gravityDrip: Math.max(0.0, Math.min(1.0, (airSettings.gravityDrip ?? 0) / 100.0)),
     waterTension: Math.max(0.0, Math.min(1.0, (airSettings.waterTension ?? 55) / 100.0)),
     tipPour: Math.max(0.0, Math.min(1.0, (airSettings.tipPour ?? 100) / 100.0)),
     useHeightmap: !!airSettings.useHeightmap,
@@ -543,7 +541,7 @@ export function paintAirIncrementally(engine, j) {
   const p = points[j];
 
   const radius = Math.max(3.0, (p.size || engine.brush.size || 70) * 0.5);
-  const opacity = p.opacity !== undefined ? p.opacity : (engine.brush.opacity ?? 0.55);
+  const opacity = p.opacity !== undefined ? p.opacity : 1.0;
   const pressure = p.pressure !== undefined ? p.pressure : 1.0;
   const pointAngle = p.angle !== undefined ? p.angle : null;
   const isDab = !!p.isDab;
@@ -572,8 +570,9 @@ export function paintAirIncrementally(engine, j) {
   const effPressure = engine?.brush?.pressureEnabled ? pressure : 1.0;
   const pFlowInf = (airSettings.pressureFlow ?? 35) / 100.0;
   const pressFlowScale = 1.0 - pFlowInf + pFlowInf * effPressure;
-  const effOpacity = Math.max(0.02, Math.min(1.0, opacity * effPressure));
-  const flowFactor = Math.max(0.03, Math.min(1.0, (engine?.brush?.flow ?? 0.70) * pressFlowScale));
+  const brushOpac = Math.max(0.0, Math.min(1.0, engine?.brush?.opacity ?? 0.55));
+  const effOpacity = brushOpac <= 0.001 ? 0.0 : Math.max(0.01, Math.min(1.0, brushOpac * opacity * effPressure));
+  const flowFactor = Math.max(0.03, Math.min(1.0, (engine?.brush?.flow ?? 0.70) * pressFlowScale * params.speedFlowScale));
 
   if (isDab) {
     const sDx = p.x - pPrev.x;
@@ -647,7 +646,7 @@ export function endAirPaintStroke(engine) {
   }
 
   const p = ab.lastPos;
-  const op = ab.lastOpacity ?? engine.brush.opacity ?? 0.55;
+  const op = ab.lastOpacity ?? 1.0;
   const pr = ab.lastPressure ?? 1.0;
   const pAng = ab.lastAngle ?? null;
 
@@ -656,8 +655,9 @@ export function endAirPaintStroke(engine) {
   const effPressure = engine?.brush?.pressureEnabled ? pr : 1.0;
   const pFlowInf = (airSettings.pressureFlow ?? 35) / 100.0;
   const pressFlowScale = 1.0 - pFlowInf + pFlowInf * effPressure;
-  const effOpacity = Math.max(0.02, Math.min(1.0, op * effPressure));
-  const flowFactor = Math.max(0.03, Math.min(1.0, (engine?.brush?.flow ?? 0.70) * pressFlowScale));
+  const brushOpac = Math.max(0.0, Math.min(1.0, engine?.brush?.opacity ?? 0.55));
+  const effOpacity = brushOpac <= 0.001 ? 0.0 : Math.max(0.01, Math.min(1.0, brushOpac * op * effPressure));
+  const flowFactor = Math.max(0.03, Math.min(1.0, (engine?.brush?.flow ?? 0.70) * pressFlowScale * params.speedFlowScale));
 
   if (!ab.hasPainted) {
     const dirX = ab.prevDir ? ab.prevDir.x : 1.0;

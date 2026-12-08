@@ -40,7 +40,8 @@ export const oilSettings = {
   followStroke: false,  // Align brush/blade orientation to stroke direction
   stackHeight: true,    // Stack cumulative 2.5D impasto height across strokes
   shading: true,        // Real-time 3D Sobel impasto lighting
-  heightShield: 65      // Thick impasto shields paper texture (0..100%)
+  heightShield: 65,     // Thick impasto shields paper texture (0..100%)
+  spatulaHold: 0        // Spatula Knife Auto Clean (0) <-> Hold Paint (1..10x)
 };
 
 export function syncOilSettingsFromTip(tipSettings) {
@@ -51,7 +52,10 @@ export function syncOilSettingsFromTip(tipSettings) {
   oilSettings.clumps = Math.max(8, Math.min(MAX_CLUMPS, Math.round(tipSettings.oilClumps ?? (isSponge ? 24 : 22))));
   oilSettings.clumpSize = Math.max(25, Math.min(250, tipSettings.oilClumpSize ?? 100));
   oilSettings.loadSpan = tipSettings.oilLoadSpan ?? 750;
-  oilSettings.autoReload = tipSettings.oilAutoReload !== undefined ? !!tipSettings.oilAutoReload : true;
+  oilSettings.spatulaHold = Math.max(0, Math.min(10, Math.round(tipSettings.oilSpatulaHold ?? 0)));
+  oilSettings.autoReload = mode === 'spatula'
+    ? (oilSettings.spatulaHold <= 0)
+    : (tipSettings.oilAutoReload !== undefined ? !!tipSettings.oilAutoReload : true);
   oilSettings.depleteEnabled = tipSettings.oilDeplete !== undefined ? !!tipSettings.oilDeplete : true;
   const rawImp = tipSettings.oilImpasto ?? (isSponge ? 0 : 75);
   oilSettings.impasto = isSponge
@@ -820,18 +824,33 @@ export function updateOilSubtoolUI(mode, engine = null) {
   if (rowViscosity) rowViscosity.style.display = activeMode === 'scraper' ? 'none' : 'flex';
   if (rowPickup) rowPickup.style.display = activeMode === 'scraper' ? 'none' : 'flex';
 
+  const setElDisp = (id, vis) => {
+    const node = document.getElementById(id);
+    if (node) node.style.display = vis;
+  };
+  const showClassicTipSliders = isFluidToolActive && isClassic;
+  setElDisp('fluid-tip-flow-control', showClassicTipSliders ? 'block' : 'none');
+  setElDisp('fluid-tip-pickup-control', showClassicTipSliders ? 'block' : 'none');
+  setElDisp('fluid-tip-depth-control', showClassicTipSliders ? 'block' : 'none');
+  setElDisp('group-fluid-pressure-height', showClassicTipSliders ? '' : 'none');
+  setElDisp('oil-spatula-hold-control', (isFluidToolActive && isSpatula) ? 'block' : 'none');
+
+  const spatulaHoldSlider = document.getElementById('slider-oil-spatula-hold');
+  const spatulaHoldValEl = document.getElementById('val-oil-spatula-hold');
+  const holdVal = Math.max(0, Math.min(10, Math.round(oilSettings.spatulaHold ?? 0)));
+  if (spatulaHoldSlider) spatulaHoldSlider.value = String(holdVal);
+  if (spatulaHoldValEl) spatulaHoldValEl.innerText = holdVal <= 0 ? 'AUTO CLEAN' : `${holdVal}x`;
+
   const rowDeplete = document.getElementById('oil-row-deplete');
   if (rowDeplete) rowDeplete.style.display = activeMode === 'oil' ? 'block' : 'none';
   const btnAutoReload = document.getElementById('btn-oil-auto-reload');
   if (btnAutoReload) {
-    btnAutoReload.style.display = (activeMode === 'oil' || isBlender || isSpatula) ? '' : 'none';
+    btnAutoReload.style.display = (activeMode === 'oil' || isBlender) ? '' : 'none';
     const isAuto = oilSettings.autoReload !== false;
     btnAutoReload.classList.toggle('active-btn', isAuto);
     btnAutoReload.innerText = isBlender
       ? (isAuto ? 'AUTO WRING' : 'HOLD PAINT')
-      : (isSpatula
-        ? (isAuto ? 'AUTO CLEAN' : 'HOLD PAINT')
-        : (isAuto ? 'AUTO LOAD' : 'MANUAL LOAD'));
+      : (isAuto ? 'AUTO LOAD' : 'MANUAL LOAD');
   }
   const btnReload = document.getElementById('btn-oil-reload');
   if (btnReload) {
@@ -1368,6 +1387,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         gloss,
         heightShield,
         loadSpan,
+        spatulaHold: modeInt === 1 ? Math.max(0, Math.min(10, oilSettings.spatulaHold ?? 0)) : 0,
         depleteStep: stepInfo ? stepInfo.depleteStep : 0,
         depleteEnabled: isBlender ? true : !!oilSettings.depleteEnabled,
         paintR: (modeInt === 1 || modeInt === 2 || modeInt === 3) ? 0 : stepColor.r,

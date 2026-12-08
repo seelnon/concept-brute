@@ -456,6 +456,10 @@ export function _startStroke(e) {
   this._currentHueJitterColor = null;
   this._hueJitterStampCount = 0;
   this._lastHueJitterBaseColor = null;
+  this._smudgeJitterDist = 0;
+  this._smudgeJitterTargetDist = 0;
+  this._smudgeJitterPrev = 1.0;
+  this._smudgeJitterNext = 1.0;
 
   // Clear dirty chunks tracking for this stroke
   this.currentStrokeDirtyChunks = new Map();
@@ -1141,6 +1145,11 @@ export function _moveStroke(e) {
 
   if (this.brush.type === TOOLS.WIREFRAME) {
       if (this.perfMonitor) this.perfMonitor.markPhase('wireframe_step', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
+      if ((this.brush.jitterPos || 0) > 0) {
+          const range = worldPos.size * this.brush.jitterPos * 2;
+          worldPos.x += (Math.random() - 0.5) * range;
+          worldPos.y += (Math.random() - 0.5) * range;
+      }
       if ((this.brush.jitterHue || 0) > 0) {
           worldPos.color = this._shiftColor(worldPos.color, (Math.random() - 0.5) * (this.brush.jitterHue || 0) * 360, 0);
       }
@@ -2106,7 +2115,9 @@ export function _paintOnChunks(from, to, size, opacity, color, endSize = size, e
   const avgSize = (bSize + bEndSize) * 0.5;
   const spacingRatio = this.brush.spacing !== undefined ? this.brush.spacing : 0.05;
   const minStepPx = isSmudge ? 1.0 : (isGpuBrush ? 0.5 : 1.5);
-  let spacing = isSmudge ? Math.max(1.0, avgSize * 0.05) : Math.max(minStepPx, avgSize * spacingRatio);
+  let spacing = isSmudge
+    ? Math.max(1.0, avgSize * Math.max(0.05, spacingRatio))
+    : Math.max(minStepPx, avgSize * spacingRatio);
   if (!Number.isFinite(spacing) || spacing < 0.25) spacing = minStepPx;
 
   const dx = to.x - from.x;
@@ -2166,7 +2177,24 @@ export function _paintOnChunks(from, to, size, opacity, color, endSize = size, e
 
       // Size Jitter
       if (jSize > 0) {
-          stamp.size = Math.max(1, baseSize * (1 + (Math.random() - 0.5) * jSize));
+          if (isSmudge && spacingRatio <= 0.12) {
+              const period = Math.max(6, baseSize * 0.35);
+              this._smudgeJitterDist = (this._smudgeJitterDist || 0) + currentSpacing;
+              if (!this._smudgeJitterTargetDist || this._smudgeJitterDist >= this._smudgeJitterTargetDist) {
+                  this._smudgeJitterDist = 0;
+                  this._smudgeJitterTargetDist = period * (0.6 + Math.random() * 0.8);
+                  this._smudgeJitterPrev = this._smudgeJitterNext ?? 1.0;
+                  const minScale = Math.max(0.15, 1 - jSize * 0.85);
+                  const maxScale = 1 + jSize * 0.55;
+                  this._smudgeJitterNext = minScale + Math.random() * (maxScale - minScale);
+              }
+              const kt = Math.min(1, this._smudgeJitterDist / Math.max(1, this._smudgeJitterTargetDist));
+              const smoothKt = kt * kt * (3 - 2 * kt);
+              const waveScale = (this._smudgeJitterPrev ?? 1.0) + ((this._smudgeJitterNext ?? 1.0) - (this._smudgeJitterPrev ?? 1.0)) * smoothKt;
+              stamp.size = Math.max(1, baseSize * waveScale);
+          } else {
+              stamp.size = Math.max(1, baseSize * (1 + (Math.random() - 0.5) * jSize));
+          }
       } else {
           stamp.size = baseSize;
       }

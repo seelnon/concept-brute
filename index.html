@@ -146,7 +146,7 @@
               <input type="range" id="speed-opacity" min="-100" max="100" value="10" class="brutal-range s-range">
             </div>
           </div>
-          <div class="slider-container">
+          <div id="s-val-container" class="slider-container">
             <div class="slider-header">
                 <label class="slider-label" title="Speed Value Sensitivity">S-VAL</label>
                 <span id="s-val-val" class="slider-value">-20</span>
@@ -156,7 +156,7 @@
               <input type="range" id="speed-value" min="-100" max="100" value="-20" class="brutal-range s-range">
             </div>
           </div>
-          <div class="slider-container">
+          <div id="s-hue-container" class="slider-container">
             <div class="slider-header">
                 <label class="slider-label" title="Speed Hue Sensitivity">S-HUE</label>
                 <span id="s-hue-val" class="slider-value">-50</span>
@@ -178,7 +178,7 @@
           </div>
           <div id="s-water-container" class="slider-container" style="display: none;">
             <div class="slider-header">
-                <label class="slider-label" title="Speed Water Sensitivity">S-WATER</label>
+                <label id="lbl-s-water" class="slider-label" title="Speed Water / Flow Sensitivity">S-WATER</label>
                 <span id="s-water-val" class="slider-value">0</span>
             </div>
             <div class="brutal-slider-wrapper">
@@ -493,6 +493,91 @@
                       <span id="val-oil-clump-size" class="font-black" style="font-size: 9px; font-weight: 900;">100%</span>
                     </div>
                     <input type="range" id="slider-oil-clump-size" min="25" max="250" step="1" value="100" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="oil-spatula-hold-control" class="brush-setting" style="display: none;" title="0: Auto Clean blade after each stroke | 1x-10x: Hold loaded paint across strokes">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">HOLD PAINT</span>
+                      <span id="val-oil-spatula-hold" class="font-black" style="font-size: 9px; font-weight: 900;">AUTO CLEAN</span>
+                    </div>
+                    <input type="range" id="slider-oil-spatula-hold" min="0" max="10" step="1" value="0" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="fluid-tip-flow-control" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">FLOW RATE</span>
+                      <span id="val-fluid-flow" class="font-black" style="font-size: 9px; font-weight: 900;">100%</span>
+                    </div>
+                    <input type="range" id="slider-fluid-flow" min="0" max="100" value="100" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="fluid-tip-pickup-control" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">WET PAINT PICKUP</span>
+                      <span id="val-fluid-pickup" class="font-black" style="font-size: 9px; font-weight: 900;">80%</span>
+                    </div>
+                    <input type="range" id="slider-fluid-pickup" min="0" max="100" value="80" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="fluid-tip-depth-control" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">IMPASTO BUILD-UP</span>
+                      <span id="val-fluid-depth" class="font-black" style="font-size: 9px; font-weight: 900;">30%</span>
+                    </div>
+                    <input type="range" id="slider-fluid-depth" min="0" max="100" value="30" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="wire-density-control" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">LINE DENSITY</span>
+                      <span id="adv-wire-density-val" class="font-black" style="font-size: 9px; font-weight: 900;">30</span>
+                    </div>
+                    <input type="range" id="adv-wire-density" min="1" max="40" step="1" value="30" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="wire-range-control" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">CONNECTION RANGE</span>
+                      <span id="adv-wire-range-val" class="font-black" style="font-size: 9px; font-weight: 900;">4.0</span>
+                    </div>
+                    <input type="range" id="adv-wire-range" min="0.1" max="10" step="0.1" value="4.0" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="wire-min-dist-control" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">MIN CONNECTION DIST</span>
+                      <span id="adv-wire-min-dist-val" class="font-black" style="font-size: 9px; font-weight: 900;">0.5</span>
+                    </div>
+                    <input type="range" id="adv-wire-min-dist" min="0" max="2" step="0.1" value="0.5" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="air-tip-wetness-control" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">WATER WETNESS</span>
+                      <span id="adv-air-wetness-val" class="font-black" style="font-size: 9px; font-weight: 900;">100%</span>
+                    </div>
+                    <input type="range" id="adv-air-wetness" min="0" max="100" value="100" class="minimal-range" style="width: 100%;">
+                  </div>
+
+                  <div id="air-tip-gravity-drip-control" class="brush-setting" style="display: none;" title="0% turns gravity drips off; >0% pulls wet paint into downward vertical streaks">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">GRAVITY DRIPS</span>
+                      <span id="adv-air-gravity-drip-val" class="font-black" style="font-size: 9px; font-weight: 900;">0%</span>
+                    </div>
+                    <input type="range" id="adv-air-gravity-drip" min="0" max="100" value="0" class="minimal-range" style="width: 100%;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center; margin-top: 3px;">
+                      <span class="uppercase font-black" style="font-size: 8px; font-weight: 900;" title="Surface tension holds pooled water together before snapping into a drip">WATER TENSION</span>
+                      <span id="adv-air-water-tension-val" class="font-black" style="font-size: 8px; font-weight: 900;">55%</span>
+                    </div>
+                    <input type="range" id="adv-air-water-tension" min="0" max="100" value="55" class="minimal-range" style="width: 100%; opacity: 0.45;">
+                  </div>
+
+                  <div id="air-tip-pour-control" class="brush-setting" style="display: none;">
+                    <div class="setting-label" style="display: flex; justify-content: space-between; align-items: center;">
+                      <span class="uppercase font-black" style="font-size: 9px; font-weight: 900;">DRAW ↔ POUR</span>
+                      <span id="air-tip-pour-val" class="font-black" style="font-size: 9px; font-weight: 900;">100%</span>
+                    </div>
+                    <input type="range" id="slider-air-tip-pour" min="0" max="100" value="100" class="minimal-range" style="width: 100%;">
                   </div>
 
                   <button id="btn-advanced-brush" class="brutal-btn full-width" style="margin-top: 2px; font-size: 9px; height: 22px;">ADVANCED</button>
@@ -1240,6 +1325,20 @@
                      </div>
                      <input type="range" id="adv-sumi-pressure-gate" min="0" max="100" step="1" value="20" class="brutal-range" style="width: 100%;">
                   </div>
+                  <div class="settings-group" id="group-fluid-pressure-height" style="display: none;">
+                     <div style="display: flex; justify-content: space-between; align-items: center;">
+                         <label class="settings-label">AFFECTED HEIGHT</label>
+                         <span id="adv-fluid-pressure-height-val" style="font-size: 9px; font-weight: 900;">0%</span>
+                     </div>
+                     <input type="range" id="adv-fluid-pressure-height" min="0" max="100" step="1" value="0" class="brutal-range" style="width: 100%;">
+                  </div>
+                  <div class="settings-group" id="group-air-pressure-flow" style="display: none;">
+                     <div style="display: flex; justify-content: space-between; align-items: center;">
+                         <label class="settings-label">AFFECTED FLOW</label>
+                         <span id="adv-air-pressure-flow-val" style="font-size: 9px; font-weight: 900;">35%</span>
+                     </div>
+                     <input type="range" id="adv-air-pressure-flow" min="0" max="100" step="1" value="35" class="brutal-range" style="width: 100%;">
+                  </div>
                </div>
              </div>
 
@@ -1282,7 +1381,7 @@
                       </div>
                       <input type="range" id="settings-jitter-pos" min="0" max="200" value="0" class="brutal-range" style="width: 100%;">
                    </div>
-                   <div class="settings-group">
+                   <div id="group-jitter-hue" class="settings-group">
                       <div style="display: flex; justify-content: space-between; align-items: center;">
                           <label class="settings-label">HUE JITTER</label>
                           <span id="jitter-hue-val" style="font-size: 9px; font-weight: 900;">0%</span>
@@ -1313,32 +1412,10 @@
                </div>
              </div>
 
-             <!-- WIREFRAME CATEGORY -->
-             <div class="settings-category" id="cat-wireframe">
+             <!-- WIREFRAME CATEGORY (controls moved to BRUSH TEXTURES) -->
+             <div class="settings-category" id="cat-wireframe" style="display: none;">
                <div class="category-header">WIREFRAME</div>
-               <div class="category-content">
-                  <div class="settings-group">
-                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                         <label class="settings-label">LINE DENSITY</label>
-                         <span id="adv-wire-density-val" style="font-size: 9px; font-weight: 900;">30</span>
-                     </div>
-                     <input type="range" id="adv-wire-density" min="1" max="40" step="1" value="30" class="brutal-range" style="width: 100%;">
-                  </div>
-                  <div class="settings-group">
-                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                         <label class="settings-label">CONNECTION RANGE</label>
-                         <span id="adv-wire-range-val" style="font-size: 9px; font-weight: 900;">4.0</span>
-                     </div>
-                     <input type="range" id="adv-wire-range" min="0.1" max="10" step="0.1" value="4.0" class="brutal-range" style="width: 100%;">
-                  </div>
-                  <div class="settings-group">
-                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                         <label class="settings-label">MIN CONNECTION DIST</label>
-                         <span id="adv-wire-min-dist-val" style="font-size: 9px; font-weight: 900;">0.5</span>
-                     </div>
-                     <input type="range" id="adv-wire-min-dist" min="0" max="2" step="0.1" value="0.5" class="brutal-range" style="width: 100%;">
-                  </div>
-               </div>
+               <div class="category-content"></div>
              </div>
 
 
@@ -1478,13 +1555,6 @@
                           <span id="adv-air-tip-hardness-val" style="font-size: 9px; font-weight: 900;">55%</span>
                       </div>
                       <input type="range" id="adv-air-tip-hardness" min="0" max="100" step="1" value="55" class="brutal-range" style="width: 100%;">
-                   </div>
-                   <div class="settings-group">
-                      <div style="display: flex; justify-content: space-between; align-items: center;">
-                          <label class="settings-label">PRESSURE FLOW</label>
-                          <span id="adv-air-pressure-flow-val" style="font-size: 9px; font-weight: 900;">35%</span>
-                      </div>
-                      <input type="range" id="adv-air-pressure-flow" min="0" max="100" step="1" value="35" class="brutal-range" style="width: 100%;">
                    </div>
                    <div class="settings-group">
                       <div class="settings-row" style="margin-bottom: 6px;">
@@ -2791,15 +2861,6 @@
 
         <!-- CLASSIC DAVID LI FLUID PAINT CONTROLS (SUBTOOL 1) -->
         <div id="fluid-classic-controls" style="display: flex; flex-direction: column; gap: 7px;">
-          <!-- FLOW RATE -->
-          <div class="slider-container">
-            <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">FLOW RATE (ADVECTION)</label>
-              <span id="val-fluid-flow" class="slider-value" style="font-size: 8px; font-weight: bold;">100%</span>
-            </div>
-            <input type="range" id="slider-fluid-flow" min="0" max="100" value="100" class="brutal-range">
-          </div>
-
           <!-- VORTEX FORCE -->
           <div class="slider-container">
             <div class="slider-header">
@@ -2825,24 +2886,6 @@
               <span id="val-fluid-retention" class="slider-value" style="font-size: 8px; font-weight: bold;">80%</span>
             </div>
             <input type="range" id="slider-fluid-retention" min="0" max="100" value="80" class="brutal-range">
-          </div>
-
-          <!-- PAINT PICKUP -->
-          <div class="slider-container">
-            <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">WET PAINT PICKUP</label>
-              <span id="val-fluid-pickup" class="slider-value" style="font-size: 8px; font-weight: bold;">80%</span>
-            </div>
-            <input type="range" id="slider-fluid-pickup" min="0" max="100" value="80" class="brutal-range">
-          </div>
-
-          <!-- IMPASTO THICKNESS -->
-          <div class="slider-container">
-            <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">IMPASTO BUILD-UP</label>
-              <span id="val-fluid-depth" class="slider-value" style="font-size: 8px; font-weight: bold;">30%</span>
-            </div>
-            <input type="range" id="slider-fluid-depth" min="0" max="100" value="30" class="brutal-range">
           </div>
 
           <!-- HEIGHT SHIELD (IMPASTO <-> SURFACE TEXTURE) -->
@@ -2972,15 +3015,6 @@
       <div id="air-content" class="panel-content" style="padding: 10px; display: flex; flex-direction: column; gap: 8px;">
         
         <div style="display: flex; flex-direction: column; gap: 8px;">
-          <!-- WATER WETNESS -->
-          <div class="slider-container">
-            <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">WATER WETNESS</label>
-              <span id="adv-air-wetness-val" class="slider-value" style="font-size: 8px; font-weight: bold;">100%</span>
-            </div>
-            <input type="range" id="adv-air-wetness" min="0" max="100" value="100" class="brutal-range">
-          </div>
-
           <!-- STREAM FLOW (NAVIER-STOKES) -->
           <div class="slider-container">
             <div class="slider-header">
@@ -3027,32 +3061,6 @@
               </div>
             </div>
             <input type="range" id="adv-air-backrun" min="0" max="100" value="55" class="brutal-range" style="opacity: 0.45;">
-          </div>
-
-          <!-- GRAVITY DRIPS (GOING DOWN STREAKS) -->
-          <div style="border: 1px solid black; padding: 5px 6px; background: white; display: flex; flex-direction: column; gap: 4px;">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
-              <label for="chk-air-gravity-drip" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Gravity pulls wet paint into downward vertical streaks &amp; droplets">GRAVITY DRIPS</label>
-              <div style="display: flex; align-items: center; gap: 4px;">
-                <span id="adv-air-gravity-drip-val" class="slider-value" style="font-size: 8px; font-weight: bold;">50%</span>
-                <input type="checkbox" id="chk-air-gravity-drip" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
-              </div>
-            </div>
-            <input type="range" id="adv-air-gravity-drip" min="0" max="100" value="50" class="brutal-range" style="opacity: 0.45;">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 2px;">
-              <span style="font-size: 7px; font-weight: bold; letter-spacing: 0.2px;" title="Surface tension holds pooled water together in a dome before suddenly snapping into a drip">WATER TENSION</span>
-              <span id="adv-air-water-tension-val" class="slider-value" style="font-size: 7px; font-weight: bold;">55%</span>
-            </div>
-            <input type="range" id="adv-air-water-tension" min="0" max="100" value="55" class="brutal-range" style="opacity: 0.45;">
-          </div>
-
-          <!-- TIP POUR / DRAW -->
-          <div class="slider-container">
-            <div class="slider-header">
-              <label class="slider-label" style="font-size: 8px;">TIP POUR (DRAW ↔ POUR)</label>
-              <span id="air-tip-pour-val" class="slider-value" style="font-size: 8px; font-weight: bold;">100%</span>
-            </div>
-            <input type="range" id="slider-air-tip-pour" min="0" max="100" value="100" class="brutal-range">
           </div>
 
           <!-- SURFACE HEIGHTMAP COLLISION & SOURCE -->

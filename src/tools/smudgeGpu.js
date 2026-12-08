@@ -76,6 +76,7 @@ uniform float u_radius;
 uniform float u_cosFwd;
 uniform float u_sinFwd;
 uniform float u_pickupBase;
+uniform float u_pickupCarry;
 uniform int u_isFirstPickup;
 uniform int u_physicalMix;
 uniform int u_hasSelMask;
@@ -120,7 +121,7 @@ void main() {
   }
 
   vec4 prevBuf = texture(u_prevBuf, v_uv);
-  if (!inSel || u_pickupBase <= 0.001) {
+  if (!inSel || (u_pickupBase <= 0.001 && u_pickupCarry <= 0.001)) {
     outBuf = prevBuf;
     return;
   }
@@ -131,7 +132,11 @@ void main() {
     return;
   }
 
-  float p = clamp(u_pickupBase * (0.25 + 0.75 * mask) * selA, 0.0, 1.0);
+  float baseP = u_pickupBase * (0.25 + 0.75 * mask) * selA;
+  float grabBoost = (sampled.a > prevBuf.a)
+    ? (u_pickupCarry * 0.28 * clamp((sampled.a - prevBuf.a) / 0.25, 0.0, 1.0) * selA)
+    : 0.0;
+  float p = clamp(max(baseP, grabBoost), 0.0, 1.0);
   outBuf = mixPremulPaint(prevBuf, sampled, p, u_physicalMix);
 }
 `;
@@ -343,7 +348,7 @@ export class GpuSmudgeSolver {
         uniforms: [
           'u_sim', 'u_prevBuf', 'u_tip', 'u_workOrigin', 'u_workSize',
           'u_uvClamp', 'u_stampPos', 'u_radius', 'u_cosFwd', 'u_sinFwd',
-          'u_pickupBase', 'u_isFirstPickup', 'u_physicalMix',
+          'u_pickupBase', 'u_pickupCarry', 'u_isFirstPickup', 'u_physicalMix',
           'u_hasSelMask', 'u_selMask', 'u_selMaskRect'
         ]
       },
@@ -606,6 +611,7 @@ export class GpuSmudgeSolver {
       gl.uniform1f(this.pickupLocs.u_cosFwd, 1.0);
       gl.uniform1f(this.pickupLocs.u_sinFwd, 0.0);
       gl.uniform1f(this.pickupLocs.u_pickupBase, 0.5);
+      gl.uniform1f(this.pickupLocs.u_pickupCarry, 0.5);
       gl.uniform1i(this.pickupLocs.u_isFirstPickup, 1);
       gl.uniform1i(this.pickupLocs.u_physicalMix, 0);
       gl.activeTexture(gl.TEXTURE3);
@@ -1083,7 +1089,7 @@ export class GpuSmudgeSolver {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
-  _runBatch(engine, stamps, minX, minY, maxX, maxY, depositBase, pickupBase, effOpacity) {
+  _runBatch(engine, stamps, minX, minY, maxX, maxY, depositBase, pickupBase, effOpacity, pickupCarry = 0.5) {
     const workX = Math.floor(minX) - 2;
     const workY = Math.floor(minY) - 2;
     const boxW = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxX) + 2 - workX));
@@ -1122,7 +1128,7 @@ export class GpuSmudgeSolver {
       const isFirst = !this.dirtyBuf;
 
       // 1. Sample PRE-deposit workSim into 64x64 carried buffer
-      if (isFirst || pickupBase > 0.001) {
+      if (isFirst || pickupBase > 0.001 || pickupCarry > 0.001) {
         gl.disable(gl.SCISSOR_TEST);
         gl.viewport(0, 0, this.bufRes, this.bufRes);
         gl.bindFramebuffer(gl.FRAMEBUFFER, this._dstBuf().fbo);
@@ -1154,6 +1160,7 @@ export class GpuSmudgeSolver {
         gl.uniform1f(this.pickupLocs.u_cosFwd, cosFwd);
         gl.uniform1f(this.pickupLocs.u_sinFwd, sinFwd);
         gl.uniform1f(this.pickupLocs.u_pickupBase, pickupBase);
+        gl.uniform1f(this.pickupLocs.u_pickupCarry, pickupCarry);
         gl.uniform1i(this.pickupLocs.u_isFirstPickup, isFirst ? 1 : 0);
         gl.uniform1i(this.pickupLocs.u_physicalMix, physicalMix);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -1203,7 +1210,7 @@ export class GpuSmudgeSolver {
         this._swapWork();
       }
 
-      if (isFirst || pickupBase > 0.001) {
+      if (isFirst || pickupBase > 0.001 || pickupCarry > 0.001) {
         this._swapBuf();
         this.dirtyBuf = true;
       }
@@ -1302,6 +1309,7 @@ export class GpuSmudgeSolver {
     gl.uniform1f(this.pickupLocs.u_cosFwd, Math.cos(angle));
     gl.uniform1f(this.pickupLocs.u_sinFwd, Math.sin(angle));
     gl.uniform1f(this.pickupLocs.u_pickupBase, 1.0);
+    gl.uniform1f(this.pickupLocs.u_pickupCarry, 1.0);
     gl.uniform1i(this.pickupLocs.u_isFirstPickup, 1);
     gl.uniform1i(this.pickupLocs.u_physicalMix, physicalMix);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -1315,7 +1323,7 @@ export class GpuSmudgeSolver {
     return true;
   }
 
-  stepStamps(engine, stamps, depositBase, pickupBase, effOpacity) {
+  stepStamps(engine, stamps, depositBase, pickupBase, effOpacity, pickupCarry = 0.5) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost() || !stamps || stamps.length === 0) return;
 
     const selBounds = hasActivePaintMask(engine) ? getActivePaintMaskBounds(engine) : null;
@@ -1355,7 +1363,7 @@ export class GpuSmudgeSolver {
 
     if ((Math.ceil(maxX) - Math.floor(minX) + 6) <= WORK_SIZE &&
         (Math.ceil(maxY) - Math.floor(minY) + 6) <= WORK_SIZE) {
-      this._runBatch(engine, activeStamps, minX, minY, maxX, maxY, depositBase, pickupBase, effOpacity);
+      this._runBatch(engine, activeStamps, minX, minY, maxX, maxY, depositBase, pickupBase, effOpacity, pickupCarry);
     } else {
       for (let i = 0; i < activeStamps.length; i++) {
         const s = activeStamps[i];
@@ -1372,7 +1380,7 @@ export class GpuSmudgeSolver {
           bMaxY = Math.min(bMaxY, Math.ceil(selBounds.maxY) + 2);
           if (bMaxX <= bMinX || bMaxY <= bMinY) continue;
         }
-        this._runBatch(engine, [s], bMinX, bMinY, bMaxX, bMaxY, depositBase, pickupBase, effOpacity);
+        this._runBatch(engine, [s], bMinX, bMinY, bMaxX, bMaxY, depositBase, pickupBase, effOpacity, pickupCarry);
       }
     }
 

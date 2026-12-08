@@ -339,7 +339,7 @@ function createScratchEngine(realEngine, app, scratchChunk, gpuProxy) {
       airUseHeightmap: false,
       airHeightSource: 'surface',
       airBackrunEnabled: false,
-      airGravityDripEnabled: false,
+      airGravityDrip: 0,
       airWaterTension: 55,
       sumiUseHeightmap: false,
       sumiHeightSource: 'surface',

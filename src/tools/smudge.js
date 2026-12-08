@@ -609,9 +609,9 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
   const depositBase = rawStrength > 0.001
     ? Math.min(0.95, 1.0 - Math.pow(1.0 - Math.min(0.98, rawStrength * 0.88), 0.35))
     : 0.0;
-  const pickupBase = pickupSetting <= 0.005
-    ? 0.0
-    : Math.min(0.85, (0.04 + flow * 0.24) * (pickupSetting / 2.0));
+  const pickupNorm = Math.max(0.0, Math.min(1.0, pickupSetting / 4.0));
+  const pickupDecayCurve = Math.pow(1.0 - pickupNorm, 2.2);
+  const pickupBase = Math.max(0.015, Math.min(0.85, 0.015 + pickupDecayCurve * 0.80));
   const effOpacity = Math.max(0.0, Math.min(1.0, opacity));
 
   const useBrute = (engine._useBruteSmudge !== undefined)
@@ -642,7 +642,7 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
   if (engine.useGpuSmudge) {
     const solver = getGpuSmudgeSolver(engine);
     if (solver && solver.active) {
-      solver.stepStamps(engine, stamps, depositBase, pickupBase, effOpacity);
+      solver.stepStamps(engine, stamps, depositBase, pickupBase, effOpacity, pickupNorm);
       return;
     }
   }
@@ -867,14 +867,20 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
         }
         engine.smudgeDirty = true;
       }
-    } else if (pickupBase > 0.001 && anySampleInSel) {
+    } else if ((pickupBase > 0.001 || pickupNorm > 0.001) && anySampleInSel) {
       const physMix = (engine.physicalColorMix !== false);
       for (let i = 0; i < SMUDGE_RES * SMUDGE_RES; i++) {
         if (hasSel && _tmpSampleMask[i] === 0) continue;
         const mask = _tipMask[i];
         if (mask <= 0.002) continue;
-        const p = pickupBase * (0.25 + 0.75 * mask);
         const i4 = i * 4;
+        const sampA = _tmpSample[i4 + 3];
+        const prevA = buf[i4 + 3];
+        const baseP = pickupBase * (0.25 + 0.75 * mask);
+        const grabBoost = sampA > prevA
+          ? pickupNorm * 0.28 * Math.max(0.0, Math.min(1.0, (sampA - prevA) / 0.25))
+          : 0.0;
+        const p = Math.min(1.0, Math.max(baseP, grabBoost));
         if (physMix) {
           mixPremul01Ryb(
             buf[i4], buf[i4 + 1], buf[i4 + 2], buf[i4 + 3],

@@ -88,6 +88,7 @@ export function compact() {
 }
 
 export function undo() {
+  if (this.isDrawing || this._isMovingSelection || this._gizmoDrag || this._stencilGizmoDrag || this.isDraggingPin) return;
   // Handle nested/transform-only history first if there's an active floating selection
   if (this.floatingSelection) {
       if (this.transformHistory && this.transformHistory.length > 0) {
@@ -259,6 +260,7 @@ export function undo() {
 }
 
 export function redo() {
+  if (this.isDrawing || this._isMovingSelection || this._gizmoDrag || this._stencilGizmoDrag || this.isDraggingPin) return;
   // Handle nested/transform-only redo first if there's an active floating selection
   if (this.floatingSelection) {
       if (this.transformRedoHistory && this.transformRedoHistory.length > 0) {

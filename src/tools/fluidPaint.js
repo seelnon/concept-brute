@@ -43,6 +43,7 @@ export const fluidSettings = {
   bleed: 50,
   tipHardness: 50,
   pressureFlow: 35,
+  pressureHeight: 0,
   heightShield: 65
 };
 
@@ -64,6 +65,7 @@ export function syncFluidSettingsFromTip(tipSettings) {
   fluidSettings.bleed = tipSettings.fluidBleed ?? 50;
   fluidSettings.tipHardness = tipSettings.fluidTipHardness ?? 50;
   fluidSettings.pressureFlow = tipSettings.fluidPressureFlow ?? 35;
+  fluidSettings.pressureHeight = tipSettings.fluidPressureHeight ?? 0;
   fluidSettings.heightShield = tipSettings.fluidHeightShield ?? 65;
 }
 
@@ -1055,6 +1057,10 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
   const effPressure = engine?.brush?.pressureEnabled ? pressure : 1.0;
   const brushFlow = engine?.brush?.flow !== undefined ? engine.brush.flow : 1.0;
   const pFlowMod = (1.0 - pressureFlowRatio) + pressureFlowRatio * effPressure;
+  const pressureHeightRatio = Math.max(0.0, Math.min(1.0, (fluidSettings.pressureHeight ?? 0) / 100));
+  const pressHeightMod = engine?.brush?.pressureEnabled
+    ? (1.0 - pressureHeightRatio + pressureHeightRatio * effPressure)
+    : 1.0;
   // Flow Rate (Advection) + top-bar Flow control physical paint production/thickness (strand fill & advection push),
   // while Opacity strictly controls translucency (opacMod from stroke.js already applies pressureOpacityInfluence).
   const paintSupply = Math.max(0.01, Math.min(1.0, flowRatio * brushFlow * pFlowMod));
@@ -1255,7 +1261,7 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
         fluidityRatio,
         vortexRatio,
         turbRatio,
-        depthScale: depthRatio * 18.5 + glossRatio * 2.5,
+        depthScale: (depthRatio * 18.5 + glossRatio * 2.5) * pressHeightMod,
         paintSupply,
         supplyThreshold: (1.0 - paintSupply) * 0.68,
         strokeOpacity,
@@ -1266,7 +1272,7 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
         paintG: stepColor.g,
         paintB: stepColor.b,
         streamerSegs: streamerSegsToDraw,
-        streamerHScale: depthRatio * 10.0 + glossRatio * 2.0,
+        streamerHScale: (depthRatio * 10.0 + glossRatio * 2.0) * pressHeightMod,
         isShading,
         depthRatio,
         glossRatio,
@@ -1415,7 +1421,7 @@ function runFluidStep(engine, fb, from, to, radius, opacity, baseColor, pressure
     const trailFeatherInv = 1.0 / Math.max(4.0, radius * (0.22 + bleedRatio * 0.28));
 
     const brFreq = brCount * 0.44;
-    const depthScale = depthRatio * 18.5 + glossRatio * 2.5;
+    const depthScale = (depthRatio * 18.5 + glossRatio * 2.5) * pressHeightMod;
     const prevDX = fb.prevDir.x;
     const prevDY = fb.prevDir.y;
     const maxBW = boxW - 1;
