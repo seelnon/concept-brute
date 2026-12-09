@@ -139,6 +139,8 @@ function tryAutoSwitchToOutsideReference(engine, e) {
 }
 
 export function _startStroke(e) {
+  let _initFlushMs = 0;
+  if (!e?._fromLazyMouse) {
   this.lastMousePos = { x: e.clientX, y: e.clientY };
 
   if (this.isExportMode) return;
@@ -167,7 +169,6 @@ export function _startStroke(e) {
       return;
   }
 
-  let _initFlushMs = 0;
   if (this.flushPendingGpuCommits) {
       const tF0 = performance.now();
       this.flushPendingGpuCommits({ keepSumiSession: this.brush.type === TOOLS.SUMI });
@@ -372,6 +373,12 @@ export function _startStroke(e) {
       }
   }
 
+  if (this.lazyMouse?.shouldIntercept(this.brush.type)) {
+      this.lazyMouse.beginDrag(e);
+      return;
+  }
+  }
+
   if (this.onDrawStart) this.onDrawStart();
   const siStart = performance.now();
   const si = this.perfMonitor ? this.perfMonitor.strokeInitStats : null;
@@ -470,6 +477,13 @@ export function _startStroke(e) {
   let _chunksBackedUp = 0;
   let _backupBytes = 0;
   const tToolStart0 = si ? performance.now() : 0;
+
+  const tipScript = this.app?.tipScriptEngine;
+  if (tipScript && tipScript.isActive()) {
+      tipScript.onStrokeStart({ pressure });
+      const liveTip = tipScript.getLiveTipCanvas(this.brush.tip);
+      if (liveTip) this.brush.tip = liveTip;
+  }
 
   if (this.brush.type === TOOLS.SMUDGE) {
       startSmudgeStroke(this, worldPos);
@@ -951,12 +965,16 @@ export function _moveStroke(e) {
   }
 
   if (!this.isDrawing) return;
+  if (!e?._fromLazyMouse && this.lazyMouse?.isDragging) {
+      this.lazyMouse.onMoveEvent(e);
+      return;
+  }
   
   const m = this._getMousePos(e);
   let currentPos = { x: m.x, y: m.y };
 
-  // Shift Constraint
-  if (this.brush.type !== TOOLS.LASSO && (this.keys['shift'] || e.shiftKey) && this.lastPos) {
+  // Shift Constraint (disabled on Lazy Mouse synthetic events so 45-degree line snap is preserved)
+  if (!e?._fromLazyMouse && this.brush.type !== TOOLS.LASSO && (this.keys['shift'] || e.shiftKey) && this.lastPos) {
       if (!this.shiftOrigin) {
           this.shiftOrigin = { ...this.lastPos };
           this.shiftLockAxis = null;
@@ -1134,6 +1152,45 @@ export function _moveStroke(e) {
       color = this._shiftColor(color, hShift, lShift); 
   }
 
+  const tipScript = this.app?.tipScriptEngine;
+  if (tipScript && tipScript.isActive()) {
+      const moveDtMs = Math.max(1, currentTime - (this.lastTime || currentTime));
+      const moveAngleRad = Math.atan2(dy, dx);
+      tipScript.stepRuntime(moveDtMs, {
+          _fromMove: true,
+          isDrawing: true,
+          isIdle: false,
+          pressure: this.lastPressure || pressure,
+          speed: velocity * 8.0,
+          dist,
+          angleRad: moveAngleRad
+      });
+      const bTypeNow = this.brush.type;
+      const isClassicStampTool = (bTypeNow === TOOLS.BRUSH || bTypeNow === TOOLS.ERASER || bTypeNow === TOOLS.SMUDGE);
+      if (!isClassicStampTool) {
+          dynamicSize = Math.max(0.1, Math.min(1500, dynamicSize * tipScript.runtime.scaleMult));
+          opacMod = Math.max(0.005, Math.min(1.0, opacMod * tipScript.runtime.opacityMult));
+          color = tipScript.applyColorModifiers(color);
+      }
+      const prevTip = this.brush.tip;
+      const prevVer = prevTip ? (prevTip._tipVersion || 0) : 0;
+      const liveTip = tipScript.getLiveTipCanvas(prevTip);
+      if (liveTip && (liveTip !== prevTip || (liveTip._tipVersion || 0) !== prevVer)) {
+          if (bTypeNow === TOOLS.BRUSH && this.useGpuMainBrush && (this._mainBrushBatchDepth || 0) > 0) {
+              const d = this._mainBrushBatchDepth;
+              this._mainBrushBatchDepth = 1;
+              flushMainBrushBatch(this);
+              for (let bi = 0; bi < d; bi++) beginMainBrushBatch(this);
+          } else if (bTypeNow === TOOLS.ERASER && this.useGpuEraser && (this._eraserBatchDepth || 0) > 0) {
+              const d = this._eraserBatchDepth;
+              this._eraserBatchDepth = 1;
+              flushEraserBatch(this);
+              for (let bi = 0; bi < d; bi++) beginEraserBatch(this);
+          }
+          this.brush.tip = liveTip;
+      }
+  }
+
   const worldPos = {
       ...worldTo,
       size: dynamicSize,
@@ -1145,8 +1202,10 @@ export function _moveStroke(e) {
 
   if (this.brush.type === TOOLS.WIREFRAME) {
       if (this.perfMonitor) this.perfMonitor.markPhase('wireframe_step', { tool: this.brush.type, strokePointsCount: this.strokePoints.length + 1 });
-      if ((this.brush.jitterPos || 0) > 0) {
-          const range = worldPos.size * this.brush.jitterPos * 2;
+      const tsPosJit = (tipScript && tipScript.isActive()) ? (tipScript.runtime.posJitterPct / 100) * 0.7 : 0;
+      const wireJitterPos = (this.brush.jitterPos || 0) + tsPosJit;
+      if (wireJitterPos > 0) {
+          const range = worldPos.size * wireJitterPos * 2;
           worldPos.x += (Math.random() - 0.5) * range;
           worldPos.y += (Math.random() - 0.5) * range;
       }
@@ -1189,7 +1248,8 @@ export function _moveStroke(e) {
           : Math.max(1.5, Math.min(8.0, dynamicSize * Math.max(0.02, spacingRatio * 0.85)));
 
       if (dist >= minAirDist) {
-          const jPos = this.brush.jitterPos || 0;
+          const tsPosJit = (tipScript && tipScript.isActive()) ? (tipScript.runtime.posJitterPct / 100) * 0.7 : 0;
+          const jPos = (this.brush.jitterPos || 0) + tsPosJit;
           const jSize = this.brush.jitterSize || 0;
           const jAngle = this.brush.jitterAngle || 0;
           const jHue = this.brush.jitterHue || 0;
@@ -1299,6 +1359,11 @@ export function flushStrokeMoveBatch(engine, queue) {
       engine.isZooming
   ) {
       engine._moveStroke(queue[queue.length - 1]);
+      return;
+  }
+
+  if (engine.lazyMouse?.isDragging) {
+      engine.lazyMouse.onMoveEvent(queue[queue.length - 1]);
       return;
   }
 
@@ -1481,6 +1546,11 @@ export function _endStroke(e = null) {
       return;
   }
 
+  if ((!e || !e._fromLazyMouse) && this.lazyMouse?.isDragging) {
+      this.lazyMouse.finishStroke(e);
+      return;
+  }
+
   const _pmEnd0 = (this.perfMonitor && this.perfMonitor.enabled) ? performance.now() : 0;
   // Finish last part of smoothed curve first
   if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length > 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
@@ -1620,6 +1690,7 @@ export function _endStroke(e = null) {
   if (this.brush.type === TOOLS.ERASER) {
       endEraserStroke(this);
   }
+  this.app?.tipScriptEngine?.onStrokeEnd?.();
 
   // Bake per-stroke buffer
   if (this.perfMonitor && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
@@ -1893,6 +1964,8 @@ export function _cancelStroke() {
   if (typeof this._clearActiveMoveQueue === 'function') {
       this._clearActiveMoveQueue();
   }
+  this.lazyMouse?.cancelStroke?.();
+  this.app?.tipScriptEngine?.onStrokeEnd?.();
   cancelWireframeStroke(this);
   cancelSmudgeStroke(this);
   cancelFluidAfterEffect(this);
@@ -2123,7 +2196,10 @@ export function _paintOnChunks(from, to, size, opacity, color, endSize = size, e
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const dist = Math.sqrt(dx * dx + dy * dy);
-  const flow = (this.brush.flow !== undefined) ? this.brush.flow : 0.5;
+  const tipScript = this.app?.tipScriptEngine;
+  const tsActive = Boolean(tipScript && tipScript.isActive());
+  const baseFlow = (this.brush.flow !== undefined) ? this.brush.flow : 0.5;
+  const flow = tsActive ? Math.max(0.01, Math.min(1.0, baseFlow * tipScript.runtime.flowMult)) : baseFlow;
   
   const tip = this.brush.tip;
   const airbrush = this.brush.airbrush || 0;
@@ -2218,11 +2294,15 @@ export function _paintOnChunks(from, to, size, opacity, color, endSize = size, e
           stamp.color = baseColor;
       }
 
+      if (tsActive) {
+          tipScript.applyStampModifiers(stamp);
+      }
+
       const pad = (stamp.size / 2) + 15;
-      this.strokeMinX = Math.min(this.strokeMinX, sx - pad);
-      this.strokeMaxX = Math.max(this.strokeMaxX, sx + pad);
-      this.strokeMinY = Math.min(this.strokeMinY, sy - pad);
-      this.strokeMaxY = Math.max(this.strokeMaxY, sy + pad);
+      this.strokeMinX = Math.min(this.strokeMinX, stamp.x - pad);
+      this.strokeMaxX = Math.max(this.strokeMaxX, stamp.x + pad);
+      this.strokeMinY = Math.min(this.strokeMinY, stamp.y - pad);
+      this.strokeMaxY = Math.max(this.strokeMaxY, stamp.y + pad);
 
       stamps.push(stamp);
       p += currentSpacing;

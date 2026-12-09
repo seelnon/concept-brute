@@ -4088,7 +4088,7 @@ function drawTriangle(ctx, image, p0, p1, p2, u0, v0, u1, v1, u2, v2) {
     ctx.save();
     const cx = (p0.x + p1.x + p2.x) / 3;
     const cy = (p0.y + p1.y + p2.y) / 3;
-    const EXPAND = 0.5;
+    const EXPAND = 0.25;
 
     const d0x = p0.x - cx, d0y = p0.y - cy, l0 = Math.hypot(d0x, d0y);
     const px0 = l0 > 0.001 ? p0.x + (d0x / l0) * EXPAND : p0.x;

@@ -178,11 +178,26 @@ export class PaletteManager {
         this._groupCoords = null;
         this.storage = null;
         this.projectId = 'default';
+        this.giEngine = null;
+        this._genCacheKey = '';
+        this._genCacheRows = null;
 
         this._loadFromStorage();
         if (this.config.groupLock) {
             this.captureGroupBaseline();
         }
+    }
+
+    setGiEngine(giEngine) {
+        this.giEngine = giEngine || null;
+        this._genCacheKey = '';
+    }
+
+    getEffectiveHex(rawHex) {
+        if (this.giEngine && this.giEngine.isEnabled()) {
+            return this.giEngine.transformHex(rawHex);
+        }
+        return rawHex;
     }
 
     setStorage(storage, projectId = null) {
@@ -731,7 +746,8 @@ export class PaletteManager {
 
         // Row 1: 6 Main Anchors
         rows.push(c.map((hex, i) => ({
-            color: hex,
+            color: this.getEffectiveHex(hex),
+            baseColor: hex,
             type: 'main',
             index: i,
             active: this.activeIndex === i,
@@ -739,37 +755,60 @@ export class PaletteManager {
         })));
 
         // Row 2: Adjacent Physical Pigment RYB Mixes (50/50)
-        rows.push(c.map((hex, i) => ({
-            color: mixColorsSpace(hex, c[(i + 1) % 6], 0.5, 'ryb'),
-            type: 'mix'
-        })));
+        rows.push(c.map((hex, i) => {
+            const raw = mixColorsSpace(hex, c[(i + 1) % 6], 0.5, 'ryb');
+            return { color: this.getEffectiveHex(raw), baseColor: raw, type: 'mix' };
+        }));
 
         // Row 3: Cross / Complement Physical RYB Mixes (50/50)
         const crossPairs = [[0, 2], [1, 3], [2, 4], [0, 3], [1, 4], [2, 5]];
-        rows.push(crossPairs.map(([a, b]) => ({
-            color: mixColorsSpace(c[a], c[b], 0.5, 'ryb'),
-            type: 'mix'
-        })));
+        rows.push(crossPairs.map(([a, b]) => {
+            const raw = mixColorsSpace(c[a], c[b], 0.5, 'ryb');
+            return { color: this.getEffectiveHex(raw), baseColor: raw, type: 'mix' };
+        }));
 
         // Row 4: Physical White Tints (Value Raise + Pigment Mix)
-        rows.push(c.map(hex => ({
-            color: mixColorsSpace(hex, '#FAF8F5', 0.45, 'ryb'),
-            type: 'shift'
-        })));
+        rows.push(c.map(hex => {
+            const raw = mixColorsSpace(hex, '#FAF8F5', 0.45, 'ryb');
+            return { color: this.getEffectiveHex(raw), baseColor: raw, type: 'shift' };
+        }));
 
         // Row 5: Physical Dark Umber / Black Value Shades
-        rows.push(c.map(hex => ({
-            color: mixColorsSpace(hex, '#1C1612', 0.48, 'ryb'),
-            type: 'shift'
-        })));
+        rows.push(c.map(hex => {
+            const raw = mixColorsSpace(hex, '#1C1612', 0.48, 'ryb');
+            return { color: this.getEffectiveHex(raw), baseColor: raw, type: 'shift' };
+        }));
 
         return rows;
     }
 
+    _computeGenerateCacheKey(mode) {
+        const c = this.baseColors.join(',');
+        const locks = (this.config.locks || []).map(v => (v ? '1' : '0')).join('');
+        const giOn = !!(this.giEngine && this.giEngine.isEnabled());
+        const giSig = giOn ? (this.giEngine._cacheSig || 'on') : 'off';
+        if (mode === 'physical') {
+            return `phys|${c}|${this.activeIndex}|${locks}|${giSig}`;
+        }
+        const rowsSig = (this.config.rows || [])
+            .map(r => (r.enabled ? `${r.type}:${r.cols || 6}:${r.hShift || 0}:${r.sShift || 0}:${r.lShift || 0}` : 'x'))
+            .join(';');
+        return `dig|${c}|${this.activeIndex}|${locks}|${this.config.mixSpace || 'ryb'}|${this.config.wheelSpace || 'ryb'}|${rowsSig}|${giSig}`;
+    }
+
     generate(modeOverride = null) {
         const mode = modeOverride || this.config.paletteMode || 'digital';
+        const cacheKey = this._computeGenerateCacheKey(mode);
+        if (this._genCacheKey === cacheKey && this._genCacheRows) {
+            return this._genCacheRows;
+        }
+
+        let result;
         if (mode === 'physical') {
-            return this.generatePhysicalPalette();
+            result = this.generatePhysicalPalette();
+            this._genCacheKey = cacheKey;
+            this._genCacheRows = result;
+            return result;
         }
 
         const rows = [];
@@ -778,6 +817,11 @@ export class PaletteManager {
         const ws = this.config.wheelSpace || 'ryb';
         const shiftSpace = (ws === 'oklch' || ws === 'oklab' || ws === 'cmyk' || ws === 'ryb') ? ws : 'hsl';
         const activeHex = c[this.activeIndex] || c[0];
+        const mapItem = (rawHex, extra) => ({
+            color: this.getEffectiveHex(rawHex),
+            baseColor: rawHex,
+            ...extra
+        });
 
         const activeRows = (this.config.rows || []).filter(r => r.enabled);
         for (const rowDef of activeRows) {
@@ -789,8 +833,7 @@ export class PaletteManager {
             const post = (hex) => hasShift ? shiftColorSpace(hex, hS, sS, lS, shiftSpace) : hex;
 
             if (rowDef.type === 'main') {
-                rows.push(c.map((hex, i) => ({
-                    color: hex,
+                rows.push(c.map((hex, i) => mapItem(hex, {
                     type: 'main',
                     index: i,
                     active: this.activeIndex === i,
@@ -799,37 +842,34 @@ export class PaletteManager {
             } else if (rowDef.type === 'pair-mix') {
                 if (cols === 3) {
                     rows.push([
-                        { color: post(mixColorsSpace(c[0], c[1], 0.5, mixSpace)), type: 'mix', span: 2 },
-                        { color: post(mixColorsSpace(c[2], c[3], 0.5, mixSpace)), type: 'mix', span: 2 },
-                        { color: post(mixColorsSpace(c[4], c[5], 0.5, mixSpace)), type: 'mix', span: 2 }
+                        mapItem(post(mixColorsSpace(c[0], c[1], 0.5, mixSpace)), { type: 'mix', span: 2 }),
+                        mapItem(post(mixColorsSpace(c[2], c[3], 0.5, mixSpace)), { type: 'mix', span: 2 }),
+                        mapItem(post(mixColorsSpace(c[4], c[5], 0.5, mixSpace)), { type: 'mix', span: 2 })
                     ]);
                 } else {
                     const out = [];
                     for (let i = 0; i < cols; i++) {
                         const a = c[i % 6];
                         const b = c[(i + 1) % 6];
-                        out.push({ color: post(mixColorsSpace(a, b, 0.5, mixSpace)), type: 'mix' });
+                        out.push(mapItem(post(mixColorsSpace(a, b, 0.5, mixSpace)), { type: 'mix' }));
                     }
                     rows.push(out);
                 }
             } else if (rowDef.type === 'bridge-tint') {
                 rows.push([
-                    { color: post(c[0]), type: 'shift', span: 1 },
-                    { color: mixColorsSpace(c[1], c[2], 0.5, mixSpace), type: 'mix', span: 2 },
-                    { color: mixColorsSpace(c[3], c[4], 0.5, mixSpace), type: 'mix', span: 2 },
-                    { color: post(c[5]), type: 'shift', span: 1 }
+                    mapItem(post(c[0]), { type: 'shift', span: 1 }),
+                    mapItem(mixColorsSpace(c[1], c[2], 0.5, mixSpace), { type: 'mix', span: 2 }),
+                    mapItem(mixColorsSpace(c[3], c[4], 0.5, mixSpace), { type: 'mix', span: 2 }),
+                    mapItem(post(c[5]), { type: 'shift', span: 1 })
                 ]);
             } else if (rowDef.type === 'anchor-shift') {
-                rows.push(c.map(hex => ({
-                    color: post(hex),
-                    type: 'new'
-                })));
+                rows.push(c.map(hex => mapItem(post(hex), { type: 'new' })));
             } else if (rowDef.type === 'adj-mix') {
                 const out = [];
                 for (let i = 0; i < cols; i++) {
                     const a = c[i % 6];
                     const b = c[(i + 1) % 6];
-                    out.push({ color: post(mixColorsSpace(a, b, 0.5, mixSpace)), type: 'mix' });
+                    out.push(mapItem(post(mixColorsSpace(a, b, 0.5, mixSpace)), { type: 'mix' }));
                 }
                 rows.push(out);
             } else if (rowDef.type === 'value-ramp') {
@@ -837,10 +877,9 @@ export class PaletteManager {
                 for (let i = 0; i < cols; i++) {
                     const t = cols > 1 ? (i / (cols - 1)) : 0.5;
                     const deltaL = -38 + t * 76 + lS;
-                    out.push({
-                        color: shiftColorSpace(activeHex, hS, sS * (1 - t * 0.4), deltaL, 'oklch'),
+                    out.push(mapItem(shiftColorSpace(activeHex, hS, sS * (1 - t * 0.4), deltaL, 'oklch'), {
                         type: 'shift'
-                    });
+                    }));
                 }
                 rows.push(out);
             } else if (rowDef.type === 'temp-ramp') {
@@ -848,23 +887,20 @@ export class PaletteManager {
                 for (let i = 0; i < cols; i++) {
                     const t = cols > 1 ? (i / (cols - 1)) : 0.5;
                     const temp = -70 + t * 140;
-                    out.push({
-                        color: applyPainterlyShift(activeHex, temp, sS, lS),
+                    out.push(mapItem(applyPainterlyShift(activeHex, temp, sS, lS), {
                         type: 'new'
-                    });
+                    }));
                 }
                 rows.push(out);
             } else if (rowDef.type === 'complements') {
-                rows.push(c.map(hex => ({
-                    color: shiftColorSpace(hex, 180 + hS, sS, lS, shiftSpace),
+                rows.push(c.map(hex => mapItem(shiftColorSpace(hex, 180 + hS, sS, lS, shiftSpace), {
                     type: 'shift'
                 })));
             }
         }
 
         if (rows.length === 0) {
-            rows.push(c.map((hex, i) => ({
-                color: hex,
+            rows.push(c.map((hex, i) => mapItem(hex, {
                 type: 'main',
                 index: i,
                 active: this.activeIndex === i,
@@ -872,6 +908,8 @@ export class PaletteManager {
             })));
         }
 
+        this._genCacheKey = cacheKey;
+        this._genCacheRows = rows;
         return rows;
     }
 }
@@ -1176,7 +1214,8 @@ export class PaletteStudio {
         this._bindDockedPickers();
         this._bindStudioUI();
         this.applyDockedPanelLayout();
-        this.syncColorUI(this.app.engine?.brush?.color || this.app.palette.baseColors[0]);
+        const base0 = this.app.palette.baseColors[this.app.palette.activeIndex] || this.app.palette.baseColors[0];
+        this.syncColorUI(base0, { displayHex: this.app.engine?.brush?.color || this.app.palette.getEffectiveHex(base0) });
     }
 
     _getDpr() {
@@ -1207,11 +1246,11 @@ export class PaletteStudio {
         this._liveDragRafId = requestAnimationFrame(() => {
             this._liveDragRafId = null;
             this.app._renderPalette();
-            const clean = this.getActiveHex();
-            this._updateSliderContainerValues(document.getElementById('palette-live-sliders'), clean);
+            const baseHex = this.getActiveBaseHex();
+            this._updateSliderContainerValues(document.getElementById('palette-live-sliders'), baseHex);
             if (this.isOpen()) {
-                this._updateSliderContainerValues(document.getElementById('studio-quick-sliders'), clean);
-                this._updateSliderContainerValues(document.getElementById('studio-live-sliders'), clean);
+                this._updateSliderContainerValues(document.getElementById('studio-quick-sliders'), baseHex);
+                this._updateSliderContainerValues(document.getElementById('studio-live-sliders'), baseHex);
                 if (this._studioWheelDragIdx < 0) {
                     this._drawStudioHarmonyWheel();
                 }
@@ -1256,7 +1295,7 @@ export class PaletteStudio {
 
     _getWheelAngle() {
         const wheelSpace = this.app.palette.config.wheelSpace || 'ryb';
-        const clean = this.getActiveHex();
+        const clean = this.getActiveBaseHex();
         if (this._ringAngleState && this._ringAngleState.hex === clean && this._ringAngleState.wheelSpace === wheelSpace) {
             return this._ringAngleState.angle;
         }
@@ -1269,8 +1308,12 @@ export class PaletteStudio {
         return rgbHue;
     }
 
+    getActiveBaseHex() {
+        return normalizeHex(this.app.palette.baseColors[this.app.palette.activeIndex], '#000000');
+    }
+
     getActiveHex() {
-        return this.app.engine?.brush?.color || this.app.palette.baseColors[this.app.palette.activeIndex] || '#000000';
+        return this.app.engine?.brush?.color || this.getActiveBaseHex();
     }
 
     // Apply picker value directly to active color + active main anchor
@@ -1287,7 +1330,8 @@ export class PaletteStudio {
         if (deferSave) {
             this._pendingDeferredSave = true;
         }
-        this.app.setColor(clean, { skipSave: deferSave, deferUi: deferSave });
+        const effHex = palette.getEffectiveHex(clean);
+        this.app.setColor(effHex, { skipSave: deferSave, deferUi: deferSave, baseHex: clean });
         if (updateBase) {
             if (deferSave) {
                 this._scheduleDragUISync();
@@ -1326,13 +1370,14 @@ export class PaletteStudio {
                 dragBaseline: dragBaseline || this._dragGroupBaseline
             });
         }
+        const effHex = this.app.palette.getEffectiveHex(hex);
         if (deferSave) {
             this._pendingDeferredSave = true;
-            this.app.setColor(hex, { skipSave: true, preserveHsv: true, deferUi: true });
+            this.app.setColor(effHex, { skipSave: true, preserveHsv: true, deferUi: true, baseHex: hex });
             if (updateBase) this._scheduleDragUISync();
             return;
         }
-        this.app.setColor(hex, { skipSave: false, preserveHsv: true, deferUi: false });
+        this.app.setColor(effHex, { skipSave: false, preserveHsv: true, deferUi: false, baseHex: hex });
         if (updateBase) {
             this.app._renderPalette();
             this.app.palette.saveProjectPalette(this.app.currentProjectId);
@@ -1546,7 +1591,7 @@ export class PaletteStudio {
                 const rect = oklch2d.getBoundingClientRect();
                 const rx = clamp((e.clientX - rect.left) / (rect.width || 1), 0, 1);
                 const ry = clamp((e.clientY - rect.top) / (rect.height || 1), 0, 1);
-                const target = this._ensureOklchTarget(this.getActiveHex());
+                const target = this._ensureOklchTarget(this.getActiveBaseHex());
                 const ws = this.app.palette.config.wheelSpace || 'ryb';
                 if (ws === 'oklab') {
                     const MAX_AB = 0.34;
@@ -1592,7 +1637,7 @@ export class PaletteStudio {
                 const rect = oklch1d.getBoundingClientRect();
                 const ratio = clamp((e.clientX - rect.left) / (rect.width || 1), 0, 1);
                 const L = ratio * 100;
-                const target = this._ensureOklchTarget(this.getActiveHex());
+                const target = this._ensureOklchTarget(this.getActiveBaseHex());
                 this._commitOklchTarget(L, target.C, target.H, { deferSave, dragBaseline: this._dragGroupBaseline });
             };
             oklch1d.onpointerdown = (e) => {
@@ -1624,7 +1669,7 @@ export class PaletteStudio {
                 const safeVal = Number.isFinite(val) ? val : 100;
                 const ws = this.app.palette.config.wheelSpace || 'ryb';
                 if (ws === 'oklch' || ws === 'oklab') {
-                    const target = this._ensureOklchTarget(this.getActiveHex());
+                    const target = this._ensureOklchTarget(this.getActiveBaseHex());
                     this._commitOklchTarget(safeVal, target.C, target.H, {
                         deferSave: true,
                         dragBaseline: this._dragGroupBaseline
@@ -1657,7 +1702,7 @@ export class PaletteStudio {
                     if (deg < 0) deg += 360;
                     const sat01 = clamp(dist / outerR, 0, 1);
                     if (wheelSpace === 'oklch' || wheelSpace === 'oklab') {
-                        const target = this._ensureOklchTarget(this.getActiveHex());
+                        const target = this._ensureOklchTarget(this.getActiveBaseHex());
                         this._commitOklchTarget(target.L, sat01 * 0.34, deg, {
                             deferSave: true,
                             dragBaseline: this._dragGroupBaseline
@@ -1756,8 +1801,9 @@ export class PaletteStudio {
         }
     }
 
-    syncColorUI(hex, { preserveHsv = false, deferUi = false } = {}) {
-        const clean = normalizeHex(hex, this.getActiveHex());
+    syncColorUI(hex, { preserveHsv = false, deferUi = false, displayHex = null } = {}) {
+        const clean = normalizeHex(hex, this.getActiveBaseHex());
+        const shownHex = normalizeHex(displayHex || this.app.engine?.brush?.color || clean, clean);
         const oklchTarget = this._ensureOklchTarget(clean);
 
         if (!preserveHsv) {
@@ -1824,7 +1870,7 @@ export class PaletteStudio {
 
         const hexInput = document.getElementById('palette-hex-input');
         if (hexInput && document.activeElement !== hexInput) {
-            hexInput.value = clean;
+            hexInput.value = shownHex;
         }
 
         if (!deferUi) {
@@ -2432,7 +2478,7 @@ export class PaletteStudio {
             const ratio = clamp((e.clientX - rect.left) / (rect.width || 1), 0, 1);
             const dragRef = this._activeSliderDrag && this._activeSliderDrag.key === desc.key
                 ? this._activeSliderDrag.startHex
-                : this.getActiveHex();
+                : this.getActiveBaseHex();
             const packId = desc.key.split('-')[0].replace('paint', 'painterly');
             const dragOk = (this._activeSliderDrag && this._activeSliderDrag.key === desc.key)
                 ? this._activeSliderDrag.startOklch
@@ -2481,7 +2527,7 @@ export class PaletteStudio {
             e.preventDefault();
             e.stopPropagation();
             this._beginDragGroupBaseline();
-            const activeHex = this.getActiveHex();
+            const activeHex = this.getActiveBaseHex();
             this._activeSliderDrag = {
                 key: desc.key,
                 startHex: activeHex,
@@ -2499,7 +2545,7 @@ export class PaletteStudio {
                 track.removeEventListener('lostpointercapture', onUp);
                 try { if (pe?.pointerId !== undefined) track.releasePointerCapture(pe.pointerId); } catch (_) {}
                 this._flushDeferredSave();
-                this.syncColorUI(this.getActiveHex(), { preserveHsv: true });
+                this.syncColorUI(this.getActiveBaseHex(), { preserveHsv: true, displayHex: this.getActiveHex() });
             };
             track.addEventListener('pointermove', onMove);
             track.addEventListener('pointerup', onUp);
@@ -2686,7 +2732,8 @@ export class PaletteStudio {
                 this._pendingDeferredSave = true;
 
                 // Instant light update: canvas wheel + synced docked picker + readout
-                this.app.setColor(nextHex, { skipSave: true, deferUi: true });
+                const effHex = palette.getEffectiveHex(nextHex);
+                this.app.setColor(effHex, { skipSave: true, deferUi: true, baseHex: nextHex });
                 this._drawStudioHarmonyWheel();
                 this._scheduleDragUISync();
             };
@@ -2706,7 +2753,7 @@ export class PaletteStudio {
                     wheelCanvas.removeEventListener('lostpointercapture', onUp);
                     try { if (pe?.pointerId !== undefined) wheelCanvas.releasePointerCapture(pe.pointerId); } catch (_) {}
                     this._flushDeferredSave();
-                    this.syncColorUI(this.getActiveHex());
+                    this.syncColorUI(this.getActiveBaseHex(), { displayHex: this.getActiveHex() });
                 };
                 wheelCanvas.addEventListener('pointermove', onMove);
                 wheelCanvas.addEventListener('pointerup', onUp);
@@ -3301,6 +3348,7 @@ export class PaletteStudio {
                         const sw = rowEl.children[c];
                         const item = row[c];
                         sw._swatchColor = item.color;
+                        sw._baseSwatchColor = item.baseColor || item.color;
                         sw.style.backgroundColor = item.color;
                         sw.style.borderRadius = radius;
                         sw.classList.toggle('active-swatch', !!item.active);
@@ -3349,6 +3397,7 @@ export class PaletteStudio {
                     if (item.span) sw.dataset.swSpan = String(item.span);
                     if (item.active) sw.classList.add('active-swatch');
                     sw._swatchColor = item.color;
+                    sw._baseSwatchColor = item.baseColor || item.color;
                     sw.style.backgroundColor = item.color;
                     sw.style.height = '13px';
                     if (cfg.swatchShape === 'rounded') sw.style.borderRadius = '3px';
@@ -3357,13 +3406,14 @@ export class PaletteStudio {
                     sw.onclick = (e) => {
                         e.stopPropagation();
                         const col = sw._swatchColor || item.color;
+                        const baseCol = sw._baseSwatchColor || item.baseColor || col;
                         if (item.type === 'main') {
                             this.app.palette.activeIndex = item.index;
-                            this.app.setColor(col);
+                            this.app.setColor(col, { baseHex: baseCol });
                             this.app._renderPalette();
                             this.renderStudioDynamicSections({ includeHeavy: false });
                         } else {
-                            this.commitPickedHex(col, { updateBase: true });
+                            this.commitPickedHex(baseCol, { updateBase: true });
                         }
                     };
                     rowEl.appendChild(sw);
@@ -3533,7 +3583,8 @@ export class PaletteStudio {
             card.appendChild(footer);
             card.onclick = () => {
                 this.app.palette.loadPreset(p);
-                this.app.setColor(this.app.palette.baseColors[0]);
+                const b0 = this.app.palette.baseColors[0];
+                this.app.setColor(this.app.palette.getEffectiveHex(b0), { baseHex: b0 });
                 this._onStudioMutated({ rebuildSliders: true });
             };
             bar.appendChild(card);

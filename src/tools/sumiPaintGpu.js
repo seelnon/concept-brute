@@ -269,7 +269,7 @@ vec4 sampleSumiSubstrate(vec2 worldPos) {
     float openPore = clamp(pore.g, 0.04, 1.0);
     float sootBlock = clamp(mix(pore.b, h * 0.72 + longFibers * 0.18, 0.30), 0.06, 0.98);
     float tooth = clamp(mix(pore.a, 0.45 + (h - 0.5) * (0.48 + u_coarseness * 0.85), 0.35), 0.0, 1.0);
-    if (u_useHeightmap == 1 && u_heightSource == 0) {
+    if (u_useHeightmap == 1 && (u_heightSource == 0 || u_heightSource == 2)) {
       vec4 s = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
       h = clamp(mix(h, s.r, 0.48), 0.0, 1.0);
       openPore = clamp(mix(openPore, (1.0 - s.r * 0.65) * 0.55 + s.a * 0.45, 0.35), 0.04, 1.0);
@@ -599,9 +599,9 @@ void main() {
     2.0 * (hU - hD) + (hLU - hLD) + (hRU - hRD)
   ) * (0.125 * u_gradScale);
 
-  // Pore/fiber channel steering + optional heightmap slope (Surface or Layer)
+  // Pore/fiber channel steering + optional heightmap slope (Surface, Layer, or Composite)
   vec2 gradP = vec2(0.0);
-  if (u_useHeightmap == 1 && u_heightSource == 1) {
+  if (u_useHeightmap == 1 && (u_heightSource == 1 || u_heightSource == 2)) {
     vec4 bL = texture(u_baseBg, clamp(v_uv - vec2(u_texel.x, 0.0), u_uvClamp.xy, u_uvClamp.zw));
     vec4 bR = texture(u_baseBg, clamp(v_uv + vec2(u_texel.x, 0.0), u_uvClamp.xy, u_uvClamp.zw));
     vec4 bD = texture(u_baseBg, clamp(v_uv - vec2(0.0, u_texel.y), u_uvClamp.xy, u_uvClamp.zw));
@@ -610,7 +610,14 @@ void main() {
     float lR = bR.a * (0.35 + 0.65 * dot(bR.a > 0.002 ? (bR.rgb / bR.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
     float lD = bD.a * (0.35 + 0.65 * dot(bD.a > 0.002 ? (bD.rgb / bD.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
     float lU = bU.a * (0.35 + 0.65 * dot(bU.a > 0.002 ? (bU.rgb / bU.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
-    gradP = vec2(lR - lL, lU - lD) * ((1.8 + 1.4 * u_surfChannel) * u_gradScale);
+    vec2 gradLayer = vec2(lR - lL, lU - lD) * ((1.8 + 1.4 * u_surfChannel) * u_gradScale);
+    if (u_heightSource == 2 && u_hasSurface == 1) {
+      vec4 s = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
+      vec2 gradSurf = (s.gb - 0.5) * 2.0 * (0.4 + 1.2 * u_surfChannel);
+      gradP = gradSurf * 0.65 + gradLayer * 0.85;
+    } else {
+      gradP = gradLayer;
+    }
   } else if (u_useHeightmap == 1 && u_heightSource == 0 && u_hasSurface == 1) {
     vec4 s = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
     gradP = (s.gb - 0.5) * 2.0 * (0.4 + 1.2 * u_surfChannel);
@@ -4680,7 +4687,7 @@ export class GpuSumiSolver {
     const sp = surfMgr ? surfMgr.getSumiPhysicsParams() : null;
     const ver = surfMgr ? (surfMgr.version || 0) : 0;
     const useH = params?.useHeightmap ? 1 : 0;
-    const hSrc = params?.heightSource === 'layer' ? 1 : 0;
+    const hSrc = params?.heightSource === 'composite' ? 2 : (params?.heightSource === 'layer' ? 1 : 0);
     if (!sp || !sp.active) return `0|${useH}|${hSrc}`;
     return `${ver}|1|${sp.invScale.toFixed(5)}|${sp.sizing.toFixed(3)}|${sp.coarseness.toFixed(3)}|${sp.biomeMix.toFixed(3)}|${(sp.patchMix ?? 0.58).toFixed(3)}|${sp.allowRotate}|${sp.scaleSpread}|${useH}|${hSrc}`;
   }
@@ -5166,7 +5173,7 @@ export class GpuSumiSolver {
     const { bleedNorm, bleedRate, bleedResist, bleedBypass } = this._computeBleedCurve(params);
     if (locs.u_hasSurface) gl.uniform1i(locs.u_hasSurface, (hasSurface && mapTex) ? 1 : 0);
     if (locs.u_useHeightmap) gl.uniform1i(locs.u_useHeightmap, params?.useHeightmap ? 1 : 0);
-    if (locs.u_heightSource) gl.uniform1i(locs.u_heightSource, params?.heightSource === 'layer' ? 1 : 0);
+    if (locs.u_heightSource) gl.uniform1i(locs.u_heightSource, params?.heightSource === 'composite' ? 2 : (params?.heightSource === 'layer' ? 1 : 0));
     if (locs.u_surfaceInvScale) gl.uniform1f(locs.u_surfaceInvScale, sp ? sp.invScale : (1.0 / 340.0));
     if (locs.u_surfaceBiomeMix) gl.uniform1f(locs.u_surfaceBiomeMix, sp ? sp.biomeMix : 0.88);
     if (locs.u_surfaceAllowRotate) gl.uniform1f(locs.u_surfaceAllowRotate, sp ? sp.allowRotate : 1.0);

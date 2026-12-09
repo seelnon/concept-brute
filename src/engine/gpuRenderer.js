@@ -286,6 +286,107 @@ void main() {
 }
 `;
 
+const CAM_LINE_VS = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec4 a_seg;  // (ax, ay, bx, by) in world coords
+layout(location = 1) in vec4 a_meta; // (u in {0,1}, v in {-1,+1}, widthScale, signedAlpha)
+
+uniform vec2 u_viewport;
+uniform vec2 u_viewCenter;
+uniform vec2 u_pan;
+uniform float u_zoom;
+uniform float u_cosR;
+uniform float u_sinR;
+uniform float u_isMirrored;
+uniform float u_lineWidth;
+uniform float u_opacity;
+
+out float v_alongPx;
+out float v_edgeDist;
+out float v_halfCore;
+out float v_alpha;
+out float v_dashed;
+
+vec2 worldToScreen(vec2 w) {
+    float mx = u_isMirrored > 0.5 ? -w.x : w.x;
+    float my = w.y;
+    vec2 rot = vec2(mx * u_cosR - my * u_sinR, mx * u_sinR + my * u_cosR);
+    return u_viewCenter + u_pan + rot * u_zoom;
+}
+
+void main() {
+    vec2 sA = worldToScreen(a_seg.xy);
+    vec2 sB = worldToScreen(a_seg.zw);
+    vec2 delta = sB - sA;
+    float segLen = length(delta);
+
+    if (segLen < 1e-4) {
+        v_alongPx = 0.0;
+        v_edgeDist = 0.0;
+        v_halfCore = 0.5;
+        v_alpha = 0.0;
+        v_dashed = 0.0;
+        gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+        return;
+    }
+
+    vec2 dir = delta / segLen;
+    vec2 perp = vec2(-dir.y, dir.x);
+
+    float strokeW = max(0.75, a_meta.z * u_lineWidth);
+    float halfCore = strokeW * 0.5;
+    float halfOuter = halfCore + 0.75;
+
+    float isDashed = a_meta.w < 0.0 ? 1.0 : 0.0;
+    float capPad = isDashed > 0.5 ? 0.0 : 0.35;
+    float endSign = a_meta.x * 2.0 - 1.0;
+
+    v_alongPx = a_meta.x * segLen;
+    v_edgeDist = a_meta.y * halfOuter;
+    v_halfCore = halfCore;
+    v_alpha = abs(a_meta.w) * u_opacity;
+    v_dashed = isDashed;
+
+    vec2 screenPos = mix(sA, sB, a_meta.x) + dir * (endSign * capPad) + perp * (a_meta.y * halfOuter);
+    vec2 clipPos = vec2(
+        (screenPos.x / u_viewport.x) * 2.0 - 1.0,
+        1.0 - (screenPos.y / u_viewport.y) * 2.0
+    );
+    gl_Position = vec4(clipPos, 0.0, 1.0);
+}
+`;
+
+const CAM_LINE_FS = `#version 300 es
+precision highp float;
+
+in float v_alongPx;
+in float v_edgeDist;
+in float v_halfCore;
+in float v_alpha;
+in float v_dashed;
+
+uniform vec3 u_color;
+uniform float u_isInvert;
+
+out vec4 outColor;
+
+void main() {
+    float dist = abs(v_edgeDist);
+    float edgeCov = 1.0 - smoothstep(max(0.0, v_halfCore - 0.55), v_halfCore + 0.75, dist);
+    if (v_dashed > 0.5) {
+        float cycle = mod(v_alongPx, 10.0);
+        float dashCov = min(smoothstep(0.0, 0.45, cycle), 1.0 - smoothstep(5.55, 6.0, cycle));
+        edgeCov *= dashCov;
+    }
+    float a = clamp(edgeCov * v_alpha, 0.0, 1.0);
+    if (a <= 0.002) {
+        discard;
+    }
+    outColor = u_isInvert > 0.5 ? vec4(a, a, a, a) : vec4(u_color * a, a);
+}
+`;
+
 function parseHexColor(hex) {
   if (!hex || typeof hex !== 'string') return [1, 1, 1];
   const s = hex.trim();
@@ -365,6 +466,16 @@ export class GPURenderer {
     this._floatingFgHasContent = false;
     this._blitProg = null;
     this._blitTexLoc = null;
+    this._camGuideProg = null;
+    this._camGuideLocs = null;
+    this._camGuideVao = null;
+    this._camGuideVbo = null;
+    this._camGuideVersion = -1;
+    this._camGuideVertCount = 0;
+    this._lazyVao = null;
+    this._lazyVbo = null;
+    this._lazyVersion = -1;
+    this._lazyVertCount = 0;
 
     this.canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
@@ -423,6 +534,16 @@ export class GPURenderer {
       if (this.selectionGpu) {
         this.selectionGpu.onContextLost();
       }
+      this._camGuideProg = null;
+      this._camGuideLocs = null;
+      this._camGuideVao = null;
+      this._camGuideVbo = null;
+      this._camGuideVersion = -1;
+      this._camGuideVertCount = 0;
+      this._lazyVao = null;
+      this._lazyVbo = null;
+      this._lazyVersion = -1;
+      this._lazyVertCount = 0;
       this.sumiOverlay = null;
       this.canvas.style.display = 'none';
       if (this.engine) {
@@ -478,6 +599,16 @@ export class GPURenderer {
     this._floatingFgHasContent = false;
     this._blitProg = null;
     this._blitTexLoc = null;
+    this._camGuideProg = null;
+    this._camGuideLocs = null;
+    this._camGuideVao = null;
+    this._camGuideVbo = null;
+    this._camGuideVersion = -1;
+    this._camGuideVertCount = 0;
+    this._lazyVao = null;
+    this._lazyVbo = null;
+    this._lazyVersion = -1;
+    this._lazyVertCount = 0;
     this.airSolver = null;
     this.airOverlay = null;
     this.fluidSolver = null;
@@ -695,6 +826,9 @@ export class GPURenderer {
       return existingTex || null;
     }
     const gl = this.gl;
+    const isStaticImg = (typeof HTMLImageElement !== 'undefined' && sourceCanvasOrImg instanceof HTMLImageElement);
+    const minFilter = !useLinear ? gl.NEAREST : (isStaticImg ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    const magFilter = useLinear ? gl.LINEAR : gl.NEAREST;
     gl.activeTexture(gl.TEXTURE0);
     let tex = existingTex;
     if (!tex) {
@@ -702,15 +836,21 @@ export class GPURenderer {
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, useLinear ? gl.LINEAR : gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, useLinear ? gl.LINEAR : gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
     } else {
       gl.bindTexture(gl.TEXTURE_2D, tex);
+      if (isStaticImg) {
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
+      }
     }
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvasOrImg);
+    if (useLinear && isStaticImg) {
+      gl.generateMipmap(gl.TEXTURE_2D);
+    }
     tex._texW = sourceCanvasOrImg.width || sourceCanvasOrImg.videoWidth || 0;
     tex._texH = sourceCanvasOrImg.height || sourceCanvasOrImg.videoHeight || 0;
     return tex;
@@ -763,6 +903,154 @@ export class GPURenderer {
     if (!this._blitProg) return false;
     this._blitTexLoc = gl.getUniformLocation(this._blitProg, 'u_tex');
     return true;
+  }
+
+  _ensureCameraGuidePipeline() {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return false;
+    if (this._camGuideProg && this._camGuideVao && this._camGuideVbo) return true;
+    const prog = this._createProgram(CAM_LINE_VS, CAM_LINE_FS);
+    if (!prog) return false;
+    this._camGuideProg = prog;
+    this._camGuideLocs = {
+      u_viewport: gl.getUniformLocation(prog, 'u_viewport'),
+      u_viewCenter: gl.getUniformLocation(prog, 'u_viewCenter'),
+      u_pan: gl.getUniformLocation(prog, 'u_pan'),
+      u_zoom: gl.getUniformLocation(prog, 'u_zoom'),
+      u_cosR: gl.getUniformLocation(prog, 'u_cosR'),
+      u_sinR: gl.getUniformLocation(prog, 'u_sinR'),
+      u_isMirrored: gl.getUniformLocation(prog, 'u_isMirrored'),
+      u_lineWidth: gl.getUniformLocation(prog, 'u_lineWidth'),
+      u_opacity: gl.getUniformLocation(prog, 'u_opacity'),
+      u_color: gl.getUniformLocation(prog, 'u_color'),
+      u_isInvert: gl.getUniformLocation(prog, 'u_isInvert')
+    };
+    this._camGuideVao = gl.createVertexArray();
+    this._camGuideVbo = gl.createBuffer();
+    gl.bindVertexArray(this._camGuideVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._camGuideVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this._camGuideVersion = -1;
+    return true;
+  }
+
+  _renderCameraGuides(viewW, viewH, cx, cy, px, py, zoom, cosR, sinR, isMirrored) {
+    const engine = this.engine;
+    const cam = engine?.cameraPerspective;
+    if (!cam || !cam.enabled) return;
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return;
+    const baked = cam.getBakedWorldLines(engine);
+    if (!baked || !baked.vertexCount) return;
+    if (!this._ensureCameraGuidePipeline()) return;
+
+    if (this._camGuideVersion !== baked.version) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._camGuideVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, baked.vertices, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      this._camGuideVersion = baked.version;
+      this._camGuideVertCount = baked.vertexCount;
+    }
+    if (!this._camGuideVertCount) return;
+
+    const isInvert = cam.colorMode === 'invert';
+    const col = isInvert ? [1.0, 1.0, 1.0] : parseHexColor(cam.customColor || '#2563eb');
+
+    gl.bindVertexArray(this._camGuideVao);
+    gl.useProgram(this._camGuideProg);
+    gl.uniform2f(this._camGuideLocs.u_viewport, viewW, viewH);
+    gl.uniform2f(this._camGuideLocs.u_viewCenter, cx, cy);
+    gl.uniform2f(this._camGuideLocs.u_pan, px, py);
+    gl.uniform1f(this._camGuideLocs.u_zoom, zoom);
+    gl.uniform1f(this._camGuideLocs.u_cosR, cosR);
+    gl.uniform1f(this._camGuideLocs.u_sinR, sinR);
+    gl.uniform1f(this._camGuideLocs.u_isMirrored, isMirrored);
+    gl.uniform1f(this._camGuideLocs.u_lineWidth, Math.max(0.8, cam.lineWidth || 1.25));
+    gl.uniform1f(this._camGuideLocs.u_opacity, Math.max(0.05, Math.min(1.0, cam.opacity ?? 0.72)));
+    gl.uniform3f(this._camGuideLocs.u_color, col[0], col[1], col[2]);
+    gl.uniform1f(this._camGuideLocs.u_isInvert, isInvert ? 1.0 : 0.0);
+
+    gl.enable(gl.BLEND);
+    gl.blendEquation(gl.FUNC_ADD);
+    if (isInvert) {
+      gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    } else {
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, this._camGuideVertCount);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
+  _ensureLazyPipeline() {
+    if (!this._ensureCameraGuidePipeline()) return false;
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return false;
+    if (this._lazyVao && this._lazyVbo) return true;
+    this._lazyVao = gl.createVertexArray();
+    this._lazyVbo = gl.createBuffer();
+    gl.bindVertexArray(this._lazyVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._lazyVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this._lazyVersion = -1;
+    this._lazyVertCount = 0;
+    return true;
+  }
+
+  _renderLazyMouse(viewW, viewH, cx, cy, px, py, zoom, cosR, sinR, isMirrored) {
+    const engine = this.engine;
+    const lazy = engine?.lazyMouse;
+    if (!lazy || !lazy.isDragging) return;
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return;
+    const baked = lazy.getBakedOverlayData();
+    if (!baked || !baked.vertexCount) return;
+    if (!this._ensureLazyPipeline()) return;
+
+    if (this._lazyVersion !== baked.version) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._lazyVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, baked.vertices, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      this._lazyVersion = baked.version;
+      this._lazyVertCount = baked.vertexCount;
+    }
+    if (!this._lazyVertCount) return;
+
+    const isInvert = lazy.colorMode === 'invert';
+    const col = isInvert ? [1.0, 1.0, 1.0] : parseHexColor(lazy.customColor || '#2563eb');
+
+    gl.bindVertexArray(this._lazyVao);
+    gl.useProgram(this._camGuideProg);
+    gl.uniform2f(this._camGuideLocs.u_viewport, viewW, viewH);
+    gl.uniform2f(this._camGuideLocs.u_viewCenter, cx, cy);
+    gl.uniform2f(this._camGuideLocs.u_pan, px, py);
+    gl.uniform1f(this._camGuideLocs.u_zoom, zoom);
+    gl.uniform1f(this._camGuideLocs.u_cosR, cosR);
+    gl.uniform1f(this._camGuideLocs.u_sinR, sinR);
+    gl.uniform1f(this._camGuideLocs.u_isMirrored, isMirrored);
+    gl.uniform1f(this._camGuideLocs.u_lineWidth, 1.35);
+    gl.uniform1f(this._camGuideLocs.u_opacity, 1.0);
+    gl.uniform3f(this._camGuideLocs.u_color, col[0], col[1], col[2]);
+    gl.uniform1f(this._camGuideLocs.u_isInvert, isInvert ? 1.0 : 0.0);
+
+    gl.enable(gl.BLEND);
+    gl.blendEquation(gl.FUNC_ADD);
+    if (isInvert) {
+      gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    } else {
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, this._lazyVertCount);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
   _ensureFloatingTarget(w, h, needFg = false) {
@@ -1321,6 +1609,31 @@ export class GPURenderer {
       this._blitProg = null;
       this._blitTexLoc = null;
     }
+    if (this._camGuideProg) {
+      this.gl.deleteProgram(this._camGuideProg);
+      this._camGuideProg = null;
+      this._camGuideLocs = null;
+    }
+    if (this._camGuideVao) {
+      this.gl.deleteVertexArray(this._camGuideVao);
+      this._camGuideVao = null;
+    }
+    if (this._camGuideVbo) {
+      this.gl.deleteBuffer(this._camGuideVbo);
+      this._camGuideVbo = null;
+    }
+    if (this._lazyVao) {
+      this.gl.deleteVertexArray(this._lazyVao);
+      this._lazyVao = null;
+    }
+    if (this._lazyVbo) {
+      this.gl.deleteBuffer(this._lazyVbo);
+      this._lazyVbo = null;
+    }
+    this._camGuideVersion = -1;
+    this._camGuideVertCount = 0;
+    this._lazyVersion = -1;
+    this._lazyVertCount = 0;
     this.engine.chunks.forEach(chunk => this.disposeChunkTextures(chunk));
     this.engine.referenceImages.forEach(ref => {
       if (ref.gpuTexture) {
@@ -1505,8 +1818,9 @@ export class GPURenderer {
   requestRender() {
     if (!this.supported || this._contextLost || this._renderPending || !this.gl || this.gl.isContextLost()) return;
     this._renderPending = true;
-    requestAnimationFrame(() => {
+    this._renderRafId = requestAnimationFrame(() => {
       this._renderPending = false;
+      this._renderRafId = 0;
       if (!this.supported || this._contextLost || !this.gl || this.gl.isContextLost()) return;
       const maxInFlight = (this.engine && this.engine.floatingSelection) ? 4 : 2;
       if (this.isGpuBackpressured(maxInFlight) && this._backpressureSkips < 3) {
@@ -1520,6 +1834,11 @@ export class GPURenderer {
   }
 
   render() {
+    if (this._renderRafId) {
+      cancelAnimationFrame(this._renderRafId);
+      this._renderRafId = 0;
+    }
+    this._renderPending = false;
     if (!this.supported || this._contextLost || !this.gl || this.gl.isContextLost()) return;
     const gl = this.gl;
     const engine = this.engine;
@@ -1699,6 +2018,14 @@ export class GPURenderer {
       gl.uniform1i(this.quadLocs.u_mode, 0);
     };
 
+    const renderCameraGuides = () => {
+      this._renderCameraGuides(viewW, viewH, cx, cy, px, py, zoom, cosR, sinR, isMirrored);
+    };
+
+    const renderLazyMouse = () => {
+      this._renderLazyMouse(viewW, viewH, cx, cy, px, py, zoom, cosR, sinR, isMirrored);
+    };
+
     const presentFloatingSnapshot = () => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.disable(gl.SCISSOR_TEST);
@@ -1745,6 +2072,8 @@ export class GPURenderer {
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
       renderStencilOverlay();
+      renderCameraGuides();
+      renderLazyMouse();
       gl.bindVertexArray(null);
     };
 
@@ -2273,6 +2602,8 @@ export class GPURenderer {
       presentFloatingSnapshot();
     } else {
       renderStencilOverlay();
+      renderCameraGuides();
+      renderLazyMouse();
       gl.bindVertexArray(null);
     }
 

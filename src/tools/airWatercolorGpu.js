@@ -269,12 +269,13 @@ void main() {
     tooth = samplePaperTooth(worldPos);
   }
   if (u_useHeightmap == 1) {
-    if (u_heightSource == 0 && u_hasSurface == 1) {
+    if ((u_heightSource == 0 || u_heightSource == 2) && u_hasSurface == 1) {
       vec4 surf = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
       tooth = clamp(mix(tooth, surf.r, 0.35), 0.0, 1.0);
       surfSlope = (surf.gb - 0.5) * 2.0;
       surfCavity = clamp(mix(surfCavity, surf.a, 0.50), 0.0, 1.0);
-    } else if (u_heightSource == 1) {
+    }
+    if (u_heightSource == 1 || u_heightSource == 2) {
       vec2 uvL = vec2(max(u_uvClamp.x, v_uv.x - u_texel.x), v_uv.y);
       vec2 uvR = vec2(min(u_uvClamp.z, v_uv.x + u_texel.x), v_uv.y);
       vec2 uvT = vec2(v_uv.x, max(u_uvClamp.y, v_uv.y - u_texel.y));
@@ -287,10 +288,18 @@ void main() {
       float hR = wcPigHeight(pR);
       float hT = wcPigHeight(pT);
       float hB = wcPigHeight(pB);
-      surfSlope = vec2(hR - hL, hB - hT) * 2.2;
+      vec2 layerSlope = vec2(hR - hL, hB - hT) * 2.2;
       float ridgeH = clamp(wcPigHeight(pig), 0.0, 1.0);
-      tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.45), 0.0, 1.0);
-      surfCavity = clamp(max(surfCavity, (1.0 - ridgeH) * pig.a * 0.45), 0.0, 1.0);
+      float layerCav = (1.0 - ridgeH) * pig.a * 0.45;
+      if (u_heightSource == 2 && u_hasSurface == 1) {
+        surfSlope = surfSlope * 0.65 + layerSlope * 0.85;
+        tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.42), 0.0, 1.0);
+        surfCavity = clamp(max(surfCavity, layerCav), 0.0, 1.0);
+      } else {
+        surfSlope = layerSlope;
+        tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.45), 0.0, 1.0);
+        surfCavity = clamp(max(surfCavity, layerCav), 0.0, 1.0);
+      }
     }
   }
 
@@ -859,12 +868,13 @@ void main() {
     tooth = samplePaperTooth(worldPos);
   }
   if (u_useHeightmap == 1) {
-    if (u_heightSource == 0 && u_hasSurface == 1) {
+    if ((u_heightSource == 0 || u_heightSource == 2) && u_hasSurface == 1) {
       vec4 surf = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
       tooth = clamp(mix(tooth, surf.r, 0.35), 0.0, 1.0);
       surfSlope = (surf.gb - 0.5) * 2.0;
       surfCavity = clamp(mix(surfCavity, surf.a, 0.50), 0.0, 1.0);
-    } else if (u_heightSource == 1) {
+    }
+    if (u_heightSource == 1 || u_heightSource == 2) {
       vec4 pL_s = inL ? texture(u_pigment, uvL) : pigC;
       vec4 pR_s = inR ? texture(u_pigment, uvR) : pigC;
       vec4 pT_s = inT ? texture(u_pigment, uvT) : pigC;
@@ -873,10 +883,18 @@ void main() {
       float hR = wcPigHeight(pR_s);
       float hT = wcPigHeight(pT_s);
       float hB = wcPigHeight(pB_s);
-      surfSlope = vec2(hR - hL, hB - hT) * 2.2;
+      vec2 layerSlope = vec2(hR - hL, hB - hT) * 2.2;
       float ridgeH = clamp(wcPigHeight(pigC), 0.0, 1.0);
-      tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.45), 0.0, 1.0);
-      surfCavity = clamp(max(surfCavity, (1.0 - ridgeH) * pigC.a * 0.45), 0.0, 1.0);
+      float layerCav = (1.0 - ridgeH) * pigC.a * 0.45;
+      if (u_heightSource == 2 && u_hasSurface == 1) {
+        surfSlope = surfSlope * 0.65 + layerSlope * 0.85;
+        tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.42), 0.0, 1.0);
+        surfCavity = clamp(max(surfCavity, layerCav), 0.0, 1.0);
+      } else {
+        surfSlope = layerSlope;
+        tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.45), 0.0, 1.0);
+        surfCavity = clamp(max(surfCavity, layerCav), 0.0, 1.0);
+      }
     }
     if (dot(surfSlope, surfSlope) > 1e-6) {
       // Channel liquid along height slopes and grooves
@@ -2637,7 +2655,7 @@ export class GpuWatercolorSolver {
     gl.uniform1i(locs.u_poreMap, 4);
     gl.uniform1i(locs.u_hasSurface, hasSurf ? 1 : 0);
     gl.uniform1i(locs.u_useHeightmap, params.useHeightmap ? 1 : 0);
-    gl.uniform1i(locs.u_heightSource, params.heightSource === 1 ? 1 : 0);
+    gl.uniform1i(locs.u_heightSource, params.heightSource === 2 ? 2 : (params.heightSource === 1 ? 1 : 0));
     gl.uniform1f(locs.u_surfaceInvScale, surfU ? surfU.invScale : 1.0 / 320.0);
     gl.uniform1f(locs.u_surfaceBiomeMix, surfU ? surfU.biomeMix : 0.88);
     gl.uniform1f(locs.u_surfaceAllowRotate, surfU ? surfU.allowRotate : 1.0);

@@ -129,23 +129,28 @@ float sampleDryPaperHeight(
     vec2 wpA = worldPos + warpMacro + warpMid;
     vec2 wpB = dryRot2(worldPos - warpMacro * 0.65, 0.651) * 1.317 + vec2(173.4, -91.8);
 
+    float useSurfH = (useHeightmap == 1 && heightSource != 1) ? 1.0 : 0.0;
     vec4 sA = sampleSurfaceMapBiome(surfaceMap, wpA, invScale, biomeMix, allowRotate, scaleSpread, patchMix);
     vec4 pA = sampleSurfacePoreBiome(poreMap, wpA, invScale, biomeMix, allowRotate, scaleSpread, patchMix);
-    float surfA = mix(pA.r, sA.r, useHeightmap == 1 ? 0.65 : 0.35);
+    float surfA = mix(pA.r, sA.r, mix(0.35, 0.65, useSurfH));
 
     vec4 sB = sampleSurfaceMapBiome(surfaceMap, wpB, invScale, biomeMix, allowRotate, scaleSpread, patchMix);
     vec4 pB = sampleSurfacePoreBiome(poreMap, wpB, invScale, biomeMix, allowRotate, scaleSpread, patchMix);
-    float surfB = mix(pB.r, sB.r, useHeightmap == 1 ? 0.65 : 0.35);
+    float surfB = mix(pB.r, sB.r, mix(0.35, 0.65, useSurfH));
 
     float macroBlend = smoothstep(0.22, 0.78, dryNoise(dryRot2(worldPos * 0.011, 0.58) + vec2(4.7, -9.1)));
     float surfH = mix(surfA, surfB, macroBlend);
     // Preserve surface texture character while folding in rich aperiodic organic grain
-    h = clamp(mix(grainH, surfH, useHeightmap == 1 ? 0.64 : 0.46), 0.0, 1.0);
+    h = clamp(mix(grainH, surfH, mix(0.46, 0.64, useSurfH)), 0.0, 1.0);
   }
-  if (useHeightmap == 1 && heightSource == 1) {
+  if (useHeightmap == 1 && (heightSource == 1 || heightSource == 2)) {
     vec4 orig = texture(origTex, workUv);
     float paintH = clamp(orig.a * 0.75 + dot(orig.rgb, vec3(0.299, 0.587, 0.114)) * 0.25, 0.0, 1.0);
-    h = clamp(mix(h, max(h * 0.65, paintH), 0.55), 0.0, 1.0);
+    if (heightSource == 2) {
+      h = clamp(mix(h, max(h * 0.72, h * 0.5 + paintH * 0.5), 0.65), 0.0, 1.0);
+    } else {
+      h = clamp(mix(h, max(h * 0.65, paintH), 0.55), 0.0, 1.0);
+    }
   }
   return clamp(h, 0.0, 1.0);
 }
@@ -1343,7 +1348,7 @@ export class GpuDryBrushSolver {
     }
     if (locs.u_hasSurface) gl.uniform1i(locs.u_hasSurface, (hasSurface && mapTex) ? 1 : 0);
     if (locs.u_useHeightmap) gl.uniform1i(locs.u_useHeightmap, params?.useHeightmap ? 1 : 0);
-    if (locs.u_heightSource) gl.uniform1i(locs.u_heightSource, params?.heightSource === 'layer' ? 1 : 0);
+    if (locs.u_heightSource) gl.uniform1i(locs.u_heightSource, params?.heightSource === 'composite' ? 2 : (params?.heightSource === 'layer' ? 1 : 0));
     if (locs.u_surfaceInvScale) gl.uniform1f(locs.u_surfaceInvScale, sp ? sp.invScale : (1.0 / 340.0));
     if (locs.u_surfaceBiomeMix) gl.uniform1f(locs.u_surfaceBiomeMix, sp ? sp.biomeMix : 0.88);
     if (locs.u_surfaceAllowRotate) gl.uniform1f(locs.u_surfaceAllowRotate, sp ? sp.allowRotate : 1.0);

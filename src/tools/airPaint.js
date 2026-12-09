@@ -25,7 +25,7 @@ export const airSettings = {
   tipHardness: 55,  // 0..100
   pressureFlow: 35, // 0..100
   useHeightmap: false,
-  heightSource: 'surface' // 'surface' | 'layer'
+  heightSource: 'surface' // 'surface' | 'layer' | 'composite'
 };
 
 export function syncAirSettingsFromTip(tipSettings) {
@@ -279,7 +279,7 @@ function getNormalizedAirParams(engine = null, vFactor = 0) {
     waterTension: Math.max(0.0, Math.min(1.0, (airSettings.waterTension ?? 55) / 100.0)),
     tipPour: Math.max(0.0, Math.min(1.0, (airSettings.tipPour ?? 100) / 100.0)),
     useHeightmap: !!airSettings.useHeightmap,
-    heightSource: airSettings.heightSource === 'layer' ? 1 : 0
+    heightSource: airSettings.heightSource === 'composite' ? 2 : (airSettings.heightSource === 'layer' ? 1 : 0)
   };
 }
 

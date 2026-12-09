@@ -1062,6 +1062,238 @@ export class SketchStorage {
     });
   }
 
+  _estimateValueBytes(val, depth = 0, seen = null) {
+    if (val === null || val === undefined) return 0;
+    if (typeof val === 'string') return val.length;
+    if (typeof val === 'number' || typeof val === 'boolean') return 8;
+    if (typeof Blob !== 'undefined' && val instanceof Blob) return val.size || 0;
+    if (val instanceof ArrayBuffer || ArrayBuffer.isView(val)) return val.byteLength || 0;
+    if (typeof val !== 'object' || depth > 8) return 0;
+
+    if (!seen) seen = new Set();
+    if (seen.has(val)) return 0;
+    seen.add(val);
+
+    let total = 0;
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) {
+        total += this._estimateValueBytes(val[i], depth + 1, seen);
+      }
+      return total;
+    }
+    const keys = Object.keys(val);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      total += k.length + this._estimateValueBytes(val[k], depth + 1, seen);
+    }
+    return total;
+  }
+
+  async getProjectSizeBytes(explicitProjectId = null) {
+    const details = await this.getProjectDetailsStats(explicitProjectId, { light: true });
+    return details.totalBytes;
+  }
+
+  async getProjectDetailsStats(explicitProjectId = null, options = {}) {
+    await this.ensureReady();
+    const pid = explicitProjectId || this.projectId || 'default';
+    const light = !!options.light;
+
+    const result = {
+      projectId: pid,
+      totalBytes: 0,
+      breakdown: {
+        canvasBytes: 0,
+        layerVersionsBytes: 0,
+        refsBytes: 0,
+        recordingBytes: 0,
+        historyBytes: 0,
+        surfaceBytes: 0,
+        otherBytes: 0
+      },
+      sectors: 0,
+      chunks: 0,
+      historyCount: 0,
+      redoCount: 0,
+      refs: [],
+      layerVersions: null,
+      recording: null,
+      canvasSurface: null
+    };
+
+    const settingPrefix = `p_${pid}_s_`;
+    const sectorPrefix = `p_${pid}_s_`;
+    const chunkPrefix = `p_${pid}_c_`;
+    const toolPrefix = `${pid}:`;
+    const paletteKey = `p_${pid}`;
+    const thumbKey = `${pid}`;
+    const uiKey = `v_${pid}`;
+
+    const inspectSector = (val) => {
+      result.sectors++;
+      const chunkData = val?.chunks || {};
+      const keys = Object.keys(chunkData);
+      for (let i = 0; i < keys.length; i++) {
+        const entry = chunkData[keys[i]];
+        result.chunks++;
+        const b = (entry && typeof entry.size === 'number')
+          ? entry.size
+          : ((entry && typeof entry.length === 'number') ? entry.length : this._estimateValueBytes(entry));
+        result.breakdown.canvasBytes += b;
+      }
+    };
+
+    const inspectSetting = (fullKey, val) => {
+      const shortKey = fullKey.startsWith(settingPrefix) ? fullKey.slice(settingPrefix.length) : fullKey;
+      const bytes = this._estimateValueBytes(val);
+
+      if (shortKey === 'referenceImages') {
+        result.breakdown.refsBytes += bytes;
+        if (!light && Array.isArray(val)) {
+          result.refs = val.map((r, idx) => ({
+            name: (r && r.name) ? String(r.name) : `REF_${idx + 1}`
+          }));
+        }
+      } else if (shortKey === 'layerVersions' || shortKey.startsWith('lv_node_')) {
+        result.breakdown.layerVersionsBytes += bytes;
+        if (!light && shortKey === 'layerVersions' && val && typeof val === 'object' && val.layers) {
+          const layersSummary = {};
+          let totalNodes = 0;
+          let nonEmptyNodes = 0;
+          for (const lKey of Object.keys(val.layers)) {
+            const layerData = val.layers[lKey];
+            const nodes = Array.isArray(layerData?.nodes) ? layerData.nodes : [];
+            const activeCount = nodes.filter(n => n && !n.isEmpty).length;
+            layersSummary[lKey] = { total: nodes.length, nonEmpty: activeCount };
+            totalNodes += nodes.length;
+            nonEmptyNodes += activeCount;
+          }
+          result.layerVersions = { totalNodes, nonEmptyNodes, layers: layersSummary };
+        }
+      } else if (shortKey === 'timelapse_data' || shortKey.startsWith('timelapse_page_') || shortKey.startsWith('timelapse')) {
+        result.breakdown.recordingBytes += bytes;
+        if (!light && shortKey === 'timelapse_data' && val && typeof val === 'object') {
+          const frameCount = Number(val.frameCount) || 0;
+          const fps = Math.max(1, Number(val.playbackFps) || 24);
+          result.recording = {
+            frameCount,
+            pageCount: Number(val.pageCount) || 0,
+            playbackFps: fps,
+            strideInterval: Number(val.strideInterval) || 1,
+            qualityScale: Number(val.qualityScale) || 1,
+            isRecording: !!val.isRecording,
+            durationSec: frameCount > 0 ? (frameCount / fps) : 0
+          };
+        }
+      } else if (shortKey === 'historyStack' || shortKey === 'redoStack') {
+        result.breakdown.historyBytes += bytes;
+        if (!light && Array.isArray(val)) {
+          if (shortKey === 'historyStack') result.historyCount = val.length;
+          else result.redoCount = val.length;
+        }
+      } else if (shortKey === 'canvasSurface' || shortKey === 'sumiPores') {
+        result.breakdown.surfaceBytes += bytes;
+        if (!light && shortKey === 'canvasSurface' && val && typeof val === 'object') {
+          result.canvasSurface = {
+            type: val.type || 'none',
+            customSurfaceName: val.customSurfaceName || null,
+            customSurfaceCategory: val.customSurfaceCategory || null,
+            scale: Number(val.scale) || 0,
+            relief: Number(val.relief) || 0,
+            bgOpacity: Number(val.bgOpacity) || 0,
+            seed: val.seed ?? null
+          };
+        }
+      } else {
+        result.breakdown.otherBytes += bytes;
+      }
+    };
+
+    if (this.isFallback || !this.db) {
+      for (const k in this.fallbackStore.sectors) {
+        if (k.startsWith(sectorPrefix)) inspectSector(this.fallbackStore.sectors[k]);
+      }
+      for (const k in this.fallbackStore.chunks) {
+        if (k.startsWith(chunkPrefix)) {
+          result.chunks++;
+          result.breakdown.canvasBytes += this._estimateValueBytes(this.fallbackStore.chunks[k]?.data ?? this.fallbackStore.chunks[k]);
+        }
+      }
+      for (const k in this.fallbackStore.settings) {
+        if (k.startsWith(settingPrefix)) inspectSetting(k, this.fallbackStore.settings[k]);
+      }
+      for (const k in this.fallbackStore.toolSettings) {
+        if (k.startsWith(toolPrefix)) {
+          result.breakdown.otherBytes += this._estimateValueBytes(this.fallbackStore.toolSettings[k]);
+        }
+      }
+      if (this.fallbackStore.palette[paletteKey] !== undefined) {
+        result.breakdown.otherBytes += this._estimateValueBytes(this.fallbackStore.palette[paletteKey]);
+      }
+      if (this.fallbackStore.projectThumbs[thumbKey] !== undefined) {
+        result.breakdown.otherBytes += this._estimateValueBytes(this.fallbackStore.projectThumbs[thumbKey]);
+      }
+      if (this.fallbackStore.uiState[uiKey] !== undefined) {
+        result.breakdown.otherBytes += this._estimateValueBytes(this.fallbackStore.uiState[uiKey]);
+      }
+
+      const b = result.breakdown;
+      result.totalBytes = b.canvasBytes + b.layerVersionsBytes + b.refsBytes + b.recordingBytes + b.historyBytes + b.surfaceBytes + b.otherBytes;
+      return result;
+    }
+
+    return new Promise((resolve) => {
+      const stores = ['sectors', 'chunks', 'settings', 'toolSettings', 'palette', 'projectThumbs', 'uiState'];
+      const tx = this.db.transaction(stores, 'readonly');
+
+      const scanPrefix = (storeName, prefix, onEntry) => {
+        const store = tx.objectStore(storeName);
+        const range = IDBKeyRange.bound(prefix, prefix + '\uffff');
+        const req = store.openCursor(range);
+        req.onsuccess = (ev) => {
+          const cursor = ev.target.result;
+          if (cursor) {
+            onEntry(String(cursor.key), cursor.value);
+            cursor.continue();
+          }
+        };
+      };
+
+      scanPrefix('sectors', sectorPrefix, (_k, rec) => inspectSector(rec));
+      scanPrefix('chunks', chunkPrefix, (_k, rec) => {
+        result.chunks++;
+        result.breakdown.canvasBytes += this._estimateValueBytes(rec?.data ?? rec);
+      });
+      scanPrefix('settings', settingPrefix, (k, rec) => {
+        inspectSetting(k, rec ? rec.value : null);
+      });
+      scanPrefix('toolSettings', toolPrefix, (_k, rec) => {
+        result.breakdown.otherBytes += this._estimateValueBytes(rec ? rec.value : null);
+      });
+
+      const readSingle = (storeName, key) => {
+        const req = tx.objectStore(storeName).get(key);
+        req.onsuccess = () => {
+          if (req.result) {
+            result.breakdown.otherBytes += this._estimateValueBytes(req.result.value ?? req.result.data ?? req.result);
+          }
+        };
+      };
+      readSingle('palette', paletteKey);
+      readSingle('projectThumbs', thumbKey);
+      readSingle('uiState', uiKey);
+
+      const finalize = () => {
+        const b = result.breakdown;
+        result.totalBytes = b.canvasBytes + b.layerVersionsBytes + b.refsBytes + b.recordingBytes + b.historyBytes + b.surfaceBytes + b.otherBytes;
+        resolve(result);
+      };
+      tx.oncomplete = finalize;
+      tx.onerror = finalize;
+      tx.onabort = finalize;
+    });
+  }
+
   async deleteProjectStoredData(targetProjectId) {
     if (!targetProjectId) return;
     await this.flushPendingWrites().catch(() => {});

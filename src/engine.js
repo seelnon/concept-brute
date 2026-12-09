@@ -5,6 +5,8 @@ import { GPURenderer } from './engine/gpuRenderer.js';
 import { BrushCursorOverlay } from './engine/cursorOverlay.js';
 import { CanvasSurfaceManager } from './engine/canvasSurfaceGpu.js';
 import { wasmCore } from './wasm/wasmBridge.js';
+import { LazyMouseController } from './lazyMouse.js';
+import { buildTipCanvasFromSource } from './tipManager.js';
 import {
   drawLasso,
   updateSelectionPreview,
@@ -175,6 +177,7 @@ export class Engine {
     this.showGrid = true;
     this.isMirrored = false;
     this.isCapturingTip = false;
+    this._tipCaptureDrag = null;
     
     // Texture Reveal / Paint Mode
     this.textureModeEnabled = false;
@@ -238,6 +241,7 @@ export class Engine {
         this.canvasWrapper.style.display = 'none';
     }
     this.cursorOverlay = new BrushCursorOverlay(this);
+    this.lazyMouse = new LazyMouseController(this);
 
     if (!this.scratchCanvas) {
         this.scratchCanvas = document.createElement('canvas');
@@ -264,6 +268,19 @@ export class Engine {
     this.loadViewport();
     this.setupBoard();
     
+    // Camera Perspective Guidelines Overlay (WebGL2 renders lines directly; 2D fallback uses canvas)
+    this.cameraGuideCanvas = document.createElement('canvas');
+    this.cameraGuideCanvas.id = 'camera-guide-overlay';
+    this.cameraGuideCanvas.style.display = 'none';
+    this.container.appendChild(this.cameraGuideCanvas);
+
+    // Lightweight DOM badge layer for VP1/VP2/VP3 markers above WebGL2 lines
+    this.cameraVpContainer = document.createElement('div');
+    this.cameraVpContainer.id = 'camera-vp-labels';
+    this.cameraVpContainer.className = 'cam-vp-layer';
+    this.cameraVpContainer.style.display = 'none';
+    this.container.appendChild(this.cameraVpContainer);
+
     // Dedicated UI Layer for overlays (Selection, Lasso, etc)
     this.uiLayer = document.createElement('div');
     this.uiLayer.className = 'absolute inset-0 pointer-events-none selection-ui-layer w-full h-full';
@@ -431,6 +448,7 @@ export class Engine {
           }
       }
       if (cancelActive) {
+          this.lazyMouse?.cancelStroke?.();
           cancelSumiStroke(this);
           cancelOilPaintStroke(this);
           cancelEraserStroke(this);
@@ -671,6 +689,7 @@ export class Engine {
           }
           this.liquifyStroke = null;
       }
+      this.lazyMouse?.cancelStroke?.();
       this._resetInteractionState({ cancelActive: false });
       flushAirCaches(this, prevProjId);
       flushFluidCaches(this);
@@ -829,75 +848,147 @@ export class Engine {
     return changed;
   }
 
-  captureArea(screenX, screenY, size = 128) {
-    this.flushPendingGpuCommits();
-    const temp = document.createElement('canvas');
-    temp.width = size;
-    temp.height = size;
-    const tctx = temp.getContext('2d');
-    
-    const m = this._getMousePos({ clientX: screenX, clientY: screenY });
-
-    const rect = {
-      x: m.wx - (size / (2 * this.zoom)),
-      y: m.wy - (size / (2 * this.zoom)),
-      w: size / this.zoom,
-      h: size / this.zoom
+  _computeTipMarqueeRect(drag) {
+    if (!drag) return null;
+    const dx = drag.curX - drag.startX;
+    const dy = drag.curY - drag.startY;
+    if (drag.shiftKey) {
+      return {
+        left: Math.min(drag.startX, drag.curX),
+        top: Math.min(drag.startY, drag.curY),
+        width: Math.abs(dx),
+        height: Math.abs(dy)
+      };
+    }
+    const side = Math.max(Math.abs(dx), Math.abs(dy));
+    return {
+      left: dx >= 0 ? drag.startX : drag.startX - side,
+      top: dy >= 0 ? drag.startY : drag.startY - side,
+      width: side,
+      height: side
     };
-    
+  }
+
+  _updateTipMarqueeReticle() {
+    if (!this.captureReticle) return;
+    const rect = this._computeTipMarqueeRect(this._tipCaptureDrag);
+    if (!rect || !this.isCapturingTip) {
+      this.captureReticle.style.display = 'none';
+      this.captureReticle.style.width = '0px';
+      this.captureReticle.style.height = '0px';
+      return;
+    }
+    this.captureReticle.style.display = 'block';
+    this.captureReticle.style.left = `${rect.left}px`;
+    this.captureReticle.style.top = `${rect.top}px`;
+    this.captureReticle.style.width = `${rect.width}px`;
+    this.captureReticle.style.height = `${rect.height}px`;
+  }
+
+  cancelTipCapture() {
+    this.isCapturingTip = false;
+    this._tipCaptureDrag = null;
+    if (this.captureReticle) {
+      this.captureReticle.style.display = 'none';
+      this.captureReticle.style.width = '0px';
+      this.captureReticle.style.height = '0px';
+    }
+    this._updateCursor();
+  }
+
+  captureMarqueeArea(screenLeft, screenTop, screenW, screenH) {
+    const sw = Math.max(1, screenW);
+    const sh = Math.max(1, screenH);
+    this.flushPendingGpuCommits();
+
+    const containerRect = this.getContainerRect();
+    const x0 = screenLeft - containerRect.left;
+    const y0 = screenTop - containerRect.top;
+
+    // Determine working resolution up to 1024px along max side while capturing high-detail world crops
+    const zoom = Math.max(0.05, this.zoom || 1);
+    const worldSpanMax = Math.max(sw, sh) / zoom;
+    const capMax = Math.min(1024, Math.max(256, Math.round(worldSpanMax)));
+    const scaleToWork = capMax / Math.max(sw, sh);
+    const capW = Math.max(1, Math.round(sw * scaleToWork));
+    const capH = Math.max(1, Math.round(sh * scaleToWork));
+
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = capW;
+    workCanvas.height = capH;
+    const wctx = workCanvas.getContext('2d', { willReadFrequently: true });
+    wctx.imageSmoothingEnabled = true;
+    wctx.imageSmoothingQuality = 'high';
+
+    const tl = this._screenToWorld(x0, y0);
+    const tr = this._screenToWorld(x0 + sw, y0);
+    const bl = this._screenToWorld(x0, y0 + sh);
+    const br = this._screenToWorld(x0 + sw, y0 + sh);
+    const minWX = Math.min(tl.wx, tr.wx, bl.wx, br.wx);
+    const maxWX = Math.max(tl.wx, tr.wx, bl.wx, br.wx);
+    const minWY = Math.min(tl.wy, tr.wy, bl.wy, br.wy);
+    const maxWY = Math.max(tl.wy, tr.wy, bl.wy, br.wy);
+
+    const cx = Math.floor(containerRect.width / 2);
+    const cy = Math.floor(containerRect.height / 2);
+    const px = cx + Math.round(this.pan.x);
+    const py = cy + Math.round(this.pan.y);
+
+    wctx.save();
+    wctx.scale(scaleToWork, scaleToWork);
+    wctx.translate(px - x0, py - y0);
+    wctx.rotate(this.rotation);
+    wctx.scale(this.isMirrored ? -this.zoom : this.zoom, this.zoom);
+
     const layerOrder = this.getLayerOrder();
     this.chunks.forEach(chunk => {
-        const chunkX = this.isStatic ? -this.staticWidth / 2 : chunk.cx * this.chunkSize;
-        const chunkY = this.isStatic ? -this.staticHeight / 2 : chunk.cy * this.chunkSize;
-        const chunkW = this.isStatic ? this.staticWidth : this.chunkSize;
-        const chunkH = this.isStatic ? this.staticHeight : this.chunkSize;
-        
-        if (chunkX < rect.x + rect.w && chunkX + chunkW > rect.x &&
-            chunkY < rect.y + rect.h && chunkY + chunkH > rect.y) {
-            
-            for (let oi = 0; oi < layerOrder.length; oi++) {
-                const i = layerOrder[oi];
-                if (i <= 0) continue;
-                const overlapX = Math.max(chunkX, rect.x);
-                const overlapY = Math.max(chunkY, rect.y);
-                const overlapW = Math.min(chunkX + chunkW, rect.x + rect.w) - overlapX;
-                const overlapH = Math.min(chunkY + chunkH, rect.y + rect.h) - overlapY;
+      const chunkX = this.isStatic ? -this.staticWidth / 2 : chunk.cx * this.chunkSize;
+      const chunkY = this.isStatic ? -this.staticHeight / 2 : chunk.cy * this.chunkSize;
+      const chunkW = this.isStatic ? this.staticWidth : this.chunkSize;
+      const chunkH = this.isStatic ? this.staticHeight : this.chunkSize;
 
-                if (overlapW > 0 && overlapH > 0) {
-                    const dstX = (overlapX - rect.x) * this.zoom;
-                    const dstY = (overlapY - rect.y) * this.zoom;
-                    const dstW = overlapW * this.zoom;
-                    const dstH = overlapH * this.zoom;
-                    
-                    const scale = this.isStatic ? this.dpiScale : 1;
-                    const sx = (overlapX - chunkX) * scale;
-                    const sy = (overlapY - chunkY) * scale;
-                    const sw = overlapW * scale;
-                    const sh = overlapH * scale;
-                    tctx.drawImage(chunk.canvases[i], sx, sy, sw, sh, dstX, dstY, dstW, dstH);
-                }
-            }
+      if (chunkX < maxWX && chunkX + chunkW > minWX &&
+          chunkY < maxWY && chunkY + chunkH > minWY) {
+        for (let oi = 0; oi < layerOrder.length; oi++) {
+          const i = layerOrder[oi];
+          if (i <= 0) continue;
+          const ls = this.layerSettings?.[i];
+          if (ls && ls.visible === false) continue;
+          wctx.globalAlpha = ls ? (ls.opacity ?? 1) : 1;
+          const canv = chunk.canvases[i];
+          if (canv) {
+            wctx.drawImage(canv, 0, 0, canv.width, canv.height, chunkX, chunkY, chunkW, chunkH);
+          }
         }
+      }
     });
+    wctx.restore();
 
-    const imageData = tctx.getImageData(0,0,size,size);
+    const fitted = buildTipCanvasFromSource(workCanvas, 'raw');
+    if (!fitted) return workCanvas;
+    const fctx = fitted.getContext('2d', { willReadFrequently: true });
+    const imageData = fctx.getImageData(0, 0, 128, 128);
     const data = imageData.data;
     if (!wasmCore.rgbaToTipMask(data)) {
-        for(let i=0; i<data.length; i+=4) {
-            const grayscale = (data[i] + data[i+1] + data[i+2]) / 3;
-            const alpha = 255 - grayscale;
-            data[i] = 0; data[i+1] = 0; data[i+2] = 0;
-            data[i+3] = Math.min(255, (alpha * data[i+3]) / 255);
-        }
+      for (let i = 0; i < data.length; i += 4) {
+        const grayscale = (data[i] + data[i + 1] + data[i + 2]) / 3;
+        const alpha = 255 - grayscale;
+        data[i] = 0; data[i + 1] = 0; data[i + 2] = 0;
+        data[i + 3] = Math.min(255, Math.round((alpha * data[i + 3]) / 255));
+      }
     }
-    tctx.putImageData(imageData, 0, 0);
-    return temp;
+    fctx.putImageData(imageData, 0, 0);
+    return fitted;
+  }
+
+  captureArea(screenX, screenY, size = 128) {
+    return this.captureMarqueeArea(screenX - size * 0.5, screenY - size * 0.5, size, size);
   }
 
   _initEvents() {
     const isUiElement = (el) => {
         if (!(el instanceof Element)) return false;
-        return Boolean(el.closest('.ui-panel, .tool-btn, .brutal-btn, .dots-btn, #top-bar, #top-bar-ref, #selection-mode-toolbar, #stencil-top-handle-bar, .stencil-corner-handle, .brutal-range, button, input, select, textarea, #recording-selection-box, .rec-handle, #modal-new-project, #modal-export, #modal-ref-editor, #modal-surface-creator, #modal-color-studio, #modal-layer-color, #modal-layer-branches'));
+        return Boolean(el.closest('.ui-panel, .tool-btn, .brutal-btn, .dots-btn, #top-bar, #top-bar-ref, #selection-mode-toolbar, #stencil-top-handle-bar, .stencil-corner-handle, .brutal-range, button, input, select, textarea, #recording-selection-box, .rec-handle, #modal-new-project, #modal-project-details, #project-context-menu, #modal-export, #modal-ref-editor, #modal-surface-creator, #modal-color-studio, #modal-layer-color, #modal-layer-branches, #modal-camera-editor'));
     };
 
     const countTouchPointers = () => {
@@ -1256,11 +1347,16 @@ export class Engine {
             return;
         }
 
-        if (this.isCapturingTip) {
-            const tip = this.captureArea(e.clientX, e.clientY);
-            this.isCapturingTip = false;
-            this.captureReticle.style.display = 'none';
-            if (this.onTipCaptured) this.onTipCaptured(tip);
+        if (this.isCapturingTip && e.button !== 1 && !this.keys[' ']) {
+            this._tipCaptureDrag = {
+                pointerId: e.pointerId,
+                startX: e.clientX,
+                startY: e.clientY,
+                curX: e.clientX,
+                curY: e.clientY,
+                shiftKey: !!(e.shiftKey || this.keys['shift'])
+            };
+            this._updateTipMarqueeReticle();
             return;
         }
 
@@ -1389,11 +1485,11 @@ export class Engine {
           this._updateExportReticle();
           return;
       }
-      if (this.isCapturingTip) {
-          this.captureReticle.style.width = '128px';
-          this.captureReticle.style.height = '128px';
-          this.captureReticle.style.left = (e.clientX - 64) + 'px';
-          this.captureReticle.style.top = (e.clientY - 64) + 'px';
+      if (this.isCapturingTip && this._tipCaptureDrag && e.pointerId === this._tipCaptureDrag.pointerId) {
+          this._tipCaptureDrag.curX = e.clientX;
+          this._tipCaptureDrag.curY = e.clientY;
+          this._tipCaptureDrag.shiftKey = !!(e.shiftKey || this.keys['shift']);
+          this._updateTipMarqueeReticle();
           return;
       }
 
@@ -1401,6 +1497,23 @@ export class Engine {
       const isActiveInteraction = this.isDrawing || this.isPanning || this.isZooming || (this.keys['r'] && this.isMouseDown);
       if (!isActiveInteraction) {
           this._handleHoverPointerMove(e);
+          return;
+      }
+
+      if (
+          this.lazyMouse?.isDragging &&
+          !this.isPanning &&
+          !this.isZooming &&
+          !(this.keys['r'] && this.isMouseDown) &&
+          !this._isMovingSelection &&
+          !this._stencilGizmoDrag &&
+          !this._gizmoDrag &&
+          !this.isExportMode &&
+          !this._tipCaptureDrag
+      ) {
+          this.lazyMouse.onMoveEvent(e);
+          this._handlePickerMove(e);
+          this._updateBrushCursor(e);
           return;
       }
 
@@ -1464,6 +1577,26 @@ export class Engine {
         }
         if (remainingTouch === 0) {
             this._gestureLockedUntilRelease = false;
+        }
+
+        if (this.isCapturingTip && this._tipCaptureDrag && e.pointerId === this._tipCaptureDrag.pointerId) {
+            this._tipCaptureDrag.curX = e.clientX;
+            this._tipCaptureDrag.curY = e.clientY;
+            this._tipCaptureDrag.shiftKey = !!(e.shiftKey || this.keys['shift']);
+            const rect = this._computeTipMarqueeRect(this._tipCaptureDrag);
+            this._tipCaptureDrag = null;
+            if (this.captureReticle) {
+                this.captureReticle.style.display = 'none';
+                this.captureReticle.style.width = '0px';
+                this.captureReticle.style.height = '0px';
+            }
+            if (rect && rect.width >= 4 && rect.height >= 4) {
+                const tip = this.captureMarqueeArea(rect.left, rect.top, rect.width, rect.height);
+                this.isCapturingTip = false;
+                this._updateCursor();
+                if (this.onTipCaptured && tip) this.onTipCaptured(tip);
+            }
+            return;
         }
 
         const matchesActiveStroke = (this._activeStrokePointerId != null && e.pointerId === this._activeStrokePointerId);
@@ -1564,6 +1697,12 @@ export class Engine {
         this.isGesture = false;
         this._gestureLockedUntilRelease = false;
         this.isMouseDown = false;
+        this._tipCaptureDrag = null;
+        if (this.captureReticle) {
+            this.captureReticle.style.display = 'none';
+            this.captureReticle.style.width = '0px';
+            this.captureReticle.style.height = '0px';
+        }
         this.keys = {};
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
@@ -1628,6 +1767,10 @@ export class Engine {
             this.keys[key] = true;
         }
         this._updateCursor();
+        if (this.isCapturingTip && this._tipCaptureDrag && key === 'shift') {
+            this._tipCaptureDrag.shiftKey = true;
+            this._updateTipMarqueeReticle();
+        }
         if (this.floatingSelection && (key === 'alt' || key === 'shift') && this.lastMousePos) {
             updateGizmoHoverUI(
                 this,
@@ -1658,6 +1801,10 @@ export class Engine {
         const key = e.key.toLowerCase();
         this.keys[key] = false;
         this._updateCursor();
+        if (this.isCapturingTip && this._tipCaptureDrag && key === 'shift') {
+            this._tipCaptureDrag.shiftKey = false;
+            this._updateTipMarqueeReticle();
+        }
         if (this.floatingSelection && (key === 'alt' || key === 'shift') && this.lastMousePos) {
             updateGizmoHoverUI(
                 this,
@@ -1746,6 +1893,8 @@ export class Engine {
         nextCursor = 'grab';
     } else if (this.isZooming || this.keys['z']) {
         nextCursor = 'zoom-in';
+    } else if (this.isCapturingTip) {
+        nextCursor = 'crosshair';
     } else if (this.floatingSelection && this._gizmoCursor) {
         nextCursor = this._gizmoCursor;
     } else if (!this.floatingSelection && this.stencilManager?._hoverCursor) {
@@ -2356,7 +2505,13 @@ export class Engine {
     this._drawSelectionViz();
     this._updateSelectionPreview();
     this._updateWireframeOverlay();
-    this.stencilManager?.updateOverlayUI?.();
+    if (this.stencilManager?.state?.overlayVisible) {
+      this.stencilManager.updateOverlayUI();
+    }
+    this.cameraPerspective?.renderCanvasOverlay?.(this.cameraGuideCanvas, this);
+    if (this.lazyMouse?.isDragging && (!this.gpuRenderer || !this.gpuRenderer.supported || this.gpuRenderer._contextLost)) {
+      this.lazyMouse._render2DOverlay();
+    }
   }
 
   _worldToScreen(wx, wy) {
@@ -3673,6 +3828,14 @@ export class Engine {
 
     this._updateCursor();
 
+    if (this.isCapturingTip) {
+        if (this.brushCursor && this.brushCursor.style.display !== 'none') this.brushCursor.style.display = 'none';
+        if (this.brushCrosshair && this.brushCrosshair.style.display !== 'none') this.brushCrosshair.style.display = 'none';
+        this._hideLiquifyCursor();
+        this._hideGpuBrushCursor();
+        return;
+    }
+
     if (e && e.pointerType === 'mouse' && this.lastPenTouchTime && (performance.now() - this.lastPenTouchTime < (e.buttons === 0 ? 40 : 90))) {
         return;
     }
@@ -3707,6 +3870,7 @@ export class Engine {
         targetEl !== this.cursorOverlay?.canvas &&
         targetEl !== this.uiLayer &&
         targetEl !== this.selectionViz &&
+        targetEl !== this.cameraGuideCanvas &&
         targetEl !== this.canvasWrapper &&
         targetEl.closest('.ui-panel, #selection-mode-toolbar, #stencil-top-handle-bar, .stencil-corner-handle, button, input, select, textarea, #top-bar, #top-bar-ref')
     ) {
@@ -3814,10 +3978,12 @@ export class Engine {
         return;
     }
 
-    const rawS = (this.brush.size || 1) * (this.zoom || 1);
+    const tipScript = this.app?.tipScriptEngine;
+    const tsActive = Boolean(tipScript && tipScript.isActive());
+    const rawS = (this.brush.size || 1) * (this.zoom || 1) * (tsActive ? tipScript.runtime.scaleMult : 1.0);
     const s = (Number.isFinite(rawS) && rawS > 0) ? rawS : 1;
     const isLassoCtrlMove = Boolean(!this.isExportMode && !this.floatingSelection && this.activeSelectionPath && (this.keys['control'] || this.keys['meta'] || (e && (e.ctrlKey || e.metaKey))));
-    const angleOffset = (this.brush.type === TOOLS.AIR && this.brush.tip && !airSettings.followStroke)
+    const baseAngleOffset = (this.brush.type === TOOLS.AIR && this.brush.tip && !airSettings.followStroke)
         ? ((airSettings.tipAngle || 0) * Math.PI / 180)
         : (((this.brush.type === TOOLS.DRY || (this.brush.type === TOOLS.SUMI && drySettings.enabled)) && !drySettings.followStroke)
             ? ((drySettings.tipAngle || 0) * Math.PI / 180)
@@ -3828,6 +3994,7 @@ export class Engine {
                         ? (!oilSettings.followStroke ? ((oilSettings.tipAngle || 0) * Math.PI / 180) : 0)
                         : (!fluidSettings.followStroke ? ((fluidSettings.tipAngle || 0) * Math.PI / 180) : 0))
                     : 0)));
+    const angleOffset = baseAngleOffset + (tsActive ? ((tipScript.runtime.rotDeg * Math.PI) / 180) : 0);
 
     // Dedicated 2D canvas overlay cursor rendering for painting/sculpting/erasing/picking tools (zero WebGL swapchain lag)
     const bType = this.brush.type;
@@ -3842,7 +4009,9 @@ export class Engine {
         bType === TOOLS.SMUDGE ||
         bType === TOOLS.PICKER
     );
-    const hasValidTip = !!(this.brush.tip && this.brush.tip.width > 0 && this.brush.tip.height > 0);
+    const activeTipCanvas = tsActive ? (tipScript.getLiveTipCanvas(this.brush.tip) || this.brush.tip) : this.brush.tip;
+    const activeColor = tsActive ? tipScript.applyColorModifiers(this.brush.color) : this.brush.color;
+    const hasValidTip = !!(activeTipCanvas && activeTipCanvas.width > 0 && activeTipCanvas.height > 0);
     if (
         this.cursorOverlay &&
         !this.isExportMode &&
@@ -3876,7 +4045,7 @@ export class Engine {
         } else if (this.brush.type === TOOLS.AIR || this.brush.type === TOOLS.SUMI || this.brush.type === TOOLS.DRY) {
             bc.h = s;
             if (hasValidTip) {
-                const tip = this.brush.tip;
+                const tip = activeTipCanvas;
                 const { resBucket, dashKey } = this._getDashedTipMeta(tip, s);
                 bc.mode = 0;
                 bc.precolored = true;
@@ -3908,7 +4077,7 @@ export class Engine {
             }
         } else if (this.brush.type === TOOLS.BRUSH || this.brush.type === TOOLS.FLUID) {
             if (hasValidTip) {
-                const tip = this.brush.tip;
+                const tip = activeTipCanvas;
                 const tipId = this._getTipCursorId(tip);
                 const tipVer = tip._tipVersion || 0;
                 bc.mode = 0;
@@ -3916,20 +4085,20 @@ export class Engine {
                 bc.precolored = false;
                 bc.tipCanvas = tip;
                 bc.tipKey = `tip:${tipId}:${tipVer}`;
-                bc.tintRgba = this._getBrushColorRgba01(this.brush.color, 1.0);
+                bc.tintRgba = this._getBrushColorRgba01(activeColor, 1.0);
             } else {
                 bc.mode = 1;
                 bc.h = (this.brush.type === TOOLS.BRUSH) ? s / 2 : s;
                 bc.isRect = false;
                 bc.isDashed = false;
-                bc.fillRgba = this._getBrushColorRgba01(this.brush.color, 1.0);
+                bc.fillRgba = this._getBrushColorRgba01(activeColor, 1.0);
                 bc.borderRgba = [0, 0, 0, 0.4];
                 bc.borderWidth = 1.0;
             }
         } else if (this.brush.type === TOOLS.ERASER || this.brush.type === TOOLS.SMUDGE) {
             const isEraser = this.brush.type === TOOLS.ERASER;
             if (hasValidTip) {
-                const tip = this.brush.tip;
+                const tip = activeTipCanvas;
                 const tipId = this._getTipCursorId(tip);
                 const tipVer = tip._tipVersion || 0;
                 bc.mode = 0;
@@ -3956,7 +4125,7 @@ export class Engine {
             bc.h = s;
             bc.isRect = true;
             bc.isDashed = false;
-            bc.fillRgba = this._getBrushColorRgba01(this.brush.color, 1.0);
+            bc.fillRgba = this._getBrushColorRgba01(activeColor, 1.0);
             bc.borderRgba = [0, 0, 0, 0.4];
             bc.borderWidth = 1.0;
         }

@@ -54,7 +54,7 @@ export const sumiSettings = {
   pressureGate: 20,      // 0..100 (radial bristle contact taper under light pressure)
   maxWater: 100,         // 15..200 (max water puddle cap on paper)
   useHeightmap: false,
-  heightSource: 'surface', // 'surface' | 'layer'
+  heightSource: 'surface', // 'surface' | 'layer' | 'composite'
   solverQuality: 3,        // 1: fast 1/2, 2: crisp 3/4, 3: full 1:1
   zoomProject: false,      // viewport zoom projected solver resolution
   pauseWhilePainting: false // pause fluid simulation until pointer lift

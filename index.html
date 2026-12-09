@@ -264,6 +264,62 @@
         
         <!-- FLOATING PANELS -->
         <div id="panel-color" class="ui-panel">
+          <!-- LEFT SLIDE-OUT GLOBAL ILLUMINATION DRAWER -->
+          <div id="panel-gi-drawer" class="gi-drawer-shell">
+            <div class="gi-drawer-viewport">
+              <div id="gi-drawer-body" class="gi-drawer-body">
+              <div class="gi-drawer-header">
+                <span class="panel-title">GLOBAL ILLUMINATION</span>
+                <button id="btn-gi-upload-skybox" type="button" class="mini-btn gi-upload-btn" title="Import custom skybox panorama image">+ SKYBOX</button>
+                <input type="file" id="input-gi-skybox-file" accept="image/*" class="hidden">
+              </div>
+              <div class="gi-controls-box">
+                <div class="gi-slider-row">
+                  <div class="gi-slider-hdr">
+                    <span>GI STRENGTH</span>
+                    <span id="val-gi-strength" class="gi-slider-val">80%</span>
+                  </div>
+                  <input type="range" id="slider-gi-strength" min="0" max="100" value="80" class="minimal-range gi-range">
+                </div>
+                <div class="gi-slider-row">
+                  <div class="gi-slider-hdr">
+                    <span>ATMOSPHERE HAZE</span>
+                    <span id="val-gi-haze" class="gi-slider-val">35%</span>
+                  </div>
+                  <input type="range" id="slider-gi-haze" min="0" max="100" value="35" class="minimal-range gi-range">
+                </div>
+                <div class="gi-slider-row">
+                  <div class="gi-slider-hdr">
+                    <span>SUNLIGHT INFLUENCE</span>
+                    <span id="val-gi-sun" class="gi-slider-val">65%</span>
+                  </div>
+                  <input type="range" id="slider-gi-sun" min="0" max="100" value="65" class="minimal-range gi-range">
+                </div>
+                <div class="gi-slider-row">
+                  <div class="gi-slider-hdr">
+                    <span>CHROMA CLAMP</span>
+                    <span id="val-gi-chroma-clamp" class="gi-slider-val">60%</span>
+                  </div>
+                  <input type="range" id="slider-gi-chroma-clamp" min="0" max="100" value="60" class="minimal-range gi-range">
+                </div>
+                <div class="settings-row gi-showbar-row">
+                  <label class="settings-label gi-showbar-lbl" for="chk-gi-show-bar">SHOW GI BAR</label>
+                  <div class="gi-showbar-right">
+                    <button id="btn-gi-drawer-toggle-state" type="button" class="gi-toggle-btn gi-drawer-switch-btn" title="Toggle Global Illumination ON/OFF">GI: OFF</button>
+                    <div class="checkbox-wrapper">
+                      <input type="checkbox" id="chk-gi-show-bar" class="settings-input-check" checked>
+                      <span class="checkbox-custom"></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div id="gi-skybox-list" class="gi-skybox-list"></div>
+              </div>
+            </div>
+            <button id="btn-gi-drawer-toggle" type="button" class="gi-drawer-handle" title="Toggle Global Illumination Skybox Drawer" aria-label="Toggle Global Illumination Skybox Drawer">
+              <span class="gi-handle-arrow">◂</span>
+            </button>
+          </div>
           <div id="handle-color" class="panel-handle">
             <span class="panel-title">COLOR PALETTE</span>
             <div style="display: flex; align-items: center; gap: 6px;">
@@ -327,6 +383,15 @@
                 <input type="text" id="palette-hex-input" maxlength="7" value="#B91C1C" spellcheck="false" title="Active Color Hex">
                 <button id="btn-open-color-studio" class="mini-btn" type="button" title="Open Color Space &amp; Palette Studio">LAB</button>
              </div>
+             <!-- GLOBAL ILLUMINATION SKYBOX BAR -->
+             <div id="palette-gi-bar">
+                <button id="btn-gi-bar-banner" type="button" class="gi-bar-banner" title="Open Skybox Selector">
+                  <img id="img-gi-bar-thumb" class="gi-bar-thumb" alt="">
+                  <span class="gi-bar-scrim"></span>
+                  <span id="lbl-gi-bar-name" class="gi-bar-name">07. SCARLET ROT SKY</span>
+                </button>
+                <button id="btn-gi-toggle" type="button" class="gi-toggle-btn" title="Toggle Global Illumination lighting on Palette">GI: OFF</button>
+             </div>
              <!-- SWATCHES -->
              <div id="palette"></div>
           </div>
@@ -335,12 +400,36 @@
         <div id="panel-images" class="ui-panel">
            <div id="handle-images" class="panel-handle">
             <span class="panel-title">REFERENCE</span>
-            <button id="btn-open-recording" class="panel-toggle" title="Timelapse Recording" style="color: red; font-size: 14px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; background: transparent; border: none; cursor: pointer;">●</button>
+            <div class="ref-header-actions">
+              <button id="btn-open-lazy-mouse" type="button" class="panel-toggle ref-hdr-lazy-btn" title="Lazy Mouse String Stabilizer (OFF)" aria-pressed="false">
+                <svg width="10" height="12" viewBox="0 0 10 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                  <line x1="5" y1="1.5" x2="5" y2="10.5"/>
+                </svg>
+              </button>
+              <button id="btn-open-recording" class="panel-toggle" title="Timelapse Recording" style="color: red; font-size: 14px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; background: transparent; border: none; cursor: pointer;">●</button>
+            </div>
           </div>
-          <div class="panel-content">
+          <div class="panel-content ref-panel-content">
+            <!-- PERSISTENT PINNED CAMERA GUIDELINES LAYER (NOT SCROLLED) -->
+            <div id="ref-camera-slot" class="ref-camera-slot" title="Click row to open Camera Scene Editor">
+              <span class="ref-camera-label">
+                <svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                <span>CAMERA</span>
+              </span>
+              <div class="ref-camera-btns">
+                <button id="btn-ref-camera-on" type="button" class="ref-cam-state-btn" title="Enable Camera Perspective Guides">ON</button>
+                <button id="btn-ref-camera-off" type="button" class="ref-cam-state-btn active" title="Disable Camera Perspective Guides">OFF</button>
+              </div>
+            </div>
+            <button id="ref-scroll-up" type="button" class="ref-scroll-edge hidden" title="Scroll references up" aria-label="Scroll references up">
+              <span class="ref-scroll-tri ref-scroll-tri-up"></span>
+            </button>
             <div id="image-list">
               <div class="empty-state">Empty</div>
             </div>
+            <button id="ref-scroll-down" type="button" class="ref-scroll-edge hidden" title="Scroll references down" aria-label="Scroll references down">
+              <span class="ref-scroll-tri ref-scroll-tri-down"></span>
+            </button>
             <button id="btn-import" class="import-area">
                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
             </button>
@@ -363,12 +452,13 @@
                 </div>
              </div>
              <div id="tip-editor-toolbar">
-                <button id="btn-tip-capture" class="mini-btn" title="Snap Brush Tip from Canvas">SNAP</button>
+                <button id="btn-tip-capture" class="mini-btn" title="Drag Marquee to Snap Brush Tip (Hold Shift: Non-Uniform)">SNAP</button>
                 <div id="tip-editor-controls">
                    <button id="btn-tip-eraser" class="mini-btn" title="Tip Eraser">E</button>
                    <button id="btn-tip-reset" class="mini-btn" title="Reset Tip">R</button>
-                   <button id="btn-tip-clear" class="mini-btn" title="Clear Tip">C</button>
+                   <button id="btn-tip-import" class="mini-btn" title="Import Image as Brush Tip">I</button>
                 </div>
+                <input type="file" id="tip-file-import" class="hidden" accept="image/*">
              </div>
              <!-- TEXTURE SWATCHES -->
               <div class="brush-settings-container">
@@ -759,6 +849,80 @@
           </div>
         </div>
 
+        <!-- LAZY MOUSE STRING STABILIZER & LINE SETUP PANEL -->
+        <div id="panel-lazy-mouse" class="ui-panel hidden" style="width: 248px; left: 320px; top: 140px; z-index: 10001;">
+          <div id="handle-lazy-mouse" class="panel-handle">
+            <span class="panel-title" style="letter-spacing: 0.04em; font-weight: 900;">│ LAZY MOUSE</span>
+            <button id="btn-lazy-close" type="button" class="mini-btn">X</button>
+          </div>
+          <div class="panel-content lazy-panel-body">
+            <button id="btn-lazy-toggle" type="button" class="brutal-btn lazy-master-btn">
+              ○ LAZY MOUSE: OFF
+            </button>
+
+            <div class="lazy-presets-row">
+              <button id="btn-lazy-preset-soft" type="button" class="mini-btn lazy-preset-btn active-btn" title="Soft elastic thread for smooth curves">ELASTIC</button>
+              <button id="btn-lazy-preset-liner" type="button" class="mini-btn lazy-preset-btn" title="Long firm thread for crisp ink sweeps">LINER</button>
+              <button id="btn-lazy-preset-line" type="button" class="mini-btn lazy-preset-btn" title="Full stiffness (100%): stretches straight line and strokes on release">LINE TOOL</button>
+            </div>
+
+            <div class="lazy-slider-box">
+              <div class="lazy-slider-hdr">
+                <span>STIFFNESS (CURVE → LINE)</span>
+                <span id="lazy-stiffness-val">35%</span>
+              </div>
+              <input type="range" id="lazy-stiffness" min="0" max="100" step="1" value="35" class="minimal-range">
+              <div id="lazy-mode-hint" class="lazy-mode-hint">Elastic helper: smooths curves after pull radius.</div>
+            </div>
+
+            <div class="lazy-slider-box">
+              <div class="lazy-slider-hdr">
+                <span>STRING LENGTH</span>
+                <span id="lazy-length-val">48PX</span>
+              </div>
+              <input type="range" id="lazy-length" min="8" max="240" step="1" value="48" class="minimal-range">
+            </div>
+
+            <div class="lazy-slider-box">
+              <div class="lazy-slider-hdr">
+                <span>ELASTIC WOBBLE</span>
+                <span id="lazy-wobble-val">45%</span>
+              </div>
+              <input type="range" id="lazy-wobble" min="0" max="100" step="1" value="45" class="minimal-range">
+            </div>
+
+            <div class="lazy-slider-box">
+              <div class="lazy-slider-hdr">
+                <span>SETTLE DAMPING</span>
+                <span id="lazy-damping-val">70%</span>
+              </div>
+              <input type="range" id="lazy-damping" min="10" max="95" step="1" value="70" class="minimal-range">
+            </div>
+
+            <div class="lazy-color-row">
+              <span class="lazy-color-label">STRING LOOK</span>
+              <div class="lazy-color-controls">
+                <div class="lazy-seg-group">
+                  <button id="btn-lazy-col-invert" type="button" class="lazy-seg-btn active">INVERT</button>
+                  <button id="btn-lazy-col-custom" type="button" class="lazy-seg-btn">CUSTOM</button>
+                </div>
+                <input type="color" id="lazy-custom-color" value="#2563eb" class="lazy-color-input" title="Custom String Color">
+              </div>
+            </div>
+
+            <div class="lazy-checks-box">
+              <label class="lazy-check-row">
+                <input type="checkbox" id="chk-lazy-ring">
+                <span>SHOW PULL RING & ANCHOR</span>
+              </label>
+              <label class="lazy-check-row" id="row-lazy-catchup">
+                <input type="checkbox" id="chk-lazy-catchup">
+                <span>FINISH TAIL ON RELEASE</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
         <!-- TOUCH TOOLKIT PANEL -->
         <div id="panel-touch-shortcuts" class="ui-panel hidden" style="width: 144px;">
           <div id="handle-touch-shortcuts" class="panel-handle">
@@ -1026,6 +1190,20 @@
                         </div>
                      </div>
                   </div>
+                  <div class="settings-category" id="cat-general-camera">
+                     <div class="category-header"><span>CAMERA PERSPECTIVE</span></div>
+                     <div class="category-content">
+                        <div class="settings-row" style="margin-bottom: 8px;">
+                           <label class="settings-label">GUIDE OVERLAY</label>
+                           <div class="checkbox-wrapper">
+                              <input type="checkbox" id="settings-camera-toggle" class="settings-input-check">
+                              <span class="checkbox-custom"></span>
+                           </div>
+                        </div>
+                        <button id="btn-settings-camera-editor" type="button" class="brutal-btn full-width" style="font-size: 9px; padding: 6px; font-weight: 900; background: #000; color: #fff;">OPEN SCENE EDITOR</button>
+                        <div id="settings-camera-summary" style="font-size: 8px; font-weight: 800; opacity: 0.72; margin-top: 6px; text-transform: uppercase;">35MM · 3/4 VIEW (2-PT) · OFF</div>
+                     </div>
+                  </div>
                   <div class="settings-divider"></div>
                   <!-- Static Canvas settings (only visible if engine is static) -->
                   <div id="settings-static-section" class="settings-group hidden">
@@ -1065,7 +1243,10 @@
 
              <!-- PROJECTS TAB -->
              <div id="tab-projects" class="tab-pane">
-                 <label class="settings-label">CANVAS PROJECTS</label>
+                 <div class="projects-tab-header">
+                     <label class="settings-label" style="margin: 0;">CANVAS PROJECTS</label>
+                     <span id="projects-total-weight" class="projects-total-weight" title="Combined stored weight across all projects · Right-click any project for options">0.0 MB</span>
+                 </div>
                  <button id="btn-project-new" class="brutal-btn full-width" style="margin-bottom: 8px;">+ NEW</button>
                  <div id="project-list" class="project-grid"></div>
                  <div id="project-transition-banner" class="project-transition-banner hidden">
@@ -1262,7 +1443,7 @@
                     <div class="info-guide-title">TIP EDITOR BUTTONS (SNAP / E / R / C)</div>
                     <div class="info-guide-text"><b>SNAP</b>: Arms canvas capture — click anywhere on your painting to snap that area into the active brush tip.<br><b>E</b>: Toggles Eraser mode inside the 128×128 tip pad.<br><b>R</b>: Resets the selected main tip slot back to default.<br><b>C</b>: Clears the tip canvas empty so you can draw a custom tip.</div>
                     <div class="info-guide-title">PROCEDURAL BRUSH TIPS (↻ COLUMNS)</div>
-                    <div class="info-guide-text">Each column below the <b>↻</b> buttons procedurally synthesizes 3 combo stamps by layering 2 random base tips from your 6 main slots onto a 128×128 canvas: <b>Col 1</b> snaps to sharp 90° angles at 100% opacity, <b>Col 2</b> uses 45° steps at 50–100% opacity, and <b>Col 3</b> mixes full 0–360° rotations with random opacity for organic grain.</div>
+                    <div class="info-guide-text">Each column below the <b>↻</b> buttons procedurally synthesizes 3 combo stamps by layering 2 random base tips from your 6 main slots onto a 128×128 canvas: <b>Col 1</b> snaps to sharp 90° angles at 100% opacity, <b>Col 2</b> uses 45° steps at 50–100% opacity, and <b>Col 3</b> mixes full 0–360° rotations with random opacity for organic grain. Each generated brush also receives subtle randomized slider quirks, and 1 out of 3 per column (3 of 9) is equipped with conditional procedural automation referencing your 6 main tips.</div>
                  </div>
 
                  <div class="settings-divider"></div>
@@ -1752,15 +1933,15 @@
                 </div>
               </div>
 
-              <!-- ACTIVE TIP PRESET BAR -->
+              <!-- ACTIVE TIP PRESET & VERY ADVANCED INTERACTIVE STUDIO BAR -->
               <div id="adv-tip-preset-bar" style="border-top: 2px solid black; padding-top: 8px; margin-top: 6px; display: flex; flex-direction: column; gap: 6px;">
                 <div style="display: flex; justify-content: space-between; align-items: center;">
-                  <span style="font-size: 8px; font-weight: 900;">PER-TIP PRESET</span>
+                  <span style="font-size: 8px; font-weight: 900;">PER-TIP STUDIO</span>
                   <span id="adv-active-tip-label" style="font-size: 8px; font-weight: 900; background: black; color: white; padding: 1px 4px;">TIP: MAIN #1</span>
                 </div>
                 <div style="display: flex; gap: 4px;">
-                  <button id="btn-adv-save-tip" class="brutal-btn" style="flex: 1; font-size: 8px; height: 22px; background: black; color: white;">SAVE TO TIP</button>
-                  <button id="btn-adv-reset-tip" class="brutal-btn" style="font-size: 8px; height: 22px; padding: 0 8px;">RESET</button>
+                  <button id="btn-open-tip-branches" type="button" class="brutal-btn" style="flex: 1; font-size: 8.5px; height: 24px; background: #ffff00; color: #000; font-weight: 950; letter-spacing: 0.4px;" title="Open Interactive Brushtip Branches, GIFs, Noises & Scratch DSL">VERY ADVANCED</button>
+                  <button id="btn-adv-reset-tip" type="button" class="brutal-btn" style="font-size: 8px; height: 24px; padding: 0 8px;">RESET</button>
                 </div>
               </div>
 
@@ -1823,6 +2004,24 @@
              <div style="height: 12px;"></div>
              <button id="btn-create-project-final" class="brutal-btn full-width">CREATE</button>
         </div>
+    </div>
+
+    <!-- PROJECT RIGHT-CLICK CONTEXT MENU -->
+    <div id="project-context-menu" class="project-context-menu hidden" role="menu">
+        <div id="proj-ctx-title" class="project-ctx-title">PROJECT</div>
+        <button type="button" id="proj-ctx-open" class="project-ctx-btn">OPEN</button>
+        <button type="button" id="proj-ctx-rename" class="project-ctx-btn">RENAME</button>
+        <button type="button" id="proj-ctx-details" class="project-ctx-btn">DETAILS</button>
+        <button type="button" id="proj-ctx-delete" class="project-ctx-btn project-ctx-danger">DELETE</button>
+    </div>
+
+    <!-- PROJECT DETAILS MODAL -->
+    <div id="modal-project-details" class="ui-panel hidden" style="width: 316px; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 10010; box-shadow: 10px 10px 0 0 #000;">
+        <div id="handle-project-details" class="panel-handle">
+            <span class="panel-title">PROJECT DETAILS</span>
+            <button id="btn-close-project-details" class="mini-btn">X</button>
+        </div>
+        <div id="project-details-body" class="panel-content project-details-body"></div>
     </div>
 
     <!--  EXPORT MODAL -->
@@ -2035,13 +2234,11 @@
                         <button id="btn-ref-cc-view-toggle" type="button" class="brutal-btn cc-view-toggle-btn">SLIDERS ▸</button>
                         <div id="ref-cc-curves-subpane" style="display: flex; flex-direction: column; gap: 7px;">
                             <div id="ref-cc-space-tabs" class="cc-space-tabs"></div>
+                            <div id="ref-cc-gi-subpane" class="cc-gi-subpane hidden"></div>
                             <div id="ref-cc-channel-pills" class="cc-channel-pills"></div>
                             <canvas id="ref-cc-curve-canvas" class="cc-curve-canvas" width="320" height="196" style="height: 196px;"></canvas>
                             <div id="ref-cc-curve-readout" class="cc-readout" style="color: #444;">CLICK ADD · DRAG MOVE · DBL-CLICK/RIGHT DEL</div>
-                            <div style="display: flex; gap: 4px;">
-                                <button id="btn-ref-cc-midpoint" type="button" class="brutal-btn" style="flex: 1; padding: 4px; font-size: 8px;">+ MIDPOINT</button>
-                                <button id="btn-ref-cc-reset-curve" type="button" class="brutal-btn" style="flex: 1; padding: 4px; font-size: 8px;">RESET CURVE</button>
-                            </div>
+                            <button id="btn-ref-cc-reset-curve" type="button" class="brutal-btn full-width" style="padding: 4px; font-size: 8px;">RESET CURVE</button>
                             <div id="ref-cc-presets" class="cc-preset-grid"></div>
                         </div>
                         <div id="ref-cc-sliders-subpane" class="hidden" style="display: flex; flex-direction: column; gap: 4px;">
@@ -2716,13 +2913,11 @@
             <!-- VIEW A: PERCEPTUAL CURVES -->
             <div id="layer-cc-curves-pane" style="display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow-y: auto;">
                 <div id="layer-cc-space-tabs" class="cc-space-tabs"></div>
+                <div id="layer-cc-gi-subpane" class="cc-gi-subpane hidden"></div>
                 <div id="layer-cc-channel-pills" class="cc-channel-pills"></div>
                 <canvas id="layer-cc-curve-canvas" class="cc-curve-canvas" width="320" height="205" style="height: 205px; flex-shrink: 0;"></canvas>
                 <div id="layer-cc-curve-readout" class="cc-readout" style="color: #bbb;">CLICK ADD · DRAG MOVE · DBL-CLICK/RIGHT DEL</div>
-                <div style="display: flex; gap: 5px;">
-                    <button id="btn-layer-cc-midpoint" type="button" class="brutal-btn" style="flex: 1; padding: 4px; font-size: 8px; background: #262626; color: #fff; box-shadow: none;">+ MID</button>
-                    <button id="btn-layer-cc-reset-curve" type="button" class="brutal-btn" style="flex: 1; padding: 4px; font-size: 8px; background: #262626; color: #fff; box-shadow: none;">RESET CURVE</button>
-                </div>
+                <button id="btn-layer-cc-reset-curve" type="button" class="brutal-btn full-width" style="padding: 4px; font-size: 8px; background: #262626; color: #fff; box-shadow: none;">RESET CURVE</button>
                 <div id="layer-cc-presets" class="cc-preset-grid"></div>
             </div>
 
@@ -2825,9 +3020,357 @@
         </div>
     </div>
 
-    <div id="capture-reticle">
-      <div style="position:absolute; top: -4px; left: -4px; width: 8px; height: 8px; background: #3b82f6;"></div>
+    <!-- BRUSHTIP BRANCHES & SCRATCH STUDIO MODAL -->
+    <div id="modal-tip-branches" class="ui-panel hidden" style="width: 92vw; max-width: 1080px; height: 88vh; max-height: 730px; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 10009; box-shadow: 12px 12px 0 0 #000; overflow: hidden; display: flex; flex-direction: column;">
+        <div id="handle-tip-branches" class="panel-handle" style="display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: black; color: white;">
+            <span id="tb-modal-title" class="panel-title" style="font-weight: 950; letter-spacing: 1px; font-size: 11px;">BRUSHTIP BRANCHES // MAIN #1</span>
+            <div style="display: flex; align-items: center; gap: 6px;">
+                <button id="btn-tb-toggle-enabled" type="button" class="tb-head-toggle">&#x26A1;&#xFE0E; INTERACTIVE: OFF</button>
+                <button id="btn-close-tip-branches" type="button" class="mini-btn" style="background: white; color: black; border: 1px solid black; font-weight: 950; font-size: 10px; padding: 2px 6px; cursor: pointer;">X</button>
+            </div>
+        </div>
+        <div class="panel-content tb-modal-body">
+            <!-- Left Studio Workspace: Top 8-Slot Flow Bar + Scratch Palette & Tree -->
+            <div class="tb-workspace-col">
+                <div class="tb-stage-topbar">
+                    <div class="tb-stage-controls-left">
+                        <span class="tb-top-lbl">RECIPE:</span>
+                        <select id="sel-tb-recipe" class="tb-top-select"></select>
+                        <button id="btn-tb-load-recipe" type="button" class="lb-top-btn is-primary">LOAD RECIPE</button>
+                    </div>
+                    <div class="tb-stage-controls-right">
+                        <button id="btn-tb-export-json" type="button" class="lb-top-btn">EXPORT JSON</button>
+                        <button id="btn-tb-import-json" type="button" class="lb-top-btn">IMPORT JSON</button>
+                        <input id="tb-import-json-file" type="file" accept=".json,application/json" style="display: none;">
+                    </div>
+                </div>
+
+                <!-- 8-Slot Brushtip Flow Diagram -->
+                <div id="tb-flow-stage" class="tb-flow-stage">
+                    <div id="tb-flow-cards" class="tb-flow-cards"></div>
+                    <svg id="tb-flow-arrows" class="tb-flow-arrows" xmlns="http://www.w3.org/2000/svg"></svg>
+                </div>
+
+                <!-- Scratch DSL Editor Split: Palette + Snap Canvas -->
+                <div class="tb-dsl-split">
+                    <div class="tb-palette-col">
+                        <div class="tb-col-heading">SCRATCH BLOCKS</div>
+                        <div id="tb-palette-list" class="tb-palette-list"></div>
+                    </div>
+                    <div class="tb-blocks-col">
+                        <div class="tb-blocks-topbar">
+                            <span id="tb-edit-slot-label" class="tb-col-heading">SCRIPT FOR TIP 1</span>
+                            <div style="display: flex; gap: 4px; align-items: center;">
+                                <button id="btn-tb-undo" type="button" class="tb-mini-act" title="Undo script edit (Ctrl+Z)" disabled>UNDO</button>
+                                <button id="btn-tb-redo" type="button" class="tb-mini-act" title="Redo script edit (Ctrl+Y / Ctrl+Shift+Z)" disabled>REDO</button>
+                                <button id="btn-tb-clear-script" type="button" class="tb-mini-act is-danger">CLEAR SCRIPT</button>
+                            </div>
+                        </div>
+                        <div id="tb-blocks-canvas" class="tb-blocks-canvas"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right Inspector: Live Sandbox + GIF/Noise Asset Studio -->
+            <div class="tb-sidebar-col">
+                <div class="tb-sidebar-topbar">
+                    <span class="lb-section-heading">LIVE TEST SANDBOX</span>
+                    <span id="tb-inspector-slot-badge" class="tb-slot-badge">TIP 1</span>
+                </div>
+
+                <div class="tb-sandbox-wrap">
+                    <canvas id="tb-sandbox-canvas" width="290" height="150"></canvas>
+                    <div class="tb-live-preview-badge" title="Real-time animated & alpha-morphed tip output">
+                        <canvas id="tb-live-preview" width="60" height="60"></canvas>
+                    </div>
+                </div>
+
+                <div id="tb-live-telemetry" class="tb-telemetry-bar">INTERACTIVE OFF</div>
+
+                <div class="tb-sandbox-controls">
+                    <label class="tb-inline-ctrl">COLOR <input id="tb-test-color" type="color" value="#2563eb"></label>
+                    <label class="tb-inline-ctrl" style="flex:1;">PRS <input id="tb-test-pressure" type="range" min="1" max="100" value="65" style="flex:1;"> <span id="lbl-tb-test-pressure">65%</span></label>
+                    <button id="btn-tb-sandbox-clear" type="button" class="tb-mini-act">CLEAR PAD</button>
+                </div>
+
+                <div class="tb-inspector-card">
+                    <div class="tb-card-title">SLOT ASSET / GIF UPLOAD</div>
+                    <div style="display: flex; gap: 4px;">
+                        <button id="btn-tb-upload-asset" type="button" class="brutal-btn" style="flex:1; font-size: 8px; padding: 5px 4px; background: #000; color: #fff;">UPLOAD IMG / GIF</button>
+                        <button id="btn-tb-grab-tip" type="button" class="brutal-btn" style="font-size: 8px; padding: 5px 6px;">GRAB TIP</button>
+                        <button id="btn-tb-clear-slot" type="button" class="brutal-btn" style="font-size: 8px; padding: 5px 6px;">CLEAR</button>
+                        <input id="tb-upload-asset-file" type="file" accept="image/*,.gif" style="display: none;">
+                    </div>
+
+                    <div id="tb-gif-controls-box" class="tb-gif-box hidden">
+                        <div class="tb-gif-row">
+                            <label class="tb-inline-ctrl" style="flex:1;">FPS <input id="rng-tb-gif-fps" type="range" min="1" max="30" value="12" style="flex:1;"> <span id="lbl-tb-gif-fps">12 FPS</span></label>
+                            <select id="sel-tb-gif-mode" class="tb-inline-sel">
+                                <option value="loop">LOOP</option>
+                                <option value="pingpong">PING-PONG</option>
+                                <option value="manual">MANUAL</option>
+                            </select>
+                        </div>
+                        <div id="tb-gif-frames-strip" class="tb-gif-strip"></div>
+                    </div>
+                </div>
+
+                <div class="tb-inspector-card">
+                    <div class="tb-card-title">PROCEDURAL NOISE / PATTERN TIP</div>
+                    <div class="tb-noise-grid">
+                        <label>TYPE
+                            <select id="sel-tb-noise-kind" class="tb-inline-sel">
+                                <option value="fbm">FBM CLOUDS</option>
+                                <option value="grain">FINE GRAIN</option>
+                                <option value="cells">WORLEY CELLS</option>
+                                <option value="halftone">HALFTONE DOTS</option>
+                                <option value="hatch">CROSS HATCH</option>
+                                <option value="ripple">INK RIPPLES</option>
+                            </select>
+                        </label>
+                        <label>SCALE <input id="rng-tb-noise-scale" type="range" min="1" max="20" step="0.5" value="4.5"></label>
+                        <label>CONTRAST <input id="rng-tb-noise-contrast" type="range" min="0.4" max="3.8" step="0.1" value="1.4"></label>
+                        <label>SEED <input id="num-tb-noise-seed" type="number" class="tb-inline-num" value="1337" style="width: 100%;"></label>
+                    </div>
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px; font-size: 8px; font-weight: 900;">
+                        <label style="display:flex; align-items:center; gap:3px; cursor:pointer;"><input id="chk-tb-noise-invert" type="checkbox"> INVERT</label>
+                        <label style="display:flex; align-items:center; gap:3px; cursor:pointer;"><input id="chk-tb-noise-radial" type="checkbox" checked> CIRCLE MASK</label>
+                    </div>
+                    <div style="display: flex; gap: 4px; margin-top: 6px;">
+                        <button id="btn-tb-gen-noise" type="button" class="brutal-btn" style="flex:1; font-size: 8px; padding: 5px; background: #facc15; color: #000; font-weight: 950;">GENERATE TIP</button>
+                        <button id="btn-tb-gen-rand" type="button" class="brutal-btn" style="font-size: 8px; padding: 5px 8px;">RAND SEED</button>
+                    </div>
+                </div>
+
+                <div style="flex: 1; min-height: 4px;"></div>
+                <div class="lb-footer-actions">
+                    <button id="btn-tb-apply" type="button" class="brutal-btn full-width" style="background: black; color: white; padding: 9px; font-weight: 900; letter-spacing: 0.5px; font-size: 10px;">APPLY &amp; CLOSE</button>
+                    <button id="btn-tb-close" type="button" class="brutal-btn full-width" style="background: white; color: black; padding: 7px; font-size: 9px;">CLOSE</button>
+                </div>
+            </div>
+        </div>
     </div>
+
+    <!-- CAMERA PERSPECTIVE & OPTICAL SCENE EDITOR MODAL -->
+    <div id="modal-camera-editor" class="ui-panel hidden" style="width: 90vw; max-width: 980px; height: 88vh; max-height: 700px; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 10008; box-shadow: 12px 12px 0 0 #000; overflow: hidden; display: flex; flex-direction: column;">
+        <div id="handle-camera-editor" class="panel-handle" style="display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: black; color: white;">
+            <span class="panel-title" style="font-weight: 950; letter-spacing: 1px; font-size: 11px;">CAMERA PERSPECTIVE · SCENE EDITOR</span>
+            <div style="display: flex; align-items: center; gap: 6px;">
+                <button id="btn-cam-modal-toggle" type="button" class="mini-btn" style="background: #fff; color: #000; border: 1px solid #fff; font-weight: 950; font-size: 9px; padding: 2px 8px; cursor: pointer;">OVERLAY: OFF</button>
+                <button id="btn-close-camera-editor" type="button" class="mini-btn" style="background: white; color: black; border: 1px solid black; font-weight: 950; font-size: 10px; padding: 2px 6px; cursor: pointer;">X</button>
+            </div>
+        </div>
+        <div class="panel-content cam-modal-shell">
+            <!-- Left half: Interactive Scene Stage & Optical Expectations Diagnostics -->
+            <div class="cam-stage-col">
+                <div class="cam-stage-header">
+                    <span class="cam-stage-title">DRAG: AIM · SHIFT+DRAG: ROLL · SPACE+DRAG: HORIZON · WHEEL: FOCAL</span>
+                    <button id="btn-cam-reset-angles" type="button" class="mini-btn cam-mini-dark">RESET ANGLES</button>
+                </div>
+                <div class="cam-preview-wrap">
+                    <canvas id="cam-editor-preview" width="520" height="330"></canvas>
+                </div>
+
+                <!-- Infinite Canvas Anchor (strictly hidden on Static Canvases) -->
+                <div id="cam-infinite-anchor-box" class="cam-info-card cam-anchor-box hidden">
+                    <div class="cam-info-head">
+                        <span>INFINITE CANVAS CAMERA ORIGIN</span>
+                        <div style="display: flex; gap: 4px;">
+                            <button id="btn-cam-use-current-view" type="button" class="mini-btn cam-mini-accent">USE CURRENT VIEW</button>
+                            <button id="btn-cam-reset-anchor" type="button" class="mini-btn">0,0</button>
+                        </div>
+                    </div>
+                    <div class="cam-anchor-grid">
+                        <label>
+                            <span>CENTER X</span>
+                            <input type="number" id="cam-anchor-x" step="10" value="0">
+                        </label>
+                        <label>
+                            <span>CENTER Y</span>
+                            <input type="number" id="cam-anchor-y" step="10" value="0">
+                        </label>
+                        <label>
+                            <span>FRAME SCALE (PX)</span>
+                            <input type="number" id="cam-infinite-scale" min="300" max="8000" step="50" value="1100">
+                        </label>
+                    </div>
+                </div>
+
+                <div id="cam-static-anchor-note" class="cam-static-note">
+                    STATIC CANVAS: PROJECTION ORIGIN LOCKED TO CANVAS CENTER
+                </div>
+
+                <!-- Educational Diagnostics: Blur Zone (DOF) + Light Intake (EV) + Perspective Character -->
+                <div class="cam-diagnostics-grid">
+                    <div class="cam-info-card">
+                        <div class="cam-info-head">
+                            <span>DEPTH OF FIELD &amp; BLUR ZONE</span>
+                            <span id="cam-diag-dof-badge" class="cam-diag-badge">f/5.6 · 4.0M</span>
+                        </div>
+                        <div id="cam-diag-dof-text" class="cam-info-body">Loading optical solver...</div>
+                    </div>
+                    <div class="cam-info-card">
+                        <div class="cam-info-head">
+                            <span>EXPOSURE &amp; SENSOR LIGHT</span>
+                            <span id="cam-diag-ev-badge" class="cam-diag-badge">EV 12.1</span>
+                        </div>
+                        <div class="cam-ev-meter-track">
+                            <div id="cam-diag-ev-fill" class="cam-ev-meter-fill"></div>
+                        </div>
+                        <div id="cam-diag-light-text" class="cam-info-body">Standard daylight exposure balance.</div>
+                    </div>
+                    <div class="cam-info-card cam-info-card-wide">
+                        <div class="cam-info-head">
+                            <span>WHAT TO EXPECT FROM THIS VIEW &amp; LENS</span>
+                            <span id="cam-diag-fov-badge" class="cam-diag-badge">FOV 54° · 2-PT</span>
+                        </div>
+                        <div id="cam-diag-expect-text" class="cam-info-body">Natural human eye framing.</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right half: Presets, Camera Orientation, Guides, & Lens Optics -->
+            <div class="cam-controls-col">
+                <div class="cam-section-label">CAMERA / PERSPECTIVE PRESETS</div>
+                <div id="cam-preset-grid" class="cam-preset-grid"></div>
+
+                <div class="cam-section-label">LENS &amp; PERSPECTIVE GEOMETRY</div>
+                <div class="cam-sliders-stack">
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head">
+                            <span>FOCAL LENGTH</span>
+                            <span id="cam-val-focal">35mm</span>
+                        </div>
+                        <input type="range" id="cam-sl-focal" min="8" max="200" step="1" value="35" class="brutal-range">
+                    </div>
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head">
+                            <span>FISHEYE CURVATURE</span>
+                            <span id="cam-val-curvature">0%</span>
+                        </div>
+                        <input type="range" id="cam-sl-curvature" min="0" max="100" step="1" value="0" class="brutal-range">
+                    </div>
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head">
+                            <span>PAN / YAW ANGLE</span>
+                            <span id="cam-val-yaw">32°</span>
+                        </div>
+                        <input type="range" id="cam-sl-yaw" min="-180" max="180" step="1" value="32" class="brutal-range">
+                    </div>
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head">
+                            <span>TILT / PITCH (LOOK UP / DOWN)</span>
+                            <span id="cam-val-pitch">0°</span>
+                        </div>
+                        <input type="range" id="cam-sl-pitch" min="-85" max="85" step="1" value="0" class="brutal-range">
+                    </div>
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head">
+                            <span>HORIZON LINE UP / DOWN</span>
+                            <span id="cam-val-horizon-offset">0%</span>
+                        </div>
+                        <input type="range" id="cam-sl-horizon-offset" min="-160" max="160" step="1" value="0" class="brutal-range">
+                    </div>
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head">
+                            <span>HORIZON ROLL (DUTCH ANGLE)</span>
+                            <span id="cam-val-roll">0°</span>
+                        </div>
+                        <input type="range" id="cam-sl-roll" min="-45" max="45" step="1" value="0" class="brutal-range">
+                    </div>
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head">
+                            <span>EYE / CAMERA HEIGHT</span>
+                            <span id="cam-val-height">1.65m</span>
+                        </div>
+                        <input type="range" id="cam-sl-height" min="0.4" max="60.0" step="0.05" value="1.65" class="brutal-range">
+                    </div>
+                </div>
+
+                <div class="cam-section-label">GUIDELINE DISPLAY &amp; COLOR</div>
+                <div class="cam-toggles-grid">
+                    <label class="cam-check-pill"><input type="checkbox" id="cam-chk-horizon" checked><span>HORIZON LINE</span></label>
+                    <label class="cam-check-pill"><input type="checkbox" id="cam-chk-rays" checked><span>VP RAYS</span></label>
+                    <label class="cam-check-pill"><input type="checkbox" id="cam-chk-verticals" checked><span>VERTICALS (3-PT)</span></label>
+                    <label class="cam-check-pill"><input type="checkbox" id="cam-chk-grid" checked><span>GROUND GRID</span></label>
+                    <label class="cam-check-pill"><input type="checkbox" id="cam-chk-frame" checked><span>LENS FRAME</span></label>
+                    <label class="cam-check-pill"><input type="checkbox" id="cam-chk-thirds"><span>THIRDS GRID</span></label>
+                    <label class="cam-check-pill"><input type="checkbox" id="cam-chk-vps" checked><span>VP MARKERS</span></label>
+                </div>
+                <div id="cam-infinite-thirds-row" class="cam-infinite-thirds-row hidden">
+                    <span class="cam-thirds-orient-label">INFINITE THIRDS</span>
+                    <div class="cam-thirds-orient-btns">
+                        <button type="button" id="btn-cam-thirds-horiz" class="cam-thirds-orient-btn active">HORIZONTAL</button>
+                        <button type="button" id="btn-cam-thirds-vert" class="cam-thirds-orient-btn">VERTICAL</button>
+                    </div>
+                </div>
+
+                <div class="cam-appearance-row">
+                    <button id="btn-cam-invert-mode" type="button" class="brutal-btn active-tool" style="flex: 1; font-size: 9px; padding: 5px 6px;">INVERT (AUTO)</button>
+                    <div class="cam-color-pick-wrap" title="Custom guideline color (switches off Invert)">
+                        <input type="color" id="cam-custom-color" value="#2563eb">
+                        <span>CUSTOM</span>
+                    </div>
+                    <select id="cam-ray-density" class="cam-select" title="Guideline ray density">
+                        <option value="low">DENSITY: LOW</option>
+                        <option value="med" selected>DENSITY: MED</option>
+                        <option value="high">DENSITY: HIGH</option>
+                    </select>
+                </div>
+
+                <div class="cam-sliders-split">
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head"><span>OPACITY</span><span id="cam-val-opacity">72%</span></div>
+                        <input type="range" id="cam-sl-opacity" min="10" max="100" step="1" value="72" class="brutal-range">
+                    </div>
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head"><span>THICKNESS</span><span id="cam-val-width">1.2px</span></div>
+                        <input type="range" id="cam-sl-width" min="0.8" max="4.0" step="0.1" value="1.25" class="brutal-range">
+                    </div>
+                </div>
+
+                <div class="cam-section-label">OPTICAL FOCUS &amp; EXPOSURE INFO</div>
+                <div class="cam-optics-grid">
+                    <label>
+                        <span>SENSOR</span>
+                        <select id="cam-sensor-select" class="cam-select">
+                            <option value="full_frame">FULL FRAME 35MM</option>
+                            <option value="apsc">APS-C CROP</option>
+                            <option value="medium_format">MEDIUM FORMAT</option>
+                        </select>
+                    </label>
+                    <label>
+                        <span>SHUTTER</span>
+                        <select id="cam-shutter-select" class="cam-select"></select>
+                    </label>
+                    <label>
+                        <span>ISO</span>
+                        <select id="cam-iso-select" class="cam-select">
+                            <option value="100">ISO 100</option>
+                            <option value="200">ISO 200</option>
+                            <option value="400">ISO 400</option>
+                            <option value="800">ISO 800</option>
+                            <option value="1600">ISO 1600</option>
+                            <option value="3200">ISO 3200</option>
+                            <option value="6400">ISO 6400</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="cam-sliders-split" style="margin-bottom: 8px;">
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head"><span>APERTURE</span><span id="cam-val-aperture">f/5.6</span></div>
+                        <input type="range" id="cam-sl-aperture" min="1.4" max="22" step="0.2" value="5.6" class="brutal-range">
+                    </div>
+                    <div class="cam-slider-row">
+                        <div class="cam-slider-head"><span>FOCUS DIST</span><span id="cam-val-focus">4.0m</span></div>
+                        <input type="range" id="cam-sl-focus" min="0.3" max="30" step="0.1" value="4.0" class="brutal-range">
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="capture-reticle"></div>
 
     <!-- FLUID & OIL PAINTING PANEL -->
     <div id="panel-fluid" class="ui-panel hidden" style="width: 216px; left: 20px; top: 120px; z-index: 10002;">
@@ -3067,7 +3610,7 @@
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
             <label for="chk-air-use-heightmap" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Collide watercolor with geometric heightmap (fibers &amp; pores stay always on)">HEIGHTMAP</label>
             <div style="display: flex; align-items: center; gap: 4px;">
-              <button id="btn-air-height-source" class="brutal-btn" style="font-size: 7px; height: 17px; padding: 0 5px;" title="Toggle heightmap source: Surface texture vs Active layer paint">SURFACE</button>
+              <button id="btn-air-height-source" class="brutal-btn" style="font-size: 7px; height: 17px; padding: 0 5px;" title="Cycle heightmap source: Surface texture, Active layer paint, or Composite (both)">SURFACE</button>
               <input type="checkbox" id="chk-air-use-heightmap" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
             </div>
           </div>
@@ -3241,7 +3784,7 @@
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 5px 6px; background: white;">
           <label for="chk-sumi-use-heightmap" style="font-size: 8px; font-weight: bold; cursor: pointer; user-select: none;" title="Collide ink or dry media with geometric heightmap">HEIGHTMAP</label>
           <div style="display: flex; align-items: center; gap: 4px;">
-            <button id="btn-sumi-height-source" class="brutal-btn" style="font-size: 7px; height: 17px; padding: 0 5px;" title="Toggle heightmap source: Surface texture vs Active layer paint">SURFACE</button>
+            <button id="btn-sumi-height-source" class="brutal-btn" style="font-size: 7px; height: 17px; padding: 0 5px;" title="Cycle heightmap source: Surface texture, Active layer paint, or Composite (both)">SURFACE</button>
             <input type="checkbox" id="chk-sumi-use-heightmap" style="width: 14px; height: 14px; cursor: pointer; accent-color: black;">
           </div>
         </div>

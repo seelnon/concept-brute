@@ -618,6 +618,152 @@ function createPreviewPresenter(previewCanvas, overlayCanvas, scratchChunk, real
 }
 
 /**
+ * Attaches interactive pointer sketching + live crosshair cursor to the prewarm preview stage.
+ */
+function attachStageUserSketch({
+  previewCanvas,
+  scratchChunk,
+  realEngine,
+  presenter,
+  visualMode,
+  initialUserCursor = null
+}) {
+  const userCursor = {
+    x: initialUserCursor?.x ?? VIEW_W * 0.5,
+    y: initialUserCursor?.y ?? VIEW_H * 0.5,
+    inside: !!initialUserCursor?.inside,
+    down: !!initialUserCursor?.down,
+    lastX: initialUserCursor?.lastX ?? VIEW_W * 0.5,
+    lastY: initialUserCursor?.lastY ?? VIEW_H * 0.5,
+    hueShift: initialUserCursor?.hueShift ?? 0
+  };
+  let lastOverlayState = {};
+  let canInteractivePaint = visualMode;
+
+  const toStageCoords = (ev) => {
+    const rect = previewCanvas.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+    return {
+      x: Math.max(0, Math.min(VIEW_W, ((ev.clientX - rect.left) / rect.width) * VIEW_W)),
+      y: Math.max(0, Math.min(VIEW_H, ((ev.clientY - rect.top) / rect.height) * VIEW_H))
+    };
+  };
+
+  const paintUserSegment = (x0, y0, x1, y1) => {
+    if (!canInteractivePaint || !scratchChunk?.ctxs?.[1]) return;
+    userCursor.hueShift = (userCursor.hueShift + 9) % 360;
+    const strokeCol = `hsl(${userCursor.hueShift}, 82%, 45%)`;
+
+    const drawSeg = (targetCtx) => {
+      if (!targetCtx) return;
+      targetCtx.save();
+      targetCtx.lineCap = 'round';
+      targetCtx.lineJoin = 'round';
+      targetCtx.lineWidth = 7;
+      targetCtx.strokeStyle = strokeCol;
+      targetCtx.beginPath();
+      targetCtx.moveTo(x0, y0);
+      targetCtx.lineTo(x1, y1);
+      targetCtx.stroke();
+      targetCtx.restore();
+    };
+
+    const ctx = scratchChunk.ctxs[1];
+    drawSeg(ctx);
+    scratchChunk.isEmpty[1] = false;
+
+    // Paint directly onto previewCtx for zero-latency visual response without gl.readPixels stalls
+    drawSeg(presenter?.previewCtx);
+
+    // Sync modified subrect to GPU texture if active so GPU tools interact with user doodles
+    if (scratchChunk.gpuTextures?.[1] && realEngine.gpuRenderer?.supported) {
+      const rx0 = Math.max(0, Math.floor(Math.min(x0, x1) - 6));
+      const ry0 = Math.max(0, Math.floor(Math.min(y0, y1) - 6));
+      const rx1 = Math.min(VIEW_W, Math.ceil(Math.max(x0, x1) + 6));
+      const ry1 = Math.min(VIEW_H, Math.ceil(Math.max(y0, y1) + 6));
+      const rw = rx1 - rx0;
+      const rh = ry1 - ry0;
+      if (rw > 0 && rh > 0) {
+        const subImg = ctx.getImageData(rx0, ry0, rw, rh);
+        const gl = realEngine.gpuRenderer.gl;
+        if (gl && !gl.isContextLost()) gl.activeTexture(gl.TEXTURE0);
+        realEngine.gpuRenderer.updateChunkTextureSubRegion(scratchChunk, 1, rx0, ry0, rw, rh, subImg);
+      }
+    } else if (scratchChunk.gpuDirty) {
+      scratchChunk.gpuDirty[1] = true;
+    }
+  };
+
+  const onPointerDown = (e) => {
+    if (!canInteractivePaint) return;
+    const p = toStageCoords(e);
+    userCursor.inside = true;
+    userCursor.down = true;
+    userCursor.x = p.x;
+    userCursor.y = p.y;
+    userCursor.lastX = p.x;
+    userCursor.lastY = p.y;
+    try { previewCanvas.setPointerCapture?.(e.pointerId); } catch (_) {}
+    paintUserSegment(p.x, p.y, p.x + 0.5, p.y + 0.5);
+    presenter?.renderOverlay({ ...lastOverlayState, userCursor });
+  };
+
+  const onPointerMove = (e) => {
+    if (!visualMode) return;
+    const p = toStageCoords(e);
+    userCursor.inside = true;
+    userCursor.x = p.x;
+    userCursor.y = p.y;
+    if (userCursor.down && canInteractivePaint) {
+      paintUserSegment(userCursor.lastX, userCursor.lastY, p.x, p.y);
+      userCursor.lastX = p.x;
+      userCursor.lastY = p.y;
+    }
+    presenter?.renderOverlay({ ...lastOverlayState, userCursor });
+  };
+
+  const onPointerUp = () => {
+    userCursor.down = false;
+  };
+
+  const onPointerLeave = () => {
+    userCursor.inside = false;
+    userCursor.down = false;
+    presenter?.renderOverlay({ ...lastOverlayState, userCursor });
+  };
+
+  if (visualMode && previewCanvas) {
+    previewCanvas.addEventListener('pointerdown', onPointerDown);
+    previewCanvas.addEventListener('pointermove', onPointerMove);
+    previewCanvas.addEventListener('pointerup', onPointerUp);
+    previewCanvas.addEventListener('pointercancel', onPointerUp);
+    previewCanvas.addEventListener('pointerleave', onPointerLeave);
+    if (userCursor.inside) {
+      presenter?.renderOverlay({ ...lastOverlayState, userCursor });
+    }
+  }
+
+  return {
+    updateOverlay(state) {
+      lastOverlayState = state;
+      presenter?.renderOverlay({ ...state, userCursor });
+    },
+    setInteractivePaint(enabled) {
+      canInteractivePaint = !!(visualMode && enabled);
+    },
+    destroy() {
+      if (visualMode && previewCanvas) {
+        previewCanvas.removeEventListener('pointerdown', onPointerDown);
+        previewCanvas.removeEventListener('pointermove', onPointerMove);
+        previewCanvas.removeEventListener('pointerup', onPointerUp);
+        previewCanvas.removeEventListener('pointercancel', onPointerUp);
+        previewCanvas.removeEventListener('pointerleave', onPointerLeave);
+      }
+    }
+  };
+}
+
+/**
  * Generates vertical snake 'S' points from y0..y1 around centerX.
  */
 function generateVerticalSnakePoints(count, {
@@ -816,125 +962,15 @@ export async function runPhantomToolsPrewarm(app, {
   const lassoMaskCtx = lassoMaskCanvas.getContext('2d', { willReadFrequently: true });
 
   // Interactive user doodle support on the loading preview canvas
-  const userCursor = {
-    x: initialUserCursor?.x ?? VIEW_W * 0.5,
-    y: initialUserCursor?.y ?? VIEW_H * 0.5,
-    inside: !!initialUserCursor?.inside,
-    down: !!initialUserCursor?.down,
-    lastX: initialUserCursor?.lastX ?? VIEW_W * 0.5,
-    lastY: initialUserCursor?.lastY ?? VIEW_H * 0.5,
-    hueShift: initialUserCursor?.hueShift ?? 0
-  };
-  let lastOverlayState = {};
-  let canInteractivePaint = visualMode;
-
-  const toStageCoords = (ev) => {
-    const rect = previewCanvas.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-    return {
-      x: Math.max(0, Math.min(VIEW_W, ((ev.clientX - rect.left) / rect.width) * VIEW_W)),
-      y: Math.max(0, Math.min(VIEW_H, ((ev.clientY - rect.top) / rect.height) * VIEW_H))
-    };
-  };
-
-  const paintUserSegment = (x0, y0, x1, y1) => {
-    if (!canInteractivePaint || !scratchChunk?.ctxs?.[1]) return;
-    userCursor.hueShift = (userCursor.hueShift + 9) % 360;
-    const strokeCol = `hsl(${userCursor.hueShift}, 82%, 45%)`;
-
-    const drawSeg = (targetCtx) => {
-      if (!targetCtx) return;
-      targetCtx.save();
-      targetCtx.lineCap = 'round';
-      targetCtx.lineJoin = 'round';
-      targetCtx.lineWidth = 7;
-      targetCtx.strokeStyle = strokeCol;
-      targetCtx.beginPath();
-      targetCtx.moveTo(x0, y0);
-      targetCtx.lineTo(x1, y1);
-      targetCtx.stroke();
-      targetCtx.restore();
-    };
-
-    const ctx = scratchChunk.ctxs[1];
-    drawSeg(ctx);
-    scratchChunk.isEmpty[1] = false;
-
-    // Paint directly onto previewCtx for zero-latency visual response without gl.readPixels stalls
-    drawSeg(presenter?.previewCtx);
-
-    // Sync modified subrect to GPU texture if active so GPU tools interact with user doodles
-    if (scratchChunk.gpuTextures?.[1] && realEngine.gpuRenderer?.supported) {
-      const rx0 = Math.max(0, Math.floor(Math.min(x0, x1) - 6));
-      const ry0 = Math.max(0, Math.floor(Math.min(y0, y1) - 6));
-      const rx1 = Math.min(VIEW_W, Math.ceil(Math.max(x0, x1) + 6));
-      const ry1 = Math.min(VIEW_H, Math.ceil(Math.max(y0, y1) + 6));
-      const rw = rx1 - rx0;
-      const rh = ry1 - ry0;
-      if (rw > 0 && rh > 0) {
-        const subImg = ctx.getImageData(rx0, ry0, rw, rh);
-        const gl = realEngine.gpuRenderer.gl;
-        if (gl && !gl.isContextLost()) gl.activeTexture(gl.TEXTURE0);
-        realEngine.gpuRenderer.updateChunkTextureSubRegion(scratchChunk, 1, rx0, ry0, rw, rh, subImg);
-      }
-    } else if (scratchChunk.gpuDirty) {
-      scratchChunk.gpuDirty[1] = true;
-    }
-  };
-
-  const onPointerDown = (e) => {
-    if (!canInteractivePaint) return;
-    const p = toStageCoords(e);
-    userCursor.inside = true;
-    userCursor.down = true;
-    userCursor.x = p.x;
-    userCursor.y = p.y;
-    userCursor.lastX = p.x;
-    userCursor.lastY = p.y;
-    try { previewCanvas.setPointerCapture?.(e.pointerId); } catch (_) {}
-    paintUserSegment(p.x, p.y, p.x + 0.5, p.y + 0.5);
-    presenter?.renderOverlay({ ...lastOverlayState, userCursor });
-  };
-
-  const onPointerMove = (e) => {
-    if (!visualMode) return;
-    const p = toStageCoords(e);
-    userCursor.inside = true;
-    userCursor.x = p.x;
-    userCursor.y = p.y;
-    if (userCursor.down && canInteractivePaint) {
-      paintUserSegment(userCursor.lastX, userCursor.lastY, p.x, p.y);
-      userCursor.lastX = p.x;
-      userCursor.lastY = p.y;
-    }
-    presenter?.renderOverlay({ ...lastOverlayState, userCursor });
-  };
-
-  const onPointerUp = () => {
-    userCursor.down = false;
-  };
-
-  const onPointerLeave = () => {
-    userCursor.inside = false;
-    userCursor.down = false;
-    presenter?.renderOverlay({ ...lastOverlayState, userCursor });
-  };
-
-  if (visualMode) {
-    previewCanvas.addEventListener('pointerdown', onPointerDown);
-    previewCanvas.addEventListener('pointermove', onPointerMove);
-    previewCanvas.addEventListener('pointerup', onPointerUp);
-    previewCanvas.addEventListener('pointercancel', onPointerUp);
-    previewCanvas.addEventListener('pointerleave', onPointerLeave);
-    if (userCursor.inside) {
-      presenter?.renderOverlay({ ...lastOverlayState, userCursor });
-    }
-  }
-
-  const updateOverlay = (state) => {
-    lastOverlayState = state;
-    presenter?.renderOverlay({ ...state, userCursor });
-  };
+  const stageSketch = attachStageUserSketch({
+    previewCanvas,
+    scratchChunk,
+    realEngine,
+    presenter,
+    visualMode,
+    initialUserCursor
+  });
+  const updateOverlay = stageSketch.updateOverlay;
 
   const progress = (stepIdx, total, toolLabel, detailText, pctStep = stepIdx) => {
     if (typeof onProgress === 'function') {
@@ -1844,7 +1880,7 @@ export async function runPhantomToolsPrewarm(app, {
     // ------------------------------------------------------------------
     // SYNCHRONIZED DELETE
     // ------------------------------------------------------------------
-    canInteractivePaint = false;
+    stageSketch.setInteractivePaint(false);
     logicalStep = TOTAL_STEPS;
     const delLabel = isFastMode ? 'TOOLS 1-6 READY // CLEARING MASK' : 'ALL TOOLS PREWARMED // CLEARING MASK';
     progress(logicalStep, TOTAL_STEPS, 'DELETE', delLabel, TOTAL_STEPS - 0.25);
@@ -1896,13 +1932,7 @@ export async function runPhantomToolsPrewarm(app, {
     console.warn('Phantom tools prewarm aborted:', err);
     return false;
   } finally {
-    if (visualMode) {
-      previewCanvas.removeEventListener('pointerdown', onPointerDown);
-      previewCanvas.removeEventListener('pointermove', onPointerMove);
-      previewCanvas.removeEventListener('pointerup', onPointerUp);
-      previewCanvas.removeEventListener('pointercancel', onPointerUp);
-      previewCanvas.removeEventListener('pointerleave', onPointerLeave);
-    }
+    stageSketch.destroy();
     presenter?.destroy();
 
     Object.assign(fluidSettings, snapFluid);
@@ -1984,6 +2014,14 @@ export async function runSingleToolPrewarm(app, tool, {
     presenter?.previewCtx?.clearRect(0, 0, VIEW_W, VIEW_H);
     presenter?.overlayCtx?.clearRect(0, 0, VIEW_W, VIEW_H);
   }
+  const stageSketch = attachStageUserSketch({
+    previewCanvas,
+    scratchChunk,
+    realEngine,
+    presenter,
+    visualMode
+  });
+  const updateOverlay = stageSketch.updateOverlay;
 
   const totalSteps = (tool === TOOLS.FLUID) ? 4 : 3;
   const emit = (step, label, detail, pctFrac) => {
@@ -2075,7 +2113,7 @@ export async function runSingleToolPrewarm(app, tool, {
         paintFluidOnChunks(scratchEngine, seg.from, seg.to, seg.to.size, 1.0, '#ea580c', 0.95, performance.now(), seg.to.vFactor);
       }, (seg, idx) => {
         presenter?.present('gpu');
-        presenter?.renderOverlay({
+        updateOverlay({
           cursor: {
             x: (seg.from.x + seg.to.x) * 0.5,
             y: (seg.from.y + seg.to.y) * 0.5,
@@ -2144,7 +2182,7 @@ export async function runSingleToolPrewarm(app, tool, {
         const prevPt = scratchEngine.strokePoints[j - 1];
         const pt = scratchEngine.strokePoints[j];
         presenter?.present('gpu');
-        presenter?.renderOverlay({
+        updateOverlay({
           cursor: {
             x: (prevPt.x + pt.x) * 0.5,
             y: (prevPt.y + pt.y) * 0.5,
@@ -2199,7 +2237,7 @@ export async function runSingleToolPrewarm(app, tool, {
         sumiSolverSingle?.syncTilesToCanvas2D?.(scratchEngine, undefined, null, false);
         presenter?.present('auto');
         const prevRaw = snake[idx] || pt;
-        presenter?.renderOverlay({
+        updateOverlay({
           cursor: {
             x: (prevRaw.x + pt.x) * 0.5,
             y: (prevRaw.y + pt.y) * 0.5,
@@ -2245,7 +2283,7 @@ export async function runSingleToolPrewarm(app, tool, {
       }, (pt, idx) => {
         presenter?.present('gpu');
         const prevRaw = snake[idx] || pt;
-        presenter?.renderOverlay({
+        updateOverlay({
           cursor: {
             x: (prevRaw.x + pt.x) * 0.5,
             y: (prevRaw.y + pt.y) * 0.5,
@@ -2256,6 +2294,7 @@ export async function runSingleToolPrewarm(app, tool, {
         emit(2, 'DRY MEDIA', 'STEP 2/3: WARMING DRY PIGMENT STROKE...', 1.8 + ((idx + 1) / tail.length) * 0.9);
       });
       endDryBrushStroke(scratchEngine);
+      presenter?.present('gpu');
       if (!okD) return false;
 
       emit(3, 'DRY MEDIA', 'DRY MEDIA SOLVER READY', 3.0);
@@ -2268,6 +2307,7 @@ export async function runSingleToolPrewarm(app, tool, {
     console.warn('Single-tool prewarm aborted:', err);
     return false;
   } finally {
+    stageSketch.destroy();
     presenter?.destroy();
     Object.assign(fluidSettings, snapFluid);
     Object.assign(oilSettings, snapOil);

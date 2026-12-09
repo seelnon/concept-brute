@@ -1,5 +1,6 @@
 import { LAYERS_COUNT, SECTOR_SIZE, TOOLS } from './constants.js';
 import { isCanvasEmpty, isMobileDevice } from './colorUtils.js';
+import { SURFACE_PRESETS } from './engine/canvasSurfaceGpu.js';
 
 function yieldSaveSlice(shouldAbort = null) {
   return new Promise((resolve) => {
@@ -365,6 +366,7 @@ export async function saveProjectsMetadata(app, projects = null) {
 
 export async function initProjectSystem(app) {
     if (!app._projectThumbsCache) app._projectThumbsCache = new Map();
+    if (!app._projectWeightsCache) app._projectWeightsCache = new Map();
 
     let [list, thumbsMap, currentId] = await Promise.all([
         app.storage.loadUiState('projects_list'),
@@ -385,7 +387,7 @@ export async function initProjectSystem(app) {
             list = legacyList;
             await saveProjectsMetadata(app, list);
         } else {
-            list = [{ id: 'default', name: 'ORIGINAL', settings: { chunkSize: 1024, quality: 0.92 } }];
+            list = [{ id: 'default', name: 'ORIGINAL', createdAt: Date.now(), saveCount: 0, settings: { chunkSize: 1024, quality: 0.92 } }];
             await app.storage.saveUiState('projects_list', list, true);
         }
     } else {
@@ -454,6 +456,15 @@ export async function initProjectSystem(app) {
                         }
                     }
                     await renderProjectList(app);
+                    const detailsModal = document.getElementById('modal-project-details');
+                    const openPid = detailsModal?.dataset?.projId;
+                    if (detailsModal && !detailsModal.classList.contains('hidden') && openPid) {
+                        if (app.projects.some(p => p.id === openPid)) {
+                            openProjectDetails(app, openPid);
+                        } else {
+                            closeProjectDetails();
+                        }
+                    }
                 }
             };
         } catch (e) {}
@@ -630,9 +641,592 @@ export function setProjectSlotVisual(app, id, state) {
     }
 }
 
+function _formatBytesShort(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '0 B';
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(n >= 100 * 1024 ? 0 : 1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function _formatTimestamp(ts) {
+    const num = Number(ts);
+    if (!Number.isFinite(num) || num <= 0) return 'NOT RECORDED';
+    const d = new Date(num);
+    const pad = (v) => String(v).padStart(2, '0');
+    const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const diffMs = Math.max(0, Date.now() - num);
+    const diffSec = Math.floor(diffMs / 1000);
+    let rel = 'JUST NOW';
+    if (diffSec >= 86400) rel = `${Math.floor(diffSec / 86400)}D AGO`;
+    else if (diffSec >= 3600) rel = `${Math.floor(diffSec / 3600)}H AGO`;
+    else if (diffSec >= 60) rel = `${Math.floor(diffSec / 60)}M AGO`;
+    return `${dateStr} (${rel})`;
+}
+
+function _escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function _broadcastProjectsUpdated(app) {
+    if (!app?._projectChannel) return;
+    try {
+        app._projectChannel.postMessage({
+            type: 'PROJECTS_UPDATED',
+            projects: app.projects,
+            currentProjectId: app.currentProjectId
+        });
+    } catch (_) {}
+}
+
+function _updateTotalWeightBadge(app) {
+    const totalEl = document.getElementById('projects-total-weight');
+    if (!totalEl || !app?.projects) return;
+    const cache = app._projectWeightsCache || new Map();
+    let totalBytes = 0;
+    let knownCount = 0;
+    for (let i = 0; i < app.projects.length; i++) {
+        const pid = app.projects[i].id;
+        if (cache.has(pid)) {
+            totalBytes += cache.get(pid) || 0;
+            knownCount++;
+        }
+    }
+    const suffix = knownCount < app.projects.length ? '+' : '';
+    totalEl.innerText = `${_formatBytesShort(totalBytes)}${suffix} · ${app.projects.length}`;
+}
+
+export async function refreshProjectWeights(app, options = {}) {
+    if (!app?.storage || !Array.isArray(app.projects)) return;
+    if (!app._projectWeightsCache) app._projectWeightsCache = new Map();
+
+    const forceAll = !!options.forceAll;
+    const targetIds = options.targetIds ? new Set(options.targetIds) : null;
+    const token = (app._weightsScanToken = (app._weightsScanToken || 0) + 1);
+
+    const queue = app.projects
+        .map(p => p.id)
+        .filter(pid => {
+            if (targetIds && !targetIds.has(pid)) return false;
+            if (forceAll) return true;
+            return !app._projectWeightsCache.has(pid);
+        });
+
+    _updateTotalWeightBadge(app);
+    if (queue.length === 0) return;
+
+    const batchSize = 3;
+    for (let i = 0; i < queue.length; i += batchSize) {
+        if (app._weightsScanToken !== token) return;
+        const slice = queue.slice(i, i + batchSize);
+        await Promise.all(slice.map(async (pid) => {
+            try {
+                const bytes = await app.storage.getProjectSizeBytes(pid);
+                if (app._weightsScanToken !== token) return;
+                app._projectWeightsCache.set(pid, bytes);
+                const weightEl = document.querySelector(`.project-item[data-proj-id="${pid}"] .project-weight-tag`);
+                if (weightEl) {
+                    weightEl.innerText = _formatBytesShort(bytes);
+                }
+            } catch (_) {}
+        }));
+        _updateTotalWeightBadge(app);
+    }
+}
+
+let _ctxMenuCleanup = null;
+let _ctxConfirmTimer = null;
+
+export function closeProjectContextMenu() {
+    const menu = document.getElementById('project-context-menu');
+    if (menu) menu.classList.add('hidden');
+    if (_ctxConfirmTimer) {
+        clearTimeout(_ctxConfirmTimer);
+        _ctxConfirmTimer = null;
+    }
+    if (_ctxMenuCleanup) {
+        _ctxMenuCleanup();
+        _ctxMenuCleanup = null;
+    }
+}
+
+export function closeProjectDetails() {
+    const modal = document.getElementById('modal-project-details');
+    if (modal) {
+        modal.classList.add('hidden');
+        delete modal.dataset.projId;
+    }
+}
+
+export async function renameProject(app, projId, rawName) {
+    if (!app || !projId) return false;
+    const proj = app.projects?.find(p => p.id === projId);
+    if (!proj) return false;
+    const cleaned = String(rawName ?? '').trim().slice(0, 48);
+    if (!cleaned || cleaned === proj.name) {
+        await renderProjectList(app);
+        return false;
+    }
+    proj.name = cleaned;
+    await saveProjectsMetadata(app, app.projects);
+    _broadcastProjectsUpdated(app);
+    await renderProjectList(app);
+
+    const detailsModal = document.getElementById('modal-project-details');
+    if (detailsModal && !detailsModal.classList.contains('hidden') && detailsModal.dataset.projId === projId) {
+        openProjectDetails(app, projId);
+    }
+    app._status(`RENAMED: ${cleaned.toUpperCase()}`);
+    return true;
+}
+
+function _startInlineProjectRename(app, projId) {
+    const container = document.getElementById('project-list');
+    const item = container?.querySelector(`.project-item[data-proj-id="${projId}"]`);
+    const proj = app.projects?.find(p => p.id === projId);
+    if (!item || !proj) return;
+    const nameEl = item.querySelector('.project-name');
+    if (!nameEl) return;
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'project-rename-input';
+    input.value = proj.name || proj.id;
+    input.maxLength = 48;
+
+    let finished = false;
+    const commit = async (saveChange) => {
+        if (finished) return;
+        finished = true;
+        if (saveChange) {
+            await renameProject(app, projId, input.value);
+        } else {
+            await renderProjectList(app);
+        }
+    };
+
+    input.addEventListener('pointerdown', (e) => e.stopPropagation());
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            commit(true);
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            commit(false);
+        }
+    });
+    input.addEventListener('blur', () => commit(true));
+
+    nameEl.replaceWith(input);
+    input.focus();
+    input.select();
+}
+
+function _openProjectContextMenu(app, projId, clientX, clientY) {
+    closeProjectContextMenu();
+    const menu = document.getElementById('project-context-menu');
+    const proj = app.projects?.find(p => p.id === projId);
+    if (!menu || !proj) return;
+
+    const titleEl = document.getElementById('proj-ctx-title');
+    const btnOpen = document.getElementById('proj-ctx-open');
+    const btnRename = document.getElementById('proj-ctx-rename');
+    const btnDetails = document.getElementById('proj-ctx-details');
+    const btnDelete = document.getElementById('proj-ctx-delete');
+
+    const isActive = proj.id === app.currentProjectId;
+    const isDefault = proj.id === 'default';
+
+    if (titleEl) titleEl.innerText = proj.name || proj.id;
+    if (btnOpen) {
+        btnOpen.disabled = isActive;
+        btnOpen.innerText = isActive ? 'OPEN (ACTIVE)' : 'OPEN';
+        btnOpen.onclick = (e) => {
+            e.stopPropagation();
+            closeProjectContextMenu();
+            switchProject(app, proj.id);
+        };
+    }
+    if (btnRename) {
+        btnRename.onclick = (e) => {
+            e.stopPropagation();
+            closeProjectContextMenu();
+            _startInlineProjectRename(app, proj.id);
+        };
+    }
+    if (btnDetails) {
+        btnDetails.onclick = (e) => {
+            e.stopPropagation();
+            closeProjectContextMenu();
+            openProjectDetails(app, proj.id);
+        };
+    }
+    if (btnDelete) {
+        btnDelete.disabled = isDefault;
+        btnDelete.classList.remove('is-confirming');
+        btnDelete.innerText = isDefault ? 'DELETE (LOCKED)' : 'DELETE';
+        btnDelete.onclick = (e) => {
+            e.stopPropagation();
+            if (isDefault) return;
+            if (!btnDelete.classList.contains('is-confirming')) {
+                btnDelete.classList.add('is-confirming');
+                btnDelete.innerText = 'CONFIRM DELETE?';
+                if (_ctxConfirmTimer) clearTimeout(_ctxConfirmTimer);
+                _ctxConfirmTimer = setTimeout(() => {
+                    btnDelete.classList.remove('is-confirming');
+                    btnDelete.innerText = 'DELETE';
+                }, 3000);
+                return;
+            }
+            closeProjectContextMenu();
+            deleteProject(app, proj.id);
+        };
+    }
+
+    menu.classList.remove('hidden');
+    menu.style.left = '0px';
+    menu.style.top = '0px';
+    const rect = menu.getBoundingClientRect();
+    const x = Math.max(6, Math.min(clientX, window.innerWidth - rect.width - 8));
+    const y = Math.max(6, Math.min(clientY, window.innerHeight - rect.height - 8));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+
+    const onOutsideDown = (ev) => {
+        if (!menu.contains(ev.target)) {
+            closeProjectContextMenu();
+        }
+    };
+    const onKeyDown = (ev) => {
+        if (ev.key === 'Escape') closeProjectContextMenu();
+    };
+    const onScroll = () => closeProjectContextMenu();
+
+    setTimeout(() => {
+        window.addEventListener('pointerdown', onOutsideDown, true);
+        window.addEventListener('keydown', onKeyDown, true);
+        window.addEventListener('resize', onScroll);
+        document.getElementById('project-list')?.addEventListener('scroll', onScroll, { passive: true });
+    }, 0);
+
+    _ctxMenuCleanup = () => {
+        window.removeEventListener('pointerdown', onOutsideDown, true);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('resize', onScroll);
+        document.getElementById('project-list')?.removeEventListener('scroll', onScroll);
+    };
+}
+
+export async function openProjectDetails(app, projId) {
+    const modal = document.getElementById('modal-project-details');
+    const body = document.getElementById('project-details-body');
+    const proj = app.projects?.find(p => p.id === projId);
+    if (!modal || !body || !proj) return;
+
+    modal.dataset.projId = projId;
+    modal.style.left = '50%';
+    modal.style.top = '50%';
+    modal.style.transform = 'translate(-50%, -50%)';
+    modal.style.right = 'auto';
+    modal.style.bottom = 'auto';
+    modal.classList.remove('hidden');
+
+    body.innerHTML = '<div style="font-size:9px;font-weight:900;padding:18px;text-align:center;">INSPECTING PROJECT STORAGE...</div>';
+
+    let stats;
+    try {
+        stats = await app.storage.getProjectDetailsStats(projId);
+    } catch (e) {
+        stats = {
+            projectId: projId,
+            totalBytes: 0,
+            breakdown: { canvasBytes: 0, layerVersionsBytes: 0, refsBytes: 0, recordingBytes: 0, historyBytes: 0, surfaceBytes: 0, otherBytes: 0 },
+            sectors: 0,
+            chunks: 0,
+            historyCount: 0,
+            redoCount: 0,
+            refs: [],
+            layerVersions: null,
+            recording: null,
+            canvasSurface: null
+        };
+    }
+    if (modal.classList.contains('hidden') || modal.dataset.projId !== projId) return;
+
+    if (!app._projectWeightsCache) app._projectWeightsCache = new Map();
+    app._projectWeightsCache.set(projId, stats.totalBytes);
+    const cardWeightEl = document.querySelector(`.project-item[data-proj-id="${projId}"] .project-weight-tag`);
+    if (cardWeightEl) cardWeightEl.innerText = _formatBytesShort(stats.totalBytes);
+    _updateTotalWeightBadge(app);
+
+    const isActive = projId === app.currentProjectId;
+    const s = proj.settings || {};
+    const isStatic = isActive ? !!app.engine?.isStatic : !!s.isStatic;
+    const width = isActive ? (app.engine?.staticWidth || s.width || 2400) : (s.width || 2400);
+    const height = isActive ? (app.engine?.staticHeight || s.height || 3600) : (s.height || 3600);
+    const chunkSize = isActive ? (app.engine?.chunkSize || s.chunkSize || 1024) : (s.chunkSize || 1024);
+    const dpi = s.dpi || 300;
+    const qualityPct = Math.round(((s.quality ?? 0.92) * 100));
+
+    // Merge live in-memory state when inspecting the currently open canvas
+    let historyCount = stats.historyCount;
+    let redoCount = stats.redoCount;
+    let refs = stats.refs || [];
+    let layerVersions = stats.layerVersions;
+    let recording = stats.recording;
+    let canvasSurface = stats.canvasSurface;
+
+    if (isActive && app.engine) {
+        if (Array.isArray(app.engine.history)) historyCount = app.engine.history.length;
+        if (Array.isArray(app.engine.redoStack)) redoCount = app.engine.redoStack.length;
+        if (Array.isArray(app.engine.referenceImages) && app.engine.referenceImages.length > 0) {
+            refs = app.engine.referenceImages.map((r, idx) => ({
+                name: r?.name || `REF_${idx + 1}`
+            }));
+        }
+        if (app.layerVersions?.trees && app.layerVersions.trees.size > 0) {
+            const layersSummary = {};
+            let totalNodes = 0;
+            let nonEmptyNodes = 0;
+            app.layerVersions.trees.forEach((tree, lIdx) => {
+                const nodes = Array.from(tree.nodes.values());
+                const activeCount = nodes.filter(n => n && !n.isEmpty).length;
+                layersSummary[lIdx] = { total: nodes.length, nonEmpty: activeCount };
+                totalNodes += nodes.length;
+                nonEmptyNodes += activeCount;
+            });
+            layerVersions = { totalNodes, nonEmptyNodes, layers: layersSummary };
+        }
+        if (app.recorder && Array.isArray(app.recorder.frames) && app.recorder.frames.length > 0) {
+            const frameCount = app.recorder.frames.length;
+            const fps = Math.max(1, Number(app.recorder.playbackFps) || 24);
+            recording = {
+                frameCount,
+                pageCount: app.recorder._persistedPageCount || 0,
+                playbackFps: fps,
+                strideInterval: app.recorder.strideInterval || 1,
+                qualityScale: app.recorder.qualityScale || 1,
+                isRecording: !!app.recorder.isRecording,
+                durationSec: frameCount / fps
+            };
+        }
+        if (app.engine.surfaceManager) {
+            const liveSurf = app.engine.surfaceManager.serialize?.();
+            if (liveSurf) canvasSurface = liveSurf;
+        }
+    }
+
+    const thumbSrc = (app._projectThumbsCache && app._projectThumbsCache.get(projId)) || proj.thumbnail || '';
+    const thumbHtml = thumbSrc
+        ? `<img class="proj-det-thumb" src="${_escapeHtml(thumbSrc)}" alt="">`
+        : `<div class="proj-det-thumb">${_escapeHtml((proj.name || '?')[0].toUpperCase())}</div>`;
+
+    const sizeText = isStatic
+        ? `STATIC ${width} × ${height} PX`
+        : `INFINITE (${chunkSize}PX CHUNKS)`;
+
+    const savedText = proj.lastSavedAt ? _formatTimestamp(proj.lastSavedAt) : 'NOT RECORDED YET';
+    const createdText = proj.createdAt ? _formatTimestamp(proj.createdAt) : 'PRE-TRACKING';
+    const saveCount = Number(proj.saveCount) || 0;
+
+    let lvText = 'NONE';
+    if (layerVersions && layerVersions.totalNodes > 0) {
+        const perLayer = Object.keys(layerVersions.layers)
+            .sort((a, b) => Number(a) - Number(b))
+            .map(l => `L${l}:${layerVersions.layers[l].total}`)
+            .join(' · ');
+        lvText = `${layerVersions.totalNodes} VERSIONS (${perLayer})`;
+    }
+
+    let refsText = 'NONE';
+    if (refs.length > 0) {
+        const previewNames = refs.slice(0, 3).map(r => r.name).join(', ');
+        const extra = refs.length > 3 ? ` +${refs.length - 3}` : '';
+        refsText = `${refs.length} IMAGE${refs.length > 1 ? 'S' : ''} (${previewNames}${extra})`;
+    }
+
+    let recText = 'NONE';
+    if (recording && recording.frameCount > 0) {
+        const statusTag = recording.isRecording ? 'REC ACTIVE · ' : '';
+        recText = `${statusTag}${recording.frameCount} FRAMES · ${recording.durationSec.toFixed(1)}S @ ${recording.playbackFps}FPS`;
+    }
+
+    let surfText = 'NONE (FLAT)';
+    if (canvasSurface && canvasSurface.type && canvasSurface.type !== 'none') {
+        const presetLabel = canvasSurface.type === 'created'
+            ? (canvasSurface.customSurfaceName || 'CUSTOM CANVAS')
+            : (SURFACE_PRESETS[canvasSurface.type]?.label || canvasSurface.type.toUpperCase());
+        const scaleVal = Math.round(canvasSurface.scale || 0);
+        const reliefPct = Math.round((canvasSurface.relief || 0) * 100);
+        surfText = `${presetLabel} (SC ${scaleVal} · REL ${reliefPct}%)`;
+    }
+
+    const bd = stats.breakdown;
+    const totalSafe = Math.max(1, stats.totalBytes);
+    const segments = [
+        { label: 'PAINT', bytes: bd.canvasBytes, color: '#000000' },
+        { label: 'VERSIONS', bytes: bd.layerVersionsBytes, color: '#2563eb' },
+        { label: 'REFS', bytes: bd.refsBytes, color: '#059669' },
+        { label: 'REC', bytes: bd.recordingBytes, color: '#dc2626' },
+        { label: 'HISTORY', bytes: bd.historyBytes, color: '#d97706' },
+        { label: 'SURFACE', bytes: bd.surfaceBytes, color: '#7c3aed' },
+        { label: 'OTHER', bytes: bd.otherBytes, color: '#6b7280' }
+    ];
+    const barHtml = segments
+        .filter(seg => seg.bytes > 0)
+        .map(seg => `<div class="proj-det-bar-seg" style="width:${((seg.bytes / totalSafe) * 100).toFixed(2)}%;background:${seg.color};" title="${seg.label}: ${_formatBytesShort(seg.bytes)}"></div>`)
+        .join('');
+
+    const storageSub = isStatic
+        ? `${stats.chunks} LAYER CHUNKS`
+        : `${stats.sectors} SECTORS · ${stats.chunks} CHUNKS`;
+
+    body.innerHTML = `
+        <div class="proj-det-head">
+            ${thumbHtml}
+            <div class="proj-det-title-wrap">
+                <div class="proj-det-name-row">
+                    <span id="proj-det-name-text" class="proj-det-name">${_escapeHtml(proj.name || proj.id)}</span>
+                    ${isActive ? '<span class="proj-det-active-tag">ACTIVE</span>' : ''}
+                </div>
+                <div class="proj-det-sub">ID: ${_escapeHtml(proj.id)}</div>
+            </div>
+        </div>
+
+        <div class="proj-det-grid">
+            <div class="proj-det-card">
+                <span class="proj-det-k">CANVAS SIZE</span>
+                <span class="proj-det-v">${_escapeHtml(sizeText)}</span>
+            </div>
+            <div class="proj-det-card">
+                <span class="proj-det-k">DPI / WEBP</span>
+                <span class="proj-det-v">${dpi} DPI · ${qualityPct}%</span>
+            </div>
+            <div class="proj-det-card">
+                <span class="proj-det-k">TOTAL WEIGHT</span>
+                <span class="proj-det-v">${_formatBytesShort(stats.totalBytes)}</span>
+            </div>
+            <div class="proj-det-card">
+                <span class="proj-det-k">CHUNKS / SECTORS</span>
+                <span class="proj-det-v">${storageSub}</span>
+            </div>
+        </div>
+
+        <div class="proj-det-section">
+            <div class="proj-det-section-title">
+                <span>TIMELINE &amp; ITERATIONS</span>
+                <span>${saveCount} SAVES</span>
+            </div>
+            <div class="proj-det-row"><span>LAST SAVED</span><span class="proj-det-row-val">${_escapeHtml(savedText)}</span></div>
+            <div class="proj-det-row"><span>CREATED</span><span class="proj-det-row-val">${_escapeHtml(createdText)}</span></div>
+            <div class="proj-det-row"><span>UNDO / REDO</span><span class="proj-det-row-val">${historyCount} UNDO · ${redoCount} REDO STEPS</span></div>
+        </div>
+
+        <div class="proj-det-section">
+            <div class="proj-det-section-title">
+                <span>ASSETS &amp; GENERATED CANVAS</span>
+            </div>
+            <div class="proj-det-row"><span>LAYER VERSIONS</span><span class="proj-det-row-val">${_escapeHtml(lvText)}</span></div>
+            <div class="proj-det-row"><span>REFERENCE IMAGES</span><span class="proj-det-row-val">${_escapeHtml(refsText)}</span></div>
+            <div class="proj-det-row"><span>RECORDING</span><span class="proj-det-row-val">${_escapeHtml(recText)}</span></div>
+            <div class="proj-det-row"><span>GENERATED CANVAS</span><span class="proj-det-row-val">${_escapeHtml(surfText)}</span></div>
+        </div>
+
+        <div class="proj-det-section">
+            <div class="proj-det-section-title">
+                <span>WEIGHT BREAKDOWN</span>
+                <span>${stats.totalBytes.toLocaleString()} B</span>
+            </div>
+            <div class="proj-det-bar">${barHtml}</div>
+            <div class="proj-det-row"><span>PAINT CHUNKS</span><span class="proj-det-row-val">${_formatBytesShort(bd.canvasBytes)}</span></div>
+            <div class="proj-det-row"><span>LAYER VERSIONS</span><span class="proj-det-row-val">${_formatBytesShort(bd.layerVersionsBytes)}</span></div>
+            <div class="proj-det-row"><span>REFERENCES / REC</span><span class="proj-det-row-val">${_formatBytesShort(bd.refsBytes)} / ${_formatBytesShort(bd.recordingBytes)}</span></div>
+            <div class="proj-det-row"><span>HISTORY / SURFACE / META</span><span class="proj-det-row-val">${_formatBytesShort(bd.historyBytes)} / ${_formatBytesShort(bd.surfaceBytes)} / ${_formatBytesShort(bd.otherBytes)}</span></div>
+        </div>
+
+        <div class="proj-det-actions">
+            <button type="button" id="btn-det-open" class="brutal-btn" ${isActive ? 'disabled' : ''}>${isActive ? 'OPENED' : 'OPEN'}</button>
+            <button type="button" id="btn-det-rename" class="brutal-btn">RENAME</button>
+            ${projId !== 'default' ? '<button type="button" id="btn-det-delete" class="brutal-btn" style="color:#c00;">DELETE</button>' : ''}
+        </div>
+    `;
+
+    const btnOpen = document.getElementById('btn-det-open');
+    if (btnOpen && !isActive) {
+        btnOpen.onclick = () => {
+            closeProjectDetails();
+            switchProject(app, projId);
+        };
+    }
+
+    const btnRename = document.getElementById('btn-det-rename');
+    if (btnRename) {
+        btnRename.onclick = () => {
+            const nameTextEl = document.getElementById('proj-det-name-text');
+            if (!nameTextEl) return;
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.className = 'proj-det-rename-input';
+            input.value = proj.name || proj.id;
+            input.maxLength = 48;
+            let done = false;
+            const commit = async (saveChange) => {
+                if (done) return;
+                done = true;
+                if (saveChange) {
+                    const changed = await renameProject(app, projId, input.value);
+                    if (!changed) openProjectDetails(app, projId);
+                } else {
+                    openProjectDetails(app, projId);
+                }
+            };
+            input.addEventListener('keydown', (e) => {
+                e.stopPropagation();
+                if (e.key === 'Enter') { e.preventDefault(); commit(true); }
+                else if (e.key === 'Escape') { e.preventDefault(); commit(false); }
+            });
+            input.addEventListener('blur', () => commit(true));
+            nameTextEl.replaceWith(input);
+            input.focus();
+            input.select();
+        };
+    }
+
+    const btnDelete = document.getElementById('btn-det-delete');
+    if (btnDelete) {
+        btnDelete.onclick = () => {
+            if (!btnDelete.classList.contains('is-confirming')) {
+                btnDelete.classList.add('is-confirming');
+                btnDelete.style.background = '#d00';
+                btnDelete.style.color = '#fff';
+                btnDelete.innerText = 'CONFIRM?';
+                setTimeout(() => {
+                    if (btnDelete.isConnected) {
+                        btnDelete.classList.remove('is-confirming');
+                        btnDelete.style.background = '';
+                        btnDelete.style.color = '#c00';
+                        btnDelete.innerText = 'DELETE';
+                    }
+                }, 3000);
+                return;
+            }
+            closeProjectDetails();
+            deleteProject(app, projId);
+        };
+    }
+}
+
 export async function renderProjectList(app) {
     const container = document.getElementById('project-list');
     if (!container) return;
+    if (!app._projectWeightsCache) app._projectWeightsCache = new Map();
     const prevScrollTop = container.scrollTop;
     container.innerHTML = '';
 
@@ -652,6 +1246,7 @@ export async function renderProjectList(app) {
         const item = document.createElement('div');
         item.className = 'project-item';
         item.dataset.projId = proj.id;
+        item.title = 'CLICK TO OPEN · RIGHT-CLICK FOR OPTIONS';
         if (proj.id === activeTargetId) item.classList.add('active');
 
         const thumbContainer = document.createElement('div');
@@ -683,6 +1278,22 @@ export async function renderProjectList(app) {
         name.innerText = proj.name || proj.id;
         item.appendChild(name);
 
+        const metaRow = document.createElement('div');
+        metaRow.className = 'project-meta-row';
+        const dimSpan = document.createElement('span');
+        dimSpan.className = 'project-dim-tag';
+        dimSpan.innerText = proj.settings?.isStatic
+            ? `${proj.settings.width || 2400}x${proj.settings.height || 3600}`
+            : 'INF';
+        const weightSpan = document.createElement('span');
+        weightSpan.className = 'project-weight-tag';
+        weightSpan.innerText = app._projectWeightsCache.has(proj.id)
+            ? _formatBytesShort(app._projectWeightsCache.get(proj.id))
+            : '...';
+        metaRow.appendChild(dimSpan);
+        metaRow.appendChild(weightSpan);
+        item.appendChild(metaRow);
+
         if (proj.id !== 'default') {
             const delBtn = document.createElement('button');
             delBtn.className = 'btn-delete-proj';
@@ -713,9 +1324,16 @@ export async function renderProjectList(app) {
             item.appendChild(delBtn);
         }
 
+        item.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (item.classList.contains('switching') || item.classList.contains('creating')) return;
+            _openProjectContextMenu(app, proj.id, e.clientX, e.clientY);
+        });
+
         // Instant visual tactile touch/click feedback on pointerdown without shifting layout
         item.addEventListener('pointerdown', (e) => {
-            if (e.target.closest('.btn-delete-proj')) return;
+            if (e.target.closest('.btn-delete-proj, .project-rename-input')) return;
             if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
             if (proj.id !== app.currentProjectId && !app._isSwitchingProject) {
                 setProjectSlotVisual(app, proj.id, {
@@ -750,7 +1368,9 @@ export async function renderProjectList(app) {
         });
 
         item.onclick = (e) => {
+            if (e.target.closest('.project-rename-input')) return;
             e.stopPropagation();
+            closeProjectContextMenu();
             switchProject(app, proj.id);
         };
 
@@ -762,6 +1382,7 @@ export async function renderProjectList(app) {
         container.appendChild(item);
     });
     container.scrollTop = prevScrollTop;
+    refreshProjectWeights(app);
 }
 
 export async function switchProject(app, id, options = {}) {
@@ -1109,6 +1730,12 @@ export async function deleteProject(app, id) {
         app._status('CANNOT DELETE STANDARD PROJECT');
         return;
     }
+
+    closeProjectContextMenu();
+    const detailsModal = document.getElementById('modal-project-details');
+    if (detailsModal && detailsModal.dataset.projId === id) {
+        closeProjectDetails();
+    }
     
     app._status('DELETING...');
     try {
@@ -1121,7 +1748,9 @@ export async function deleteProject(app, id) {
     
     app.projects = app.projects.filter(p => p.id !== id);
     if (app._projectThumbsCache) app._projectThumbsCache.delete(id);
+    if (app._projectWeightsCache) app._projectWeightsCache.delete(id);
     await saveProjectsMetadata(app, app.projects);
+    _broadcastProjectsUpdated(app);
 
     // If we deleted the active project, cleanly switch to default
     if (id === app.currentProjectId) {
@@ -1634,6 +2263,16 @@ export async function saveProject(app, force = false, targetProjectId = null) {
                 app._triggerAutoSave();
                 return;
             }
+            const projMeta = app.projects?.find(p => p.id === projId);
+            if (projMeta) {
+                projMeta.lastSavedAt = Date.now();
+                projMeta.saveCount = (Number(projMeta.saveCount) || 0) + 1;
+                saveProjectsMetadata(app, app.projects).catch(() => {});
+            }
+            if (app._projectWeightsCache) {
+                app._projectWeightsCache.delete(projId);
+                refreshProjectWeights(app, { targetIds: [projId] }).catch(() => {});
+            }
             if (!engine.isDrawing && app._perfFlushOnSave !== false) {
                 app.flushRuntimeResources?.({ reason: 'save', compactRedo: !!force });
             }
@@ -1807,6 +2446,17 @@ export async function saveProject(app, force = false, targetProjectId = null) {
             app.flushRuntimeResources?.({ reason: 'save', compactRedo: !!force });
         } else if (force && engine && engine.clearAllOffscreenCanvases && !engine.isDrawing) {
             engine.clearAllOffscreenCanvases();
+        }
+
+        const projMeta = app.projects?.find(p => p.id === projId);
+        if (projMeta) {
+            projMeta.lastSavedAt = Date.now();
+            projMeta.saveCount = (Number(projMeta.saveCount) || 0) + 1;
+            saveProjectsMetadata(app, app.projects).catch(() => {});
+        }
+        if (app._projectWeightsCache) {
+            app._projectWeightsCache.delete(projId);
+            refreshProjectWeights(app, { targetIds: [projId] }).catch(() => {});
         }
 
         app._status('SAVED');
@@ -2112,4 +2762,5 @@ export function syncStaticSettingsUI(app) {
             staticSec.classList.add('hidden');
         }
     }
+    app.cameraEditor?.syncUI?.();
 }

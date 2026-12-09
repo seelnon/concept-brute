@@ -66,7 +66,7 @@ export function setZoom(z, cursorX = null, cursorY = null, bypassSnap = false) {
   }
   this.zoom = targetZoom;
 
-  const rect = this.container.getBoundingClientRect();
+  const rect = this.getContainerRect();
   const cx = Math.floor(rect.width / 2);
   const cy = Math.floor(rect.height / 2);
 
@@ -97,7 +97,7 @@ export function setRotation(r, cursorX = null, cursorY = null) {
   const oldRot = this.rotation;
   this.rotation = r;
 
-  const rect = this.container.getBoundingClientRect();
+  const rect = this.getContainerRect();
   const cx = Math.floor(rect.width / 2);
   const cy = Math.floor(rect.height / 2);
 
@@ -131,7 +131,7 @@ export function setRotation(r, cursorX = null, cursorY = null) {
 
 export function fitZoom() {
   if (this.isStatic) {
-      const rect = this.container.getBoundingClientRect();
+      const rect = this.getContainerRect();
       if (rect.width && rect.height) {
           const fitW = rect.width - 100;
           const fitH = rect.height - 100;

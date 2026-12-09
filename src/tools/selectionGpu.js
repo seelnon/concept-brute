@@ -7,7 +7,7 @@ import {
 
 const MAX_OPS = 12;
 const MAX_GPU_PINS = 48;
-const DEFAULT_GRID_SIZE = 32;
+const DEFAULT_GRID_SIZE = 48;
 
 const SEL_MESH_VS = `#version 300 es
 precision highp float;
@@ -154,18 +154,47 @@ void main() {
         }
     }
     vec2 cMin = 0.5 / max(u_texRes, vec2(1.0));
-    vec4 texCol = texture(u_tex, clamp(v_uv, cMin, 1.0 - cMin)) * u_opacity;
+    vec4 baseSample = texture(u_tex, clamp(v_uv, cMin, 1.0 - cMin));
+    if (baseSample.a <= 0.004) {
+        discard;
+    }
+    vec4 texCol = baseSample * u_opacity;
     if (u_unpremulOutput == 1) {
-        if (texCol.a <= 0.001) {
+        if (texCol.a <= 0.004) {
             discard;
         }
+        gl_FragDepth = 1.0 - clamp(baseSample.a, 0.0, 1.0);
         outColor = vec4(clamp(texCol.rgb / texCol.a, 0.0, 1.0), clamp(texCol.a, 0.0, 1.0));
     } else {
         if (texCol.a <= 0.0005) {
             discard;
         }
+        gl_FragDepth = 1.0 - clamp(baseSample.a, 0.0, 1.0);
         outColor = texCol;
     }
+}
+`;
+
+const SEL_BLIT_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_unitPos;
+out vec2 v_uv;
+void main() {
+    v_uv = vec2(a_unitPos.x, 1.0 - a_unitPos.y);
+    gl_Position = vec4(a_unitPos.x * 2.0 - 1.0, 1.0 - a_unitPos.y * 2.0, 0.0, 1.0);
+}
+`;
+
+const SEL_BLIT_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform float u_opacity;
+out vec4 outColor;
+void main() {
+    vec4 col = texture(u_tex, v_uv);
+    if (col.a <= 0.0005) discard;
+    outColor = col * u_opacity;
 }
 `;
 
@@ -186,8 +215,18 @@ export class SelectionGpuRenderer {
 
         this.bakeFbo = null;
         this.bakeTex = null;
+        this.bakeDepthRb = null;
         this.bakeTexW = 0;
         this.bakeTexH = 0;
+
+        this.previewFbo = null;
+        this.previewTex = null;
+        this.previewDepthRb = null;
+        this.previewTexW = 0;
+        this.previewTexH = 0;
+        this.blitProgram = null;
+        this.blitLocs = null;
+
         this.maxTexSize = 4096;
 
         this._opRectBuf = new Float32Array(MAX_OPS * 4);
@@ -201,11 +240,21 @@ export class SelectionGpuRenderer {
     _ensureInit() {
         const gl = this.gpu && this.gpu.gl;
         if (!gl || gl.isContextLost()) return false;
-        if (this.program && this.gridVao) return true;
+        if (this.program && this.blitProgram && this.gridVao) return true;
 
         this.maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
-        this.program = this.gpu._createProgram(SEL_MESH_VS, SEL_MESH_FS);
-        if (!this.program) return false;
+        if (!this.program) {
+            this.program = this.gpu._createProgram(SEL_MESH_VS, SEL_MESH_FS);
+            if (!this.program) return false;
+        }
+        if (!this.blitProgram) {
+            this.blitProgram = this.gpu._createProgram(SEL_BLIT_VS, SEL_BLIT_FS);
+            if (!this.blitProgram) return false;
+            this.blitLocs = {
+                u_tex: gl.getUniformLocation(this.blitProgram, 'u_tex'),
+                u_opacity: gl.getUniformLocation(this.blitProgram, 'u_opacity')
+            };
+        }
 
         this.locs = {
             u_viewport: gl.getUniformLocation(this.program, 'u_viewport'),
@@ -402,6 +451,46 @@ export class SelectionGpuRenderer {
         }
     }
 
+    _ensureDepthTarget(kind, w, h) {
+        const gl = this.gpu.gl;
+        const isPreview = kind === 'preview';
+        const fboKey = isPreview ? 'previewFbo' : 'bakeFbo';
+        const texKey = isPreview ? 'previewTex' : 'bakeTex';
+        const rbKey = isPreview ? 'previewDepthRb' : 'bakeDepthRb';
+        const wKey = isPreview ? 'previewTexW' : 'bakeTexW';
+        const hKey = isPreview ? 'previewTexH' : 'bakeTexH';
+
+        if (!this[fboKey]) this[fboKey] = gl.createFramebuffer();
+        if (!this[texKey] || !this[rbKey] || this[wKey] !== w || this[hKey] !== h) {
+            if (this[texKey]) gl.deleteTexture(this[texKey]);
+            if (this[rbKey]) gl.deleteRenderbuffer(this[rbKey]);
+
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, isPreview ? gl.NEAREST : gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, isPreview ? gl.NEAREST : gl.LINEAR);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+            const rb = gl.createRenderbuffer();
+            gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+            gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
+            gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+
+            this[texKey] = tex;
+            this[rbKey] = rb;
+            this[wKey] = w;
+            this[hKey] = h;
+
+            const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this[fboKey]);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+        }
+    }
+
     renderFloatingSelection(engine, viewParams) {
         const sel = engine && engine.floatingSelection;
         if (!sel || !(sel.originalCanvas || sel.canvas)) return;
@@ -410,6 +499,26 @@ export class SelectionGpuRenderer {
         const gl = this.gpu.gl;
         const srcCanvas = sel.originalCanvas || sel.canvas;
         const opacity = sel.opacity !== undefined ? sel.opacity : 1.0;
+        const prevVp = gl.getParameter(gl.VIEWPORT);
+        const targetW = Math.max(1, (prevVp && prevVp[2]) ? prevVp[2] : (gl.drawingBufferWidth || viewParams.viewW));
+        const targetH = Math.max(1, (prevVp && prevVp[3]) ? prevVp[3] : (gl.drawingBufferHeight || viewParams.viewH));
+        const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+        const prevBlend = gl.isEnabled(gl.BLEND);
+        const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+        const prevDepth = gl.isEnabled(gl.DEPTH_TEST);
+
+        this._ensureDepthTarget('preview', targetW, targetH);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.previewFbo);
+        gl.viewport(0, 0, targetW, targetH);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.disable(gl.BLEND);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthMask(true);
+        gl.depthFunc(gl.LEQUAL);
+        gl.clearDepth(1.0);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
         gl.useProgram(this.program);
         gl.bindVertexArray(this.gridVao);
@@ -428,7 +537,7 @@ export class SelectionGpuRenderer {
         gl.uniform4f(this.locs.u_bakeRect, 0, 0, 1, 1);
         gl.uniform1i(this.locs.u_tex, 0);
         gl.uniform2f(this.locs.u_texRes, this.cachedTexW || srcCanvas.width, this.cachedTexH || srcCanvas.height);
-        gl.uniform1f(this.locs.u_opacity, opacity);
+        gl.uniform1f(this.locs.u_opacity, 1.0);
         gl.uniform1i(this.locs.u_clipToBoard, engine.isStatic ? 1 : 0);
         gl.uniform2f(this.locs.u_boardHalfSize, engine.staticWidth * 0.5, engine.staticHeight * 0.5);
         gl.uniform1i(this.locs.u_unpremulOutput, 0);
@@ -438,6 +547,23 @@ export class SelectionGpuRenderer {
 
         gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
 
+        // Composite flattened depth-resolved selection once onto destination framebuffer
+        gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+        if (prevVp) gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+        if (!prevDepth) gl.disable(gl.DEPTH_TEST);
+        if (prevScissor) gl.enable(gl.SCISSOR_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+        gl.useProgram(this.blitProgram);
+        gl.bindVertexArray(this.gpu.vao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.previewTex);
+        gl.uniform1i(this.blitLocs.u_tex, 0);
+        gl.uniform1f(this.blitLocs.u_opacity, opacity);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        if (!prevBlend) gl.disable(gl.BLEND);
         // Restore quadProgram and shared unit quad VAO for subsequent layers
         gl.useProgram(this.gpu.quadProgram);
         gl.bindVertexArray(this.gpu.vao);
@@ -466,32 +592,24 @@ export class SelectionGpuRenderer {
         const pixW = Math.max(1, Math.round(worldW * scaleDown));
         const pixH = Math.max(1, Math.round(worldH * scaleDown));
 
-        if (!this.bakeFbo) this.bakeFbo = gl.createFramebuffer();
-        if (!this.bakeTex || this.bakeTexW !== pixW || this.bakeTexH !== pixH) {
-            if (this.bakeTex) gl.deleteTexture(this.bakeTex);
-            this.bakeTex = gl.createTexture();
-            this.bakeTexW = pixW;
-            this.bakeTexH = pixH;
-            gl.bindTexture(gl.TEXTURE_2D, this.bakeTex);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, pixW, pixH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-        }
+        this._ensureDepthTarget('bake', pixW, pixH);
 
         const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
         const prevVp = gl.getParameter(gl.VIEWPORT);
         const prevBlend = gl.isEnabled(gl.BLEND);
         const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+        const prevDepth = gl.isEnabled(gl.DEPTH_TEST);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFbo);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.bakeTex, 0);
         gl.viewport(0, 0, pixW, pixH);
         gl.disable(gl.SCISSOR_TEST);
         gl.disable(gl.BLEND);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthMask(true);
+        gl.depthFunc(gl.LEQUAL);
+        gl.clearDepth(1.0);
         gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
         gl.useProgram(this.program);
         gl.bindVertexArray(this.gridVao);
@@ -522,9 +640,9 @@ export class SelectionGpuRenderer {
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         gl.readPixels(0, 0, pixW, pixH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
 
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
         gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
         if (prevVp) gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+        if (!prevDepth) gl.disable(gl.DEPTH_TEST);
         if (prevBlend) gl.enable(gl.BLEND);
         if (prevScissor) gl.enable(gl.SCISSOR_TEST);
         gl.bindVertexArray(null);
@@ -547,6 +665,8 @@ export class SelectionGpuRenderer {
     onContextLost() {
         this.program = null;
         this.locs = null;
+        this.blitProgram = null;
+        this.blitLocs = null;
         this.gridVao = null;
         this.gridVbo = null;
         this.srcTex = null;
@@ -554,19 +674,30 @@ export class SelectionGpuRenderer {
         this.cachedTexVer = -1;
         this.bakeFbo = null;
         this.bakeTex = null;
+        this.bakeDepthRb = null;
         this.bakeTexW = 0;
         this.bakeTexH = 0;
+        this.previewFbo = null;
+        this.previewTex = null;
+        this.previewDepthRb = null;
+        this.previewTexW = 0;
+        this.previewTexH = 0;
     }
 
     dispose() {
         const gl = this.gpu && this.gpu.gl;
         if (gl && !gl.isContextLost()) {
             if (this.program) gl.deleteProgram(this.program);
+            if (this.blitProgram) gl.deleteProgram(this.blitProgram);
             if (this.gridVao) gl.deleteVertexArray(this.gridVao);
             if (this.gridVbo) gl.deleteBuffer(this.gridVbo);
             if (this.srcTex) gl.deleteTexture(this.srcTex);
             if (this.bakeTex) gl.deleteTexture(this.bakeTex);
+            if (this.bakeDepthRb) gl.deleteRenderbuffer(this.bakeDepthRb);
             if (this.bakeFbo) gl.deleteFramebuffer(this.bakeFbo);
+            if (this.previewTex) gl.deleteTexture(this.previewTex);
+            if (this.previewDepthRb) gl.deleteRenderbuffer(this.previewDepthRb);
+            if (this.previewFbo) gl.deleteFramebuffer(this.previewFbo);
         }
         this.onContextLost();
     }

@@ -311,6 +311,7 @@ export class ImgHandler {
     this.painterlyState.activeChannels = { ...freshPainterly.activeChannels };
     this.painterlyState.curves = freshPainterly.curves;
     this.painterlyState.sliders = { ...freshPainterly.sliders };
+    this.painterlyState.gi = { ...freshPainterly.gi };
     this.painterlyState.chromaBleed = 0;
     this.painterlyState.bwMode = false;
     if (this.painterlyUi) {
@@ -407,13 +408,13 @@ export class ImgHandler {
     this.painterlyUi = mountPainterlyControlsUI({
       state: this.painterlyState,
       spaceTabsEl: document.getElementById('ref-cc-space-tabs'),
+      giSubpaneEl: document.getElementById('ref-cc-gi-subpane'),
       channelPillsEl: document.getElementById('ref-cc-channel-pills'),
       presetsEl: document.getElementById('ref-cc-presets'),
       slidersEl: document.getElementById('ref-cc-sliders'),
       curveCanvas: document.getElementById('ref-cc-curve-canvas'),
       readoutEl: document.getElementById('ref-cc-curve-readout'),
       btnResetCurve: document.getElementById('btn-ref-cc-reset-curve'),
-      btnAddMidpoint: document.getElementById('btn-ref-cc-midpoint'),
       btnResetAll: document.getElementById('btn-ref-cc-reset-all'),
       onChange: (meta) => {
         this.painterlyUi?.refreshChannelDots();

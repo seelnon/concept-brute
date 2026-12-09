@@ -79,7 +79,7 @@ export const drySettings = {
   followStroke: false,
   tipAngle: 0,             // -180..180 deg
   useHeightmap: false,
-  heightSource: 'surface'  // 'surface' | 'layer'
+  heightSource: 'surface'  // 'surface' | 'layer' | 'composite'
 };
 
 const TIP_SAMPLE_RES = 64;
@@ -1278,7 +1278,7 @@ export function updateDryMediaUI(app) {
     const advSrcBtn = document.getElementById('adv-dry-height-source');
     if (advUseH) advUseH.checked = !!drySettings.useHeightmap;
     if (advSrcBtn) {
-      advSrcBtn.innerText = drySettings.heightSource === 'layer' ? 'LAYER' : 'SURFACE';
+      advSrcBtn.innerText = drySettings.heightSource === 'composite' ? 'COMPOSITE' : (drySettings.heightSource === 'layer' ? 'LAYER' : 'SURFACE');
       advSrcBtn.style.opacity = drySettings.useHeightmap ? '1' : '0.45';
     }
 

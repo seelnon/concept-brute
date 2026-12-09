@@ -6,6 +6,7 @@ import { sumiSettings, syncSumiSettingsFromTip, updateSumiSubtoolUI, syncSumiTip
 import { drySettings, syncDrySettingsFromTip, syncDryTip, sharpenDryTool, applyDryMediaPreset, updateDryMediaUI } from './tools/dryBrush.js';
 import { SURFACE_PRESETS, SURFACE_CATEGORY_ORDER, getPresetCategory } from './engine/canvasSurfaceGpu.js';
 import { SurfaceCreatorController, CUSTOM_SURFACES_STORAGE_KEY } from './engine/surfaceCreatorUi.js';
+import { saveProjectsMetadata, closeProjectDetails, refreshProjectWeights } from './projectManager.js';
 
 export function setupUI(app) {
     // Ensures keyboard hotkeys listen immediately when the user touches or interacts with the app
@@ -166,7 +167,14 @@ export function setupUI(app) {
                 if (!app._isSwitchingProject && !app._queuedSwitchId && !app._slotReadyTimer && app._projectSlotStates?.size > 0) {
                     app._projectSlotStates.clear();
                 }
-                app._renderProjectList();
+                if (app._projectWeightsCache && app.currentProjectId) {
+                    app._projectWeightsCache.delete(app.currentProjectId);
+                }
+                app._renderProjectList().then(() => {
+                    if (app.currentProjectId) {
+                        refreshProjectWeights(app, { targetIds: [app.currentProjectId], forceAll: true }).catch(() => {});
+                    }
+                }).catch(() => {});
             }
         };
     });
@@ -221,9 +229,13 @@ export function setupUI(app) {
         const height = isStatic ? (parseInt(document.getElementById('new-project-height').value) || 3600) : 0;
         const dpi = isStatic ? (parseInt(document.getElementById('new-project-dpi').value) || 300) : 300;
         
+        const nowTs = Date.now();
         const newProj = { 
             id, 
             name, 
+            createdAt: nowTs,
+            lastSavedAt: nowTs,
+            saveCount: 0,
             settings: { 
                 chunkSize, 
                 quality,
@@ -356,7 +368,7 @@ export function setupUI(app) {
             project.settings.width = wVal;
             project.settings.height = hVal;
             project.settings.dpiScale = dpiVal;
-            await app.storage.saveGlobalSetting('projects_list', app.projects);
+            await saveProjectsMetadata(app, app.projects);
         }
 
         // Reconfigure chunk canvases
@@ -1735,11 +1747,25 @@ export function setupUI(app) {
     app._makeDraggable(document.getElementById('panel-images'), document.getElementById('handle-images'));
     app._makeDraggable(document.getElementById('panel-layers'), document.getElementById('handle-layers'));
     app._makeDraggable(document.getElementById('panel-recording'), document.getElementById('handle-recording'));
+    app._makeDraggable(document.getElementById('panel-lazy-mouse'), document.getElementById('handle-lazy-mouse'));
     app._makeDraggable(app.settingsPanel, document.getElementById('handle-settings'));
     app._makeDraggable(document.getElementById('panel-brush-tips'), document.getElementById('handle-brush-tips'));
     app._makeDraggable(document.getElementById('panel-advanced-brush'), document.getElementById('handle-advanced-brush'));
     app._makeDraggable(document.getElementById('panel-touch-shortcuts'), document.getElementById('handle-touch-shortcuts'));
     app._makeDraggable(document.getElementById('modal-new-project'), document.getElementById('handle-new-project'));
+    const modalProjectDetails = document.getElementById('modal-project-details');
+    const handleProjectDetails = document.getElementById('handle-project-details');
+    if (modalProjectDetails && handleProjectDetails) {
+        app._makeDraggable(modalProjectDetails, handleProjectDetails);
+    }
+    const btnCloseProjectDetails = document.getElementById('btn-close-project-details');
+    if (btnCloseProjectDetails) {
+        btnCloseProjectDetails.onclick = () => {
+            closeProjectDetails();
+            if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+            window.focus();
+        };
+    }
     app._makeDraggable(document.getElementById('modal-export'), document.getElementById('handle-export'));
     app._makeDraggable(document.getElementById('modal-ref-editor'), document.getElementById('handle-ref-editor'));
     app._makeDraggable(document.getElementById('modal-surface-creator'), document.getElementById('handle-surface-creator'));
@@ -1752,6 +1778,11 @@ export function setupUI(app) {
     const handleLayerBranches = document.getElementById('handle-layer-branches');
     if (modalLayerBranches && handleLayerBranches) {
         app._makeDraggable(modalLayerBranches, handleLayerBranches);
+    }
+    const modalTipBranches = document.getElementById('modal-tip-branches');
+    const handleTipBranches = document.getElementById('handle-tip-branches');
+    if (modalTipBranches && handleTipBranches) {
+        app._makeDraggable(modalTipBranches, handleTipBranches);
     }
 
     // Draggable Perf Monitor
@@ -2210,7 +2241,7 @@ export function setupUI(app) {
         const chkAdv = document.getElementById('adv-air-use-heightmap');
         const btnPanel = document.getElementById('btn-air-height-source');
         const btnAdv = document.getElementById('adv-air-height-source');
-        const label = src === 'layer' ? 'LAYER' : 'SURFACE';
+        const label = src === 'composite' ? 'COMPOSITE' : (src === 'layer' ? 'LAYER' : 'SURFACE');
         if (chkPanel) chkPanel.checked = !!useH;
         if (chkAdv) chkAdv.checked = !!useH;
         if (btnPanel) {
@@ -2244,7 +2275,7 @@ export function setupUI(app) {
         btn.onclick = () => {
             const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
             const curSrc = (ts && ts.airHeightSource) || 'surface';
-            const nextSrc = curSrc === 'layer' ? 'surface' : 'layer';
+            const nextSrc = curSrc === 'surface' ? 'layer' : (curSrc === 'layer' ? 'composite' : 'surface');
             const useH = !!(ts && ts.airUseHeightmap);
             app.updateActiveSetting('airHeightSource', nextSrc);
             syncAirHeightUi(useH, nextSrc);
@@ -2630,7 +2661,7 @@ export function setupUI(app) {
         const btnPanel = document.getElementById('btn-sumi-height-source');
         const btnAdv = document.getElementById('adv-sumi-height-source');
         const btnAdvDry = document.getElementById('adv-dry-height-source');
-        const label = src === 'layer' ? 'LAYER' : 'SURFACE';
+        const label = src === 'composite' ? 'COMPOSITE' : (src === 'layer' ? 'LAYER' : 'SURFACE');
         if (chkPanel) chkPanel.checked = !!useH;
         if (chkAdv) chkAdv.checked = !!useH;
         if (chkAdvDry) chkAdvDry.checked = !!useH;
@@ -2664,7 +2695,7 @@ export function setupUI(app) {
         btn.onclick = () => {
             const ts = app.getCurrentTipSettings ? app.getCurrentTipSettings() : null;
             const curSrc = (ts && ts.sumiHeightSource) || 'surface';
-            const nextSrc = curSrc === 'layer' ? 'surface' : 'layer';
+            const nextSrc = curSrc === 'surface' ? 'layer' : (curSrc === 'layer' ? 'composite' : 'surface');
             const useH = !!(ts && ts.sumiUseHeightmap);
             app.updateActiveSetting('sumiHeightSource', nextSrc);
             syncSumiHeightUi(useH, nextSrc);
@@ -2873,8 +2904,14 @@ export function setupUI(app) {
     wireResetTipBtn('btn-fluid-reset-tip');
     wireSaveTipBtn('btn-air-save-tip', 'SAVE TIP');
     wireResetTipBtn('btn-air-reset-tip');
-    wireSaveTipBtn('btn-adv-save-tip', 'SAVE TO TIP');
     wireResetTipBtn('btn-adv-reset-tip');
+
+    const btnOpenTipBranches = document.getElementById('btn-open-tip-branches');
+    if (btnOpenTipBranches) {
+        btnOpenTipBranches.onclick = () => {
+            app.tipBranchesUI?.openModal();
+        };
+    }
 
     // --- TEXTURE PAINT (SCREENTONES) SYSTEM INTERACTION CONTROLS ---
     const toggleTextureBtn = document.getElementById('btn-toggle-texture');

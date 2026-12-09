@@ -15,7 +15,9 @@ import {
   saveProject, 
   generateThumbnail, 
   updateStorageStat, 
-  performExport 
+  performExport,
+  closeProjectDetails,
+  closeProjectContextMenu
 } from './projectManager.js';
 import { setupIgnoreSystem } from './ignore.js';
 import { TimelapseRecorder } from './recording.js';
@@ -37,6 +39,12 @@ import { LayerColorController } from './colorCorrection.js';
 import { LayerVersionManager } from './layerVersions.js';
 import { StencilManager } from './stencils.js';
 import { initSelectionPanel, activateSelectionPanel, deactivateSelectionPanel, cloneSelectionPath } from './tools/selection.js';
+import { GiEngine } from './giEngine.js';
+import { CameraPerspectiveEngine } from './cameraPerspective.js';
+import { CameraEditorController } from './cameraEditorUi.js';
+import { LazyMouseUi } from './lazyMouseUi.js';
+import { TipScriptEngine } from './tipScriptEngine.js';
+import { TipBranchesController } from './tipBranchesUi.js';
 
 const FLUID_SUBTOOLS = ['fluid', 'oil', 'spatula', 'blender', 'scraper'];
 const DRY_SUBTOOLS = ['charcoal', 'graphite', 'wax', 'smudge', 'eraser'];
@@ -82,7 +90,8 @@ class App {
         this.palette.saveConfig();
         this._renderPalette();
         if (colors.length > 0) {
-            this.setColor(colors[0]);
+            const eff0 = this.palette.getEffectiveHex(colors[0]);
+            this.setColor(eff0, { baseHex: colors[0] });
             this._updateHSVFromHex(colors[0]);
         }
         this._status('PALETTE UPDATED (6 SELECTED)');
@@ -108,8 +117,12 @@ class App {
     } catch (_) {}
     this.storage = new SketchStorage();
     this.engine.storage = this.storage;
+    this.giEngine = new GiEngine();
+    this.giEngine.setStorage(this.storage);
     this.palette = new PaletteManager();
     this.palette.setStorage(this.storage, this.currentProjectId);
+    this.palette.setGiEngine(this.giEngine);
+    this.giEngine.onChange = (meta) => this._onGiChanged(meta);
     this.engine.physicalColorMix = (this.palette.config.canvasMixMode !== 'digital');
     this.paletteStudio = new PaletteStudio(this);
     this.imgHandler = new ImgHandler(this.engine, () => {
@@ -120,6 +133,14 @@ class App {
     this.layerVersions = new LayerVersionManager(this);
     this.stencilManager = new StencilManager(this, this.engine, this.storage);
     this.engine.stencilManager = this.stencilManager;
+    this.cameraPerspective = new CameraPerspectiveEngine();
+    this.engine.cameraPerspective = this.cameraPerspective;
+    this.cameraEditor = new CameraEditorController(this, this.cameraPerspective);
+    this.cameraPerspective.onChange = () => {
+        this.engine?.refresh?.();
+    };
+    this.tipScriptEngine = new TipScriptEngine(this);
+    this.tipBranchesUI = new TipBranchesController(this, this.tipScriptEngine);
     this._selectionPanelPinned = false;
 
     this.activeTool = TOOLS.BRUSH;
@@ -138,6 +159,13 @@ class App {
         let genIdx = this.tipManager ? this.tipManager.activeGeneratedIndex : -1;
         if (bankIdx < 0 && genIdx < 0) bankIdx = 0;
         const tipId = bankIdx >= 0 ? `main-${bankIdx}` : `gen-${genIdx}`;
+
+        if (this.tipScriptEngine) {
+            this.tipScriptEngine.syncWithActiveTip({ canvas: tip });
+            if (this.tipScriptEngine.isActive()) {
+                tip = this.tipScriptEngine.getLiveTipCanvas(tip);
+            }
+        }
 
         const currentSettings = this._getActiveToolConfig(tool);
         if (currentSettings) {
@@ -163,9 +191,11 @@ class App {
                 this.engine.brush.sumiQuality = tipSettings.sumiQuality ?? currentSettings.sumiQuality ?? 3;
                 this.engine.brush.sumiPauseWhilePainting = !!(tipSettings.sumiPauseWhilePainting ?? currentSettings.sumiPauseWhilePainting);
                 this.engine.brush.sumiUseHeightmap = !!(tipSettings.sumiUseHeightmap ?? currentSettings.sumiUseHeightmap);
-                this.engine.brush.sumiHeightSource = ((tipSettings.sumiHeightSource || currentSettings.sumiHeightSource) === 'layer') ? 'layer' : 'surface';
+                const rawSumiH = tipSettings.sumiHeightSource || currentSettings.sumiHeightSource;
+                this.engine.brush.sumiHeightSource = (rawSumiH === 'layer' || rawSumiH === 'composite') ? rawSumiH : 'surface';
                 this.engine.brush.airUseHeightmap = !!(tipSettings.airUseHeightmap ?? currentSettings.airUseHeightmap);
-                this.engine.brush.airHeightSource = ((tipSettings.airHeightSource || currentSettings.airHeightSource) === 'layer') ? 'layer' : 'surface';
+                const rawAirH = tipSettings.airHeightSource || currentSettings.airHeightSource;
+                this.engine.brush.airHeightSource = (rawAirH === 'layer' || rawAirH === 'composite') ? rawAirH : 'surface';
                 this.engine.brush.airBackrunEnabled = !!(tipSettings.airBackrunEnabled ?? currentSettings.airBackrunEnabled);
                 this.engine.brush.airBackrun = tipSettings.airBackrun ?? currentSettings.airBackrun ?? 55;
                 this.engine.brush.airGravityDrip = tipSettings.airGravityDrip ?? currentSettings.airGravityDrip ?? 0;
@@ -190,7 +220,9 @@ class App {
                 this.engine.brush.spacing = tipSettings.spacing ?? currentSettings.spacing ?? 0.05;
                 this.engine.brush.pressureEnabled = tipSettings.pressureEnabled ?? currentSettings.pressureEnabled ?? true;
                 this.engine.brush.pressureInfluence = tipSettings.pressureInfluence ?? currentSettings.pressureInfluence ?? 1.0;
-                this.engine.brush.pressureOpacityInfluence = tipSettings.pressureOpacityInfluence ?? currentSettings.pressureOpacityInfluence ?? ((tool === TOOLS.SMUDGE || tool === TOOLS.WIREFRAME || tool === TOOLS.SUMI) ? 0.0 : 1.0);
+                const activeFluidModeTip = (tool === TOOLS.FLUID) ? this._getFluidSubtoolMode() : null;
+                const defOpacInfTip = (tool === TOOLS.SMUDGE || tool === TOOLS.WIREFRAME || tool === TOOLS.SUMI || (tool === TOOLS.FLUID && activeFluidModeTip === 'fluid')) ? 0.0 : 1.0;
+                this.engine.brush.pressureOpacityInfluence = tipSettings.pressureOpacityInfluence ?? currentSettings.pressureOpacityInfluence ?? defOpacInfTip;
                 this.engine.brush.pressureSizeInfluence = tipSettings.pressureSizeInfluence ?? currentSettings.pressureSizeInfluence ?? 1.0;
                 this.engine.brush.jitterSize = (tipSettings.jitterSize ?? currentSettings.jitterSize ?? 0) / 100;
                 this.engine.brush.jitterAngle = ((tipSettings.jitterAngle ?? currentSettings.jitterAngle ?? 0) * Math.PI) / 180;
@@ -261,7 +293,45 @@ class App {
             this._dirtyTools.add(tool);
             this._saveBrushSettings();
         }
-    }, this.storage);
+    }, this.storage, {
+        onGeneratedSlotRegenerated: (genIdx, withAutomation, genTip, shouldSave) => {
+            const genKey = `gen-${genIdx}`;
+            if (this.brushSettings) {
+                let clearedAny = false;
+                Object.entries(this.brushSettings).forEach(([toolKey, cfg]) => {
+                    if (!cfg || typeof cfg !== 'object') return;
+                    if (cfg.tips && cfg.tips[genKey]) {
+                        delete cfg.tips[genKey];
+                        clearedAny = true;
+                        this._dirtyTools?.add(toolKey);
+                    }
+                    ['fluidSubtools', 'drySubtools', 'sumiSubtools'].forEach((subMapKey) => {
+                        const subMap = cfg[subMapKey];
+                        if (!subMap || typeof subMap !== 'object') return;
+                        Object.values(subMap).forEach((subCfg) => {
+                            if (subCfg?.tips && subCfg.tips[genKey]) {
+                                delete subCfg.tips[genKey];
+                                clearedAny = true;
+                                this._dirtyTools?.add(toolKey);
+                            }
+                        });
+                    });
+                });
+                if (clearedAny && shouldSave && !this._isSwitchingProject && !this.engine?._isLoadingProject) {
+                    this._saveBrushSettings();
+                }
+            }
+            if (this.tipScriptEngine) {
+                this.tipScriptEngine.setupProceduralAutomationForGeneratedTip(
+                    genIdx,
+                    withAutomation,
+                    this.tipManager?.tips,
+                    genTip?.canvas,
+                    shouldSave
+                );
+            }
+        }
+    });
 
     this._lastCanvasActivityTime = 0;
     this._brushSettingsDirty = false;
@@ -316,6 +386,10 @@ class App {
 
     this.recorder = new TimelapseRecorder(this);
     this.recorder.initEventListeners();
+    this.lazyMouseUi = new LazyMouseUi(this);
+    if (this.engine?.lazyMouse) {
+        this.engine.lazyMouse.onChange = () => this.lazyMouseUi?.syncUI();
+    }
 
     this._lastInternalCopyAt = 0;
     window.addEventListener('copy', (e) => {
@@ -430,7 +504,7 @@ class App {
         spacing: 0.05,
         pressureEnabled: true,
         pressureInfluence: 1.0,
-        pressureOpacityInfluence: 1.0,
+        pressureOpacityInfluence: valid === 'fluid' ? 0.0 : 1.0,
         pressureSizeInfluence: 1.0,
         jitterSize: 0,
         jitterAngle: 0,
@@ -1129,7 +1203,9 @@ class App {
     map[TOOLS.FLUID].size = 50;
     map[TOOLS.FLUID].opacity = 1.0;
     map[TOOLS.FLUID].flow = 1.0;
+    map[TOOLS.FLUID].pressureOpacityInfluence = 0.0;
     map[TOOLS.FLUID].fluidMode = 'fluid';
+    map[TOOLS.FLUID]._fluidClassicPressOpacV1 = true;
     map[TOOLS.FLUID].fluidSubtools = this._createDefaultFluidSubtools();
 
     map[TOOLS.AIR].size = 70;
@@ -1375,13 +1451,19 @@ class App {
             this._updateLoadingScreenUI({ step: 0, total: 10, tool: 'PROJECT', status: 'INITIALIZING PROJECT & PALETTE...', pct: 8.5 });
             await this.initProjectSystem();
             this.palette.setProjectId(this.currentProjectId);
-            await this.palette.hydrateFromStorage(this.currentProjectId);
+            await Promise.all([
+                this.palette.hydrateFromStorage(this.currentProjectId),
+                this.giEngine.hydrateFromStorage()
+            ]);
         } catch (e) {
             console.error("Storage init failed", e);
             this._status('STORAGE ERROR');
         }
 
         await this.tipManager.ready;
+        if (this.tipScriptEngine) {
+            await this.tipScriptEngine.loadFromStorage();
+        }
         this._updateLoadingScreenUI({ step: 0, total: 10, tool: 'TIPS', status: 'LOADING BRUSH TIPS & SETTINGS...', pct: 10.5 });
 
         // 3. LOAD NON-CANVAS SETTINGS (Fast per-tool & UI compartment restoration)
@@ -1489,8 +1571,9 @@ class App {
     this.engine.onZoomChange = () => this._updateZoomUI();
     this.engine.onExportSelectionDone = (rect) => this._showExportModal(rect);
     this.engine.onTipCaptured = (canvas) => {
-        this.tipManager.setTipFromCanvas(canvas);
+        this.tipManager.setTipFromCanvas(canvas, true);
         this.isCapturingTip = false;
+        this.engine.cancelTipCapture?.();
         document.getElementById('btn-tip-capture').classList.remove('active-btn');
         this._status('TIP CAPTURED');
     };
@@ -1498,10 +1581,17 @@ class App {
     this.tipManager.onCaptureRequest = () => {
         this.isCapturingTip = !this.isCapturingTip;
         this.engine.isCapturingTip = this.isCapturingTip;
+        this.engine._tipCaptureDrag = null;
         document.getElementById('btn-tip-capture').classList.toggle('active-btn', this.isCapturingTip);
-        document.getElementById('capture-reticle').style.display = this.isCapturingTip ? 'block' : 'none';
+        const reticle = document.getElementById('capture-reticle');
+        if (reticle) {
+            reticle.style.display = 'none';
+            reticle.style.width = '0px';
+            reticle.style.height = '0px';
+        }
+        this.engine._updateBrushCursor?.();
         if (this.isCapturingTip) {
-            this._status('CLICK ON CANVAS TO CAPTURE AREA');
+            this._status('DRAG MARQUEE TO SNAP BRUSH TIP (SHIFT: NON-UNIFORM)');
         } else {
             this._status('CAPTURE CANCELLED');
         }
@@ -1967,6 +2057,7 @@ class App {
           if (typeof onLoaded === 'function') {
             onLoaded();
           }
+          this._syncExclusiveToolSubPanels(this.activeTool);
           return true;
         }
       } catch (e) {
@@ -2517,7 +2608,7 @@ class App {
       e.preventDefault();
       e.stopPropagation();
       
-      if (el.id === 'modal-ref-editor' || el.id === 'modal-surface-creator' || el.id === 'modal-color-studio' || el.id === 'modal-layer-color' || el.id === 'modal-layer-branches' || el.id === 'modal-new-project' || el.id === 'modal-export') {
+      if (el.id === 'modal-ref-editor' || el.id === 'modal-surface-creator' || el.id === 'modal-color-studio' || el.id === 'modal-layer-color' || el.id === 'modal-layer-branches' || el.id === 'modal-tip-branches' || el.id === 'modal-camera-editor' || el.id === 'modal-new-project' || el.id === 'modal-project-details' || el.id === 'modal-export') {
         const rect = el.getBoundingClientRect();
         el.style.transform = 'none';
         el.style.left = rect.left + 'px';
@@ -2560,7 +2651,7 @@ class App {
         }
       } catch (_) {}
       
-      if (el.id !== 'modal-ref-editor' && el.id !== 'modal-surface-creator' && el.id !== 'modal-color-studio' && el.id !== 'modal-layer-branches' && el.id !== 'modal-new-project' && el.id !== 'modal-export') {
+      if (el.id !== 'modal-ref-editor' && el.id !== 'modal-surface-creator' && el.id !== 'modal-color-studio' && el.id !== 'modal-layer-branches' && el.id !== 'modal-tip-branches' && el.id !== 'modal-camera-editor' && el.id !== 'modal-new-project' && el.id !== 'modal-project-details' && el.id !== 'modal-export') {
         self.windowPositions[el.id] = {
             top: el.offsetTop,
             left: el.offsetLeft
@@ -2593,7 +2684,8 @@ class App {
             'brushSettings',
             'brushSpacing',
             'lastColor',
-            'layerOrder'
+            'layerOrder',
+            'cameraPerspective'
         ];
 
         const uiStateBatch = await this.storage.loadUiStateBatch([
@@ -2604,8 +2696,15 @@ class App {
             'perf_loading_screen',
             'perf_startup_load_mode',
             'perf_flush_on_save',
-            'perf_flush_on_tool_change'
+            'perf_flush_on_tool_change',
+            'lazy_mouse_settings'
         ]);
+
+        const rawLazyCfg = uiStateBatch['lazy_mouse_settings'];
+        if (rawLazyCfg && this.engine?.lazyMouse) {
+            this.engine.lazyMouse.deserialize(rawLazyCfg);
+        }
+        this.lazyMouseUi?.syncUI();
 
         const rawFlushOnSave = uiStateBatch['perf_flush_on_save'];
         this._perfFlushOnSave = (rawFlushOnSave === null || rawFlushOnSave === undefined)
@@ -3156,6 +3255,27 @@ class App {
                             mergedTool._followStrokeDefaultOffV1 = true;
                             changed = true;
                         }
+                        if (!mergedTool._fluidClassicPressOpacV1) {
+                            if (mergedTool.pressureOpacityInfluence === undefined || Math.abs(mergedTool.pressureOpacityInfluence - 1.0) < 1e-4) {
+                                mergedTool.pressureOpacityInfluence = 0.0;
+                            }
+                            const fluidSub = mergedTool.fluidSubtools?.fluid;
+                            if (fluidSub && typeof fluidSub === 'object') {
+                                if (fluidSub.pressureOpacityInfluence === undefined || Math.abs(fluidSub.pressureOpacityInfluence - 1.0) < 1e-4) {
+                                    fluidSub.pressureOpacityInfluence = 0.0;
+                                }
+                                if (fluidSub.tips && typeof fluidSub.tips === 'object') {
+                                    Object.keys(fluidSub.tips).forEach((tid) => {
+                                        const tp = fluidSub.tips[tid];
+                                        if (tp && typeof tp === 'object' && (tp.pressureOpacityInfluence === undefined || Math.abs(tp.pressureOpacityInfluence - 1.0) < 1e-4)) {
+                                            tp.pressureOpacityInfluence = 0.0;
+                                        }
+                                    });
+                                }
+                            }
+                            mergedTool._fluidClassicPressOpacV1 = true;
+                            changed = true;
+                        }
                     } else if (tool === TOOLS.DRY) {
                         if (!mergedTool._dryPressToothCalibratedV1) {
                             if (mergedTool.pressureOpacityInfluence === 0) {
@@ -3250,11 +3370,29 @@ class App {
     // 4. RENDER UI STATE
     this._renderPalette();
     this._initColorSelector();
-    
+    this._initGiDrawer();
+
+    if (this.cameraPerspective) {
+        if (settings && settings['cameraPerspective']) {
+            this.cameraPerspective.deserialize(settings['cameraPerspective'], { silent: true });
+        } else {
+            this.cameraPerspective.enabled = false;
+            this.cameraPerspective.anchorX = 0;
+            this.cameraPerspective.anchorY = 0;
+            this.cameraPerspective.applyPreset('three_quarter_2pt', { silent: true });
+        }
+        this.cameraEditor?.init();
+        this.cameraEditor?.syncUI();
+    }
+
     // Retrieve last color value without triggering a redundant write
-    const lastColor = (settings && settings['lastColor']) || this.palette.baseColors[0];
-    this.setColor(lastColor, { skipSave: true });
-    this._updateHSVFromHex(lastColor);
+    const baseActive = this.palette.baseColors[this.palette.activeIndex] || this.palette.baseColors[0];
+    const effectiveActive = this.palette.getEffectiveHex(baseActive);
+    const lastColor = this.giEngine?.isEnabled()
+        ? effectiveActive
+        : ((settings && settings['lastColor']) || effectiveActive);
+    this.setColor(lastColor, { skipSave: true, baseHex: this.giEngine?.isEnabled() ? baseActive : lastColor });
+    this._updateHSVFromHex(this.giEngine?.isEnabled() ? baseActive : lastColor);
     
     // 5. RESTORE LAST SELECTED TOOL & APPLY BRUSH (Sync UI sliders)
     try {
@@ -3292,7 +3430,7 @@ class App {
 
   _restoreWindowPositions() {
       Object.keys(this.windowPositions).forEach(id => {
-          if (id === 'modal-ref-editor' || id === 'modal-surface-creator' || id === 'modal-color-studio' || id === 'modal-layer-color' || id === 'modal-layer-branches' || id === 'modal-new-project' || id === 'modal-export') return;
+          if (id === 'modal-ref-editor' || id === 'modal-surface-creator' || id === 'modal-color-studio' || id === 'modal-layer-color' || id === 'modal-layer-branches' || id === 'modal-tip-branches' || id === 'modal-camera-editor' || id === 'modal-new-project' || id === 'modal-project-details' || id === 'modal-export') return;
           const el = document.getElementById(id);
           if (!el) return;
 
@@ -3310,13 +3448,14 @@ class App {
   _getPanelDefaultDimensions(id, el) {
       const defaults = {
           'panel-color': [192, 290],
-          'panel-images': [144, 210],
+          'panel-images': [160, 210],
           'panel-brush-tips': [168, 420],
           'panel-layers': [160, 260],
           'panel-touch-shortcuts': [144, 240],
           'panel-settings': [320, 500],
           'panel-advanced-brush': [250, 420],
           'panel-recording': [290, 480],
+          'panel-lazy-mouse': [248, 360],
           'panel-fluid': [216, 360],
           'panel-air': [184, 340],
           'panel-sumi': [196, 390],
@@ -3339,6 +3478,7 @@ class App {
           'panel-settings',
           'panel-advanced-brush',
           'panel-recording',
+          'panel-lazy-mouse',
           'panel-fluid',
           'panel-air',
           'panel-sumi',
@@ -3415,6 +3555,7 @@ class App {
 
       const inlineDefaults = {
           'panel-recording': { left: '340px', top: '180px' },
+          'panel-lazy-mouse': { left: '320px', top: '140px' },
           'panel-fluid': { left: '20px', top: '120px' },
           'panel-air': { left: '20px', top: '120px' },
           'panel-sumi': { left: '20px', top: '120px' },
@@ -3489,6 +3630,24 @@ class App {
         if (e.key === 'Escape') {
           e.preventDefault();
           this.surfaceCreator.close();
+        }
+        return;
+      }
+      if (this.tipBranchesUI && this.tipBranchesUI.isOpen) {
+        const key = e.key.toLowerCase();
+        const hasCtrl = e.ctrlKey || e.metaKey;
+        const activeEl = document.activeElement;
+        const inInput = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
+        if (hasCtrl && key === 'z' && !inInput) {
+          e.preventDefault();
+          if (e.shiftKey) this.tipBranchesUI.redo();
+          else this.tipBranchesUI.undo();
+        } else if (hasCtrl && key === 'y' && !inInput) {
+          e.preventDefault();
+          this.tipBranchesUI.redo();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.tipBranchesUI.closeModal();
         }
         return;
       }
@@ -3725,7 +3884,13 @@ class App {
         case 'z': 
           if (hasCtrl) {
               e.preventDefault();
-              if (this.engine.isDrawing || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
+              if (this.tipManager?.isPanelHovered?.()) {
+                  if (this.tipManager.isDrawingEditor?.()) break;
+                  const changed = e.shiftKey ? this.tipManager.redoEditor() : this.tipManager.undoEditor();
+                  if (changed) this._status(e.shiftKey ? 'TIP REDO' : 'TIP UNDO');
+                  break;
+              }
+              if (this.engine.isDrawing || this.engine.lazyMouse?.isDragging || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
                   break;
               }
               if (e.shiftKey) this.engine.redo();
@@ -3754,14 +3919,21 @@ class App {
           this.settingsPanel.classList.add('hidden');
           document.getElementById('modal-new-project').classList.add('hidden');
           document.getElementById('modal-export').classList.add('hidden');
+          closeProjectDetails();
+          closeProjectContextMenu();
           this.isCapturingTip = false;
-          this.engine.isCapturingTip = false;
-          document.getElementById('capture-reticle').style.display = 'none';
+          this.engine.cancelTipCapture?.();
+          document.getElementById('btn-tip-capture')?.classList.remove('active-btn');
           break;
         case 'y':
           if (hasCtrl) {
               e.preventDefault();
-              if (this.engine.isDrawing || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
+              if (this.tipManager?.isPanelHovered?.()) {
+                  if (this.tipManager.isDrawingEditor?.()) break;
+                  if (this.tipManager.redoEditor()) this._status('TIP REDO');
+                  break;
+              }
+              if (this.engine.isDrawing || this.engine.lazyMouse?.isDragging || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
                   break;
               }
               this.engine.redo();
@@ -3850,13 +4022,82 @@ class App {
     e.target.value = ''; // Clear value
   }
 
+  _initRefScrollControls() {
+      if (this._refScrollBound) return;
+      this._refScrollBound = true;
+      const list = document.getElementById('image-list');
+      const btnUp = document.getElementById('ref-scroll-up');
+      const btnDown = document.getElementById('ref-scroll-down');
+      if (!list) return;
+
+      const startHoldScroll = (dir) => {
+          list.scrollTop += dir * 32;
+          this._updateRefScrollIndicators();
+          let holdTimer = null;
+          let repeatId = null;
+          const stop = () => {
+              if (holdTimer) clearTimeout(holdTimer);
+              if (repeatId) clearInterval(repeatId);
+              window.removeEventListener('pointerup', stop);
+              window.removeEventListener('pointercancel', stop);
+          };
+          holdTimer = setTimeout(() => {
+              repeatId = setInterval(() => {
+                  list.scrollTop += dir * 18;
+                  this._updateRefScrollIndicators();
+              }, 45);
+          }, 220);
+          window.addEventListener('pointerup', stop, { once: true });
+          window.addEventListener('pointercancel', stop, { once: true });
+      };
+
+      btnUp?.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (btnUp.classList.contains('is-disabled')) return;
+          startHoldScroll(-1);
+      });
+      btnDown?.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (btnDown.classList.contains('is-disabled')) return;
+          startHoldScroll(1);
+      });
+      list.addEventListener('scroll', () => {
+          this._updateRefScrollIndicators();
+      }, { passive: true });
+  }
+
+  _updateRefScrollIndicators() {
+      const list = document.getElementById('image-list');
+      const btnUp = document.getElementById('ref-scroll-up');
+      const btnDown = document.getElementById('ref-scroll-down');
+      if (!list || !btnUp || !btnDown) return;
+      const canScroll = list.scrollHeight > list.clientHeight + 2;
+      if (!canScroll) {
+          btnUp.classList.add('hidden');
+          btnDown.classList.add('hidden');
+          btnUp.classList.remove('is-disabled');
+          btnDown.classList.remove('is-disabled');
+          return;
+      }
+      btnUp.classList.remove('hidden');
+      btnDown.classList.remove('hidden');
+      const atTop = list.scrollTop <= 1;
+      const atBottom = (list.scrollTop + list.clientHeight) >= (list.scrollHeight - 1);
+      btnUp.classList.toggle('is-disabled', atTop);
+      btnDown.classList.toggle('is-disabled', atBottom);
+  }
+
   _updateRefImageList() {
+      this._initRefScrollControls();
       const list = document.getElementById('image-list');
       if (!list) return;
       list.innerHTML = '';
       
       if (this.engine.referenceImages.length === 0) {
           list.innerHTML = '<div class="empty-state">Empty</div>';
+          this._updateRefScrollIndicators();
           return;
       }
 
@@ -3937,7 +4178,22 @@ class App {
               palPreview.className = 'ref-mini-palette';
               palPreview.style.marginRight = '6px';
               palPreview.style.flex = '1';
-              
+              palPreview.title = 'Click swatches to pick color; click outer border to select image';
+
+              // Shield inner palette box so gaps between swatches never trigger selecting or dragging this reference image layer
+              const shieldInner = (e) => {
+                  e.stopPropagation();
+              };
+              palPreview.draggable = false;
+              palPreview.addEventListener('pointerdown', shieldInner);
+              palPreview.addEventListener('mousedown', shieldInner);
+              palPreview.addEventListener('touchstart', shieldInner, { passive: true });
+              palPreview.addEventListener('click', shieldInner);
+              palPreview.addEventListener('dragstart', (e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+              });
+
               ref.extractedPalette.forEach(c => {
                   const s = document.createElement('div');
                   s.style.backgroundColor = c;
@@ -3972,6 +4228,7 @@ class App {
 
           list.appendChild(item);
       });
+      requestAnimationFrame(() => this._updateRefScrollIndicators());
   }
 
   _renderPalette() {
@@ -4017,6 +4274,7 @@ class App {
                 const sw = rowEl.children[c];
                 const item = row[c];
                 sw._swatchColor = item.color;
+                sw._baseSwatchColor = item.baseColor || item.color;
                 sw.style.backgroundColor = item.color;
                 sw.style.height = `${swHeight}px`;
                 sw.style.borderRadius = swRadius;
@@ -4045,6 +4303,7 @@ class App {
             if (item.active) swatch.classList.add('active-swatch');
             if (item.locked) swatch.classList.add('locked-swatch');
             swatch._swatchColor = item.color;
+            swatch._baseSwatchColor = item.baseColor || item.color;
             swatch.style.backgroundColor = item.color;
             swatch.style.height = `${swHeight}px`;
             swatch.style.borderRadius = swRadius;
@@ -4053,21 +4312,22 @@ class App {
             swatch.onclick = (e) => {
                 e.stopPropagation();
                 const col = swatch._swatchColor || item.color;
+                const baseCol = swatch._baseSwatchColor || item.baseColor || col;
                 if (item.type === 'main') {
                     this.palette.activeIndex = item.index;
-                    this._updateHSVFromHex(col);
-                    this.setColor(col);
+                    this._updateHSVFromHex(baseCol);
+                    this.setColor(col, { baseHex: baseCol });
                     this._renderPalette();
                     this.paletteStudio?.renderStudioDynamicSections({ includeHeavy: false });
                 } else if (e.shiftKey) {
                     // Shift+Click promotes generated swatch into active main anchor
-                    this.palette.setBaseColor(this.palette.activeIndex, col);
-                    this.setColor(col);
+                    this.palette.setBaseColor(this.palette.activeIndex, baseCol);
+                    this.setColor(col, { baseHex: baseCol });
                     this._renderPalette();
                     this.storage?.saveSetting('palette', this.palette.getSerializedState());
                     this.paletteStudio?.renderStudioDynamicSections({ includeHeavy: false });
                 } else {
-                    this.setColor(col);
+                    this.setColor(col, { baseHex: baseCol });
                 }
             };
 
@@ -4088,14 +4348,255 @@ class App {
     this.paletteStudio?.init();
   }
 
+  _initGiDrawer() {
+    if (this._giDrawerBound) {
+      this._syncGiDrawerUI();
+      return;
+    }
+    this._giDrawerBound = true;
+
+    const drawerEl = document.getElementById('panel-gi-drawer');
+    const toggleArrowEl = drawerEl?.querySelector('.gi-handle-arrow');
+    const btnHandle = document.getElementById('btn-gi-drawer-toggle');
+    const btnBanner = document.getElementById('btn-gi-bar-banner');
+    const btnGiToggle = document.getElementById('btn-gi-toggle');
+    const btnGiDrawerToggle = document.getElementById('btn-gi-drawer-toggle-state');
+    const btnUpload = document.getElementById('btn-gi-upload-skybox');
+    const fileInput = document.getElementById('input-gi-skybox-file');
+    const chkShowBar = document.getElementById('chk-gi-show-bar');
+
+    const toggleDrawer = (e) => {
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      if (!drawerEl || !this.giEngine) return;
+      this.giEngine.drawerOpen = !this.giEngine.drawerOpen;
+      drawerEl.classList.toggle('open', this.giEngine.drawerOpen);
+      if (toggleArrowEl) toggleArrowEl.textContent = this.giEngine.drawerOpen ? '▸' : '◂';
+    };
+
+    if (btnHandle) btnHandle.addEventListener('click', toggleDrawer);
+    if (btnBanner) btnBanner.addEventListener('click', toggleDrawer);
+
+    if (btnGiToggle) {
+      btnGiToggle.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.giEngine?.toggleEnabled();
+      });
+    }
+    if (btnGiDrawerToggle) {
+      btnGiDrawerToggle.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.giEngine?.toggleEnabled();
+      });
+    }
+
+    if (btnUpload && fileInput) {
+      btnUpload.addEventListener('click', (e) => {
+        e.stopPropagation();
+        fileInput.value = '';
+        fileInput.click();
+      });
+      fileInput.addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file || !this.giEngine) return;
+        try {
+          await this.giEngine.addCustomSkyboxFromFile(file);
+          this._renderGiSkyboxList();
+          this._status?.('SKYBOX IMPORTED');
+        } catch (err) {
+          console.error('Skybox import failed:', err);
+          this._status?.('INVALID SKYBOX IMAGE');
+        }
+      });
+    }
+
+    if (chkShowBar) {
+      chkShowBar.addEventListener('change', () => {
+        this.giEngine?.setShowGiBar(chkShowBar.checked);
+      });
+    }
+
+    const sliders = [
+      { id: 'slider-gi-strength', valId: 'val-gi-strength', key: 'strength' },
+      { id: 'slider-gi-haze', valId: 'val-gi-haze', key: 'haze' },
+      { id: 'slider-gi-sun', valId: 'val-gi-sun', key: 'sunInfluence' },
+      { id: 'slider-gi-chroma-clamp', valId: 'val-gi-chroma-clamp', key: 'chromaClamp' }
+    ];
+    sliders.forEach(s => {
+      const inp = document.getElementById(s.id);
+      const valEl = document.getElementById(s.valId);
+      if (!inp) return;
+      inp.addEventListener('input', () => {
+        const v = Number(inp.value) || 0;
+        if (valEl) valEl.textContent = `${Math.round(v)}%`;
+        this.giEngine?.setSliderValue(s.key, v, { persist: false });
+      });
+      inp.addEventListener('change', () => {
+        const v = Number(inp.value) || 0;
+        this.giEngine?.setSliderValue(s.key, v, { persist: true });
+      });
+    });
+
+    this._renderGiSkyboxList();
+    this._syncGiDrawerUI();
+  }
+
+  _syncGiDrawerUI() {
+    if (!this.giEngine) return;
+    const gi = this.giEngine;
+    const sky = gi.getActiveSkybox();
+
+    const bar = document.getElementById('palette-gi-bar');
+    if (bar) bar.classList.toggle('hidden', !gi.showGiBar);
+
+    const img = document.getElementById('img-gi-bar-thumb');
+    const lbl = document.getElementById('lbl-gi-bar-name');
+    if (sky) {
+      const src = sky.dataUrl || sky.url;
+      if (img && img.src !== src) img.src = src;
+      if (lbl) lbl.textContent = `${sky.num}. ${sky.name}`;
+    }
+
+    const btnToggle = document.getElementById('btn-gi-toggle');
+    if (btnToggle) {
+      btnToggle.classList.toggle('gi-on', gi.isEnabled());
+      btnToggle.textContent = gi.isEnabled() ? 'GI: ON' : 'GI: OFF';
+    }
+    const btnDrawerToggle = document.getElementById('btn-gi-drawer-toggle-state');
+    if (btnDrawerToggle) {
+      btnDrawerToggle.classList.toggle('gi-on', gi.isEnabled());
+      btnDrawerToggle.textContent = gi.isEnabled() ? 'GI: ON' : 'GI: OFF';
+    }
+
+    const chkShowBar = document.getElementById('chk-gi-show-bar');
+    if (chkShowBar) chkShowBar.checked = !!gi.showGiBar;
+
+    const sliderPairs = [
+      ['slider-gi-strength', 'val-gi-strength', gi.strength],
+      ['slider-gi-haze', 'val-gi-haze', gi.haze],
+      ['slider-gi-sun', 'val-gi-sun', gi.sunInfluence],
+      ['slider-gi-chroma-clamp', 'val-gi-chroma-clamp', gi.chromaClamp]
+    ];
+    sliderPairs.forEach(([sid, vid, v]) => {
+      const inp = document.getElementById(sid);
+      const valEl = document.getElementById(vid);
+      if (inp && document.activeElement !== inp) inp.value = String(Math.round(v));
+      if (valEl) valEl.textContent = `${Math.round(v)}%`;
+    });
+
+    const cards = document.querySelectorAll('#gi-skybox-list .gi-skybox-card');
+    if (cards.length) {
+      cards.forEach(c => {
+        c.classList.toggle('active', c.dataset.skyboxId === gi.activeSkyboxId);
+      });
+    }
+  }
+
+  _renderGiSkyboxList() {
+    const list = document.getElementById('gi-skybox-list');
+    if (!list || !this.giEngine) return;
+    const all = this.giEngine.getAllSkyboxes();
+    list.innerHTML = '';
+
+    all.forEach(sky => {
+      const card = document.createElement('div');
+      card.className = 'gi-skybox-card' + (sky.id === this.giEngine.activeSkyboxId ? ' active' : '');
+      card.dataset.skyboxId = sky.id;
+      card.title = `${sky.num}. ${sky.name}`;
+
+      const thumb = document.createElement('img');
+      thumb.src = sky.dataUrl || sky.url;
+      thumb.alt = sky.name;
+
+      const scrim = document.createElement('span');
+      scrim.className = 'gi-skybox-card-scrim';
+
+      const name = document.createElement('span');
+      name.className = 'gi-skybox-card-name';
+      name.textContent = `${sky.num}. ${sky.name}`;
+
+      const right = document.createElement('span');
+      right.className = 'gi-skybox-card-right';
+      const swatches = sky.stats?.swatches || sky.fallback?.swatches || [];
+      swatches.slice(0, 4).forEach(hex => {
+        const chip = document.createElement('i');
+        chip.className = 'gi-skybox-chip';
+        chip.style.backgroundColor = hex;
+        right.appendChild(chip);
+      });
+
+      if (sky.custom) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'gi-skybox-del';
+        delBtn.textContent = '×';
+        delBtn.title = 'Remove Custom Skybox';
+        delBtn.onclick = (e) => {
+          e.stopPropagation();
+          this.giEngine?.removeCustomSkybox(sky.id);
+          this._renderGiSkyboxList();
+        };
+        right.appendChild(delBtn);
+      }
+
+      card.append(thumb, scrim, name, right);
+      card.onclick = () => {
+        this.giEngine?.setActiveSkybox(sky.id);
+      };
+      list.appendChild(card);
+    });
+  }
+
+  _updateGiSkyboxCardSwatches(entryId) {
+    if (!entryId || !this.giEngine) return;
+    const sky = this.giEngine.getSkyboxById(entryId);
+    const list = document.getElementById('gi-skybox-list');
+    if (!sky || !list) return;
+    const card = list.querySelector(`.gi-skybox-card[data-skybox-id="${CSS.escape(entryId)}"]`);
+    if (!card) return;
+    const chips = card.querySelectorAll('.gi-skybox-chip');
+    const swatches = sky.stats?.swatches || sky.fallback?.swatches || [];
+    for (let i = 0; i < chips.length && i < swatches.length; i++) {
+      chips[i].style.backgroundColor = swatches[i];
+    }
+  }
+
+  _onGiChanged(meta = {}) {
+    if (meta?.swatchesUpdated) {
+      if (meta.entryId) {
+        this._updateGiSkyboxCardSwatches(meta.entryId);
+      } else {
+        this._renderGiSkyboxList();
+      }
+    }
+    this._syncGiDrawerUI();
+    const shouldUpdatePalette = !!(
+      meta?.toggled ||
+      meta?.activeAffected ||
+      (!meta || Object.keys(meta).length === 0)
+    );
+    if (!shouldUpdatePalette) return;
+
+    this._renderPalette();
+    const baseActive = this.palette.baseColors[this.palette.activeIndex] || this.palette.baseColors[0];
+    const effActive = this.palette.getEffectiveHex(baseActive);
+    this.setColor(effActive, { skipSave: true, baseHex: baseActive });
+    if (this.paletteStudio?.isOpen()) {
+      this.paletteStudio.renderStudioDynamicSections({ includeHeavy: false });
+    }
+  }
+
   _applyHSV() {
     const rgb = hsvToRgb(this.hsv.h, this.hsv.s, this.hsv.v);
     const hex = rgbToHex(rgb.r, rgb.g, rgb.b);
 
     this.palette.setBaseColor(this.palette.activeIndex, hex);
-    this.setColor(hex);
+    const effHex = this.palette.getEffectiveHex(hex);
+    this.setColor(effHex, { baseHex: hex });
     this._renderPalette();
-    this._updateColorUI();
+    this._updateColorUI({ pickerHex: hex, displayHex: effHex });
     this.palette.saveProjectPalette(this.currentProjectId);
     this.paletteStudio?.renderStudioDynamicSections();
   }
@@ -4103,12 +4604,13 @@ class App {
   _updateHSVFromHex(hex) {
     const rgb = hexToRgb(hex);
     this.hsv = rgbToHsv(rgb.r, rgb.g, rgb.b);
-    this._updateColorUI();
+    this._updateColorUI({ pickerHex: hex, displayHex: this.engine?.brush?.color || hex });
   }
 
   _updateColorUI(opts = {}) {
     if (this.paletteStudio && this.paletteStudio._initialized) {
-        this.paletteStudio.syncColorUI(this.engine?.brush?.color || this.palette.baseColors[this.palette.activeIndex], opts);
+        const pickerTarget = opts.pickerHex || this.palette.baseColors[this.palette.activeIndex] || this.engine?.brush?.color;
+        this.paletteStudio.syncColorUI(pickerTarget, opts);
         return;
     }
     const svPicker = document.getElementById('sv-picker');
@@ -4344,7 +4846,7 @@ class App {
                 : '';
         }
 
-        const defOpInf = (isSmudge || isWire || isSumi) ? 0.0 : 1.0;
+        const defOpInf = (isSmudge || isWire || isSumi || (isFluid && activeFluidMode === 'fluid')) ? 0.0 : 1.0;
         setValSlider('settings-pressure-opacity-influence', 'pressure-opacity-val', getVal('pressureOpacityInfluence', defOpInf), (v) => v.toFixed(1));
         setValSlider('settings-pressure-size-influence', 'pressure-size-val', getVal('pressureSizeInfluence', 1.0), (v) => v.toFixed(1));
         setValSlider('adv-speed-max', 'adv-speed-max-val', getVal('speedMax', 5.0), (v) => v.toFixed(1));
@@ -4433,8 +4935,9 @@ class App {
         syncAirUi('adv-air-pressure-flow', 'adv-air-pressure-flow-val', 'airPressureFlow', 35);
 
         const airUseH = !!getVal('airUseHeightmap', false);
-        const airHSrc = getVal('airHeightSource', 'surface') === 'layer' ? 'layer' : 'surface';
-        const airHSrcLbl = airHSrc === 'layer' ? 'LAYER' : 'SURFACE';
+        const rawAirHSrc = getVal('airHeightSource', 'surface');
+        const airHSrc = (rawAirHSrc === 'layer' || rawAirHSrc === 'composite') ? rawAirHSrc : 'surface';
+        const airHSrcLbl = airHSrc === 'composite' ? 'COMPOSITE' : (airHSrc === 'layer' ? 'LAYER' : 'SURFACE');
         const chkAirH = el('chk-air-use-heightmap');
         const advChkAirH = el('adv-air-use-heightmap');
         const btnAirSrc = el('btn-air-height-source');
@@ -4581,8 +5084,9 @@ class App {
         if (chkSumiFollow) chkSumiFollow.checked = !!getVal('sumiFollowStroke', false);
 
         const sumiUseH = !!getVal('sumiUseHeightmap', false);
-        const sumiHSrc = getVal('sumiHeightSource', 'surface') === 'layer' ? 'layer' : 'surface';
-        const sumiHSrcLbl = sumiHSrc === 'layer' ? 'LAYER' : 'SURFACE';
+        const rawSumiHSrc = getVal('sumiHeightSource', 'surface');
+        const sumiHSrc = (rawSumiHSrc === 'layer' || rawSumiHSrc === 'composite') ? rawSumiHSrc : 'surface';
+        const sumiHSrcLbl = sumiHSrc === 'composite' ? 'COMPOSITE' : (sumiHSrc === 'layer' ? 'LAYER' : 'SURFACE');
         const chkSumiH = el('chk-sumi-use-heightmap');
         const advChkSumiH = el('adv-sumi-use-heightmap');
         const btnSumiSrc = el('btn-sumi-height-source');
@@ -4631,7 +5135,8 @@ class App {
 
     if (isDryMedia) {
         const dryUseH = !!getVal('sumiUseHeightmap', false);
-        const dryHSrc = getVal('sumiHeightSource', 'surface') === 'layer' ? 'layer' : 'surface';
+        const rawDryHSrc = getVal('sumiHeightSource', 'surface');
+        const dryHSrc = (rawDryHSrc === 'layer' || rawDryHSrc === 'composite') ? rawDryHSrc : 'surface';
         if (this.engine?.brush) {
             this.engine.brush.sumiUseHeightmap = dryUseH;
             this.engine.brush.sumiHeightSource = dryHSrc;
@@ -4712,7 +5217,7 @@ class App {
             wireMinDist: settings.wireMinDist ?? 0.5,
             spacing: settings.spacing ?? 0.05,
             pressureEnabled: settings.pressureEnabled ?? true,
-            pressureOpacityInfluence: settings.pressureOpacityInfluence ?? (isSumiTool ? 0.0 : 1.0),
+            pressureOpacityInfluence: settings.pressureOpacityInfluence ?? ((isSumiTool || (isFluidTool && activeFluidMode === 'fluid')) ? 0.0 : 1.0),
             pressureSizeInfluence: settings.pressureSizeInfluence ?? 1.0,
             jitterSize: settings.jitterSize ?? 0,
             jitterAngle: settings.jitterAngle ?? 0,
@@ -4823,6 +5328,32 @@ class App {
             dryToolConfigs: settings.dryToolConfigs || getDefaultDryToolConfigs(),
             dryAutoSharpen: !!settings.dryAutoSharpen
         };
+        if (genIdx >= 0) {
+            const preset = this.tipManager?.generatedTips?.[genIdx]?.presetOverrides;
+            if (preset && typeof preset === 'object') {
+                const targetTip = settings.tips[tipId];
+                const isSmudgeOrEraser = (this.activeTool === TOOLS.SMUDGE || this.activeTool === TOOLS.ERASER);
+                const isSumiOrDry = (isSumiTool || isDryTool);
+                const isWire = (this.activeTool === TOOLS.WIREFRAME);
+                const colorKeys = new Set(['jitterHue', 'speedValue', 'speedHue']);
+                const impastoKeys = new Set(['paintHeight', 'oiliness']);
+                const sumiDrySkipKeys = new Set([
+                    'opacity', 'flow', 'spacing', 'jitterSize', 'jitterAngle', 'jitterPos', 'jitterHue',
+                    'paintHeight', 'oiliness', 'airbrush', 'brushSharpen'
+                ]);
+                Object.entries(preset).forEach(([pk, pv]) => {
+                    if (pv === undefined) return;
+                    if (isSmudgeOrEraser && (colorKeys.has(pk) || impastoKeys.has(pk) || pk === 'pressureOpacityInfluence')) return;
+                    if (isSumiOrDry && sumiDrySkipKeys.has(pk)) return;
+                    if (isWire && (impastoKeys.has(pk) || pk === 'airbrush' || pk === 'pressureOpacityInfluence')) return;
+                    if ((pk === 'fluidity' || pk === 'fluidTurb') && !isFluidTool) return;
+                    if (pk === 'airGranulation' && this.activeTool !== TOOLS.AIR) return;
+                    if (pk === 'dryRandomness' && !isDryTool) return;
+                    if (pk === 'sumiSplit' && !isSumiTool) return;
+                    targetTip[pk] = pv;
+                });
+            }
+        }
     }
     const existingTip = settings.tips[tipId];
     Object.keys(settings).forEach((k) => {
@@ -5152,8 +5683,35 @@ class App {
     }
   }
 
+  _syncExclusiveToolSubPanels(tool, prevTool = null) {
+    const panelFluid = document.getElementById('panel-fluid');
+    const panelAir = document.getElementById('panel-air');
+    const panelSumi = document.getElementById('panel-sumi');
+    if (tool !== TOOLS.FLUID && (prevTool === TOOLS.FLUID || (panelFluid && !panelFluid.classList.contains('hidden')))) {
+        deactivateFluidPaint(this);
+    }
+    if (tool !== TOOLS.AIR && (prevTool === TOOLS.AIR || (panelAir && !panelAir.classList.contains('hidden')))) {
+        deactivateAirPaint(this);
+    }
+    if (tool !== TOOLS.SUMI && (prevTool === TOOLS.SUMI || (tool !== TOOLS.DRY && panelSumi && !panelSumi.classList.contains('hidden')))) {
+        deactivateSumiPaint(this, tool);
+    }
+    if (tool !== TOOLS.DRY && (prevTool === TOOLS.DRY || (tool !== TOOLS.SUMI && panelSumi && !panelSumi.classList.contains('hidden')))) {
+        deactivateDryPaint(this, tool);
+    }
+    if (tool !== TOOLS.SUMI && tool !== TOOLS.DRY && panelSumi && !panelSumi.classList.contains('hidden')) {
+        panelSumi.classList.add('hidden');
+    }
+    if (tool !== TOOLS.LASSO) {
+        if (!this._selectionPanelPinned && !this.stencilManager?.state?.overlayVisible) {
+            deactivateSelectionPanel(this);
+        }
+    }
+  }
+
   setTool(tool, force = false, opts = {}) {
     if (this.activeTool === tool && !force) {
+      this._syncExclusiveToolSubPanels(tool);
       if (typeof opts.onLoaded === 'function') opts.onLoaded();
       return;
     }
@@ -5182,23 +5740,7 @@ class App {
     }
 
     // Deactivate outgoing tool panels & active tool buffers BEFORE loading incoming tool state
-    if (prevTool === TOOLS.FLUID && tool !== TOOLS.FLUID) {
-        deactivateFluidPaint(this);
-    }
-    if (prevTool === TOOLS.AIR && tool !== TOOLS.AIR) {
-        deactivateAirPaint(this);
-    }
-    if (prevTool === TOOLS.SUMI && tool !== TOOLS.SUMI) {
-        deactivateSumiPaint(this, tool);
-    }
-    if (prevTool === TOOLS.DRY && tool !== TOOLS.DRY) {
-        deactivateDryPaint(this, tool);
-    }
-    if (tool !== TOOLS.LASSO) {
-        if (!this._selectionPanelPinned && !this.stencilManager?.state?.overlayVisible) {
-            deactivateSelectionPanel(this);
-        }
-    }
+    this._syncExclusiveToolSubPanels(tool, prevTool);
 
     if (
         this._perfFlushOnToolChange === true &&
@@ -5346,7 +5888,7 @@ class App {
         this.engine.brush.pressureEnabled = settings.pressureEnabled ?? true;
         this.engine.brush.pressureInfluence = (tool === TOOLS.LIQUIFY) ? 0.0 : (settings.pressureInfluence ?? 1.0);
         this.engine.brush.pressureSizeInfluence = (tool === TOOLS.LIQUIFY) ? 0.0 : (settings.pressureSizeInfluence ?? 1.0);
-        this.engine.brush.pressureOpacityInfluence = (tool === TOOLS.LIQUIFY) ? 0.0 : (settings.pressureOpacityInfluence ?? (tool === TOOLS.SUMI ? 0.0 : 1.0));
+        this.engine.brush.pressureOpacityInfluence = (tool === TOOLS.LIQUIFY) ? 0.0 : (settings.pressureOpacityInfluence ?? ((tool === TOOLS.SUMI || (tool === TOOLS.FLUID && (oilSettings?.mode || 'fluid') === 'fluid')) ? 0.0 : 1.0));
         this._updateBrushSettingsUI(tool);
     }
     
@@ -5395,18 +5937,19 @@ class App {
     }
   }
 
-  setColor(color, { skipSave = false, preserveHsv = false, deferUi = false } = {}) {
+  setColor(color, { skipSave = false, preserveHsv = false, deferUi = false, baseHex = null } = {}) {
     this.engine.brush.color = color;
     const preview = document.getElementById('current-color-preview');
     if (preview) preview.style.backgroundColor = color;
     
     if (!skipSave && this.storage) this.storage.saveSetting('lastColor', color);
 
+    const pickerTarget = baseHex || color;
     if (!preserveHsv) {
-        const rgb = hexToRgb(color);
+        const rgb = hexToRgb(pickerTarget);
         this.hsv = rgbToHsv(rgb.r, rgb.g, rgb.b);
     }
-    this._updateColorUI({ deferUi });
+    this._updateColorUI({ deferUi, pickerHex: pickerTarget, displayHex: color });
     this.scheduleTipWarmup(50);
     if (this.activeTool === TOOLS.FLUID && oilSettings.mode !== 'fluid') {
         renderOilBristlePreview(this.engine);
@@ -5705,6 +6248,10 @@ class App {
         }
         if (settings.tips && settings.tips[tipId]) {
             delete settings.tips[tipId];
+        }
+        if (genIdx >= 0 && this.tipManager?.generatedTips?.[genIdx]) {
+            this.tipManager.generatedTips[genIdx].presetOverrides = null;
+            this.tipManager.generatedTips[genIdx]._settingsDirty = true;
         }
     }
 
