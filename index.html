@@ -3199,12 +3199,27 @@
 
                 <!-- Educational Diagnostics: Blur Zone (DOF) + Light Intake (EV) + Perspective Character -->
                 <div class="cam-diagnostics-grid">
+                    <div class="cam-info-card cam-info-card-wide cam-optics-scene-card">
+                        <div class="cam-optics-scene-wrap">
+                            <canvas id="cam-optics-scene-preview" width="960" height="420" role="img" aria-label="Illustrative camera preview showing a roadside post and sign, road, mountains, and sun with live depth-of-field and exposure"></canvas>
+                            <div class="cam-optics-hud" aria-hidden="true">
+                                <div class="cam-optics-hud-row">
+                                    <span id="cam-optics-near" class="cam-optics-hud-pill cam-optics-near">NEAR [1.2M]</span>
+                                    <span id="cam-optics-mid" class="cam-optics-hud-pill cam-optics-mid">MID [5.0M]</span>
+                                    <span id="cam-optics-far" class="cam-optics-hud-pill cam-optics-far">FAR [∞]</span>
+                                </div>
+                                <div class="cam-optics-hud-row">
+                                    <span id="cam-optics-radiance" class="cam-optics-hud-pill">SUN RADIANCE</span>
+                                    <span id="cam-optics-snr" class="cam-optics-hud-pill">SNR</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                     <div class="cam-info-card">
                         <div class="cam-info-head">
                             <span>DEPTH OF FIELD</span>
                             <span id="cam-diag-dof-badge" class="cam-diag-badge">f/5.6 · 4.0M</span>
                         </div>
-                        <canvas id="cam-diag-dof-preview" class="cam-optics-preview" width="480" height="128" role="img" aria-label="Illustrative depth-of-field preview"></canvas>
                         <div id="cam-diag-dof-text" class="cam-info-body">Loading optical solver...</div>
                     </div>
                     <div class="cam-info-card">
@@ -3212,7 +3227,6 @@
                             <span>LIGHT</span>
                             <span id="cam-diag-ev-badge" class="cam-diag-badge">EV 12.1</span>
                         </div>
-                        <canvas id="cam-diag-light-preview" class="cam-optics-preview" width="480" height="128" role="img" aria-label="Illustrative exposure and sensor-light preview"></canvas>
                         <div class="cam-ev-meter-track">
                             <div id="cam-diag-ev-fill" class="cam-ev-meter-fill"></div>
                         </div>
