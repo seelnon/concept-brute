@@ -111,6 +111,7 @@ export class TimelapseRecorder {
     this._flushPromise = null;
     this._maxBufferedRawFrames = 6;
     this._pendingGpuCapture = false;
+    this._pendingDrawCapture = false;
     this._dirtyPageVersions = new Map();
     this._persistedPageCount = 0;
     this._legacyNeedsPageMigration = false;
@@ -200,7 +201,8 @@ export class TimelapseRecorder {
       this._hasUnsavedChanges ||
       this._dirtyPageVersions.size > 0 ||
       this._hasBufferedFrames() ||
-      this._pendingGpuCapture
+      this._pendingGpuCapture ||
+      this._pendingDrawCapture
     );
   }
 
@@ -416,6 +418,7 @@ export class TimelapseRecorder {
     this._disposeWorkCanvas();
     this._revokePreviewObjectUrl();
     this._pendingGpuCapture = false;
+    this._pendingDrawCapture = false;
     this.sessionId = 'REC-' + new Date().toISOString().replace(/[-:T]/g, '').slice(2, 14);
     this.frames = [];
     this.currentFrameIdx = 0;
@@ -821,6 +824,10 @@ export class TimelapseRecorder {
     this.strokeCounter++;
     if (this.strokeCounter >= this.strideInterval) {
       this.strokeCounter = 0;
+      this._pendingDrawCapture = false;
+      this.captureFrame();
+    } else if (this._pendingDrawCapture && !(this.engine && this.engine.isDrawing)) {
+      this._pendingDrawCapture = false;
       this.captureFrame();
     }
   }
@@ -837,22 +844,32 @@ export class TimelapseRecorder {
     this.strokeCounter++;
     if (this.strokeCounter >= this.strideInterval) {
       this.strokeCounter = 0;
+      this._pendingDrawCapture = false;
       this.captureFrame();
     }
   }
 
   captureFrame() {
     try {
+      if (this.engine && this.engine.isDrawing) {
+        this._pendingDrawCapture = true;
+        return;
+      }
       if (this.engine && typeof this.engine.hasPendingGpuCommits === 'function' && this.engine.hasPendingGpuCommits()) {
         if (!this._pendingGpuCapture) {
           this._pendingGpuCapture = true;
           this.engine.whenGpuCommitsDone(() => {
             this._pendingGpuCapture = false;
+            if (this.engine && this.engine.isDrawing) {
+              this._pendingDrawCapture = true;
+              return;
+            }
             this.captureFrame();
           });
         }
         return;
       }
+      this._pendingDrawCapture = false;
 
       let cropX = 0;
       let cropY = 0;

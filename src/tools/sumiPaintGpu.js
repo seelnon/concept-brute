@@ -5020,6 +5020,18 @@ export class GpuSumiSolver {
     }
 
     // 3. Direct GPU blit of texOutput interior directly onto chunk.gpuTextures[layer]
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.hasPending && queue.hasPending()) {
+      for (let cx = sCX; cx <= eCX; cx++) {
+        for (let cy = sCY; cy <= eCY; cy++) {
+          const chunk = engine.isStatic ? engine._getChunk(0, 0) : engine._getChunk(cx, cy);
+          if (chunk && (!chunk.gpuTextures || !chunk.gpuTextures[layer] || !chunk.gpuDirty || chunk.gpuDirty[layer])) {
+            this._flushPendingCommitForChunk(engine, chunk, layer);
+          }
+        }
+      }
+    }
+
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.gpuRenderer.vao);
     gl.useProgram(this.progRectMap);
@@ -7112,6 +7124,17 @@ export class GpuSumiSolver {
     }
   }
 
+  _flushPendingCommitForChunk(engine, chunk, layer) {
+    if (!engine || !chunk) return false;
+    const queue = this.gpuRenderer?.commitQueue;
+    if (!queue || typeof queue.hasPendingForChunk !== 'function') return false;
+    const projId = engine.currentProjectId || this.projectId || 'default';
+    const cx = engine.isStatic ? 0 : (chunk.cx | 0);
+    const cy = engine.isStatic ? 0 : (chunk.cy | 0);
+    if (!queue.hasPendingForChunk(cx, cy, layer, projId)) return false;
+    return queue.flushForChunk(engine, cx, cy, layer, projId);
+  }
+
   _tileNeedsGpuBackup(engine, chunk, layer, tile) {
     if (!chunk || !chunk.gpuTextures || !chunk.gpuTextures[layer]) return false;
     if (chunk.gpuDirty && chunk.gpuDirty[layer]) return false;
@@ -7123,18 +7146,26 @@ export class GpuSumiSolver {
     const wy1 = wy0 + TILE_SIZE;
     let hasOverlap = false;
     const queue = this.gpuRenderer?.commitQueue;
-    if (queue && queue.hasPendingForOwner(this)) {
-      queue.forEachInFlightForOwner(this, (job) => {
-        if (hasOverlap || job.layer !== layer) return;
-        if (
-          job.worldMinX < wx1 &&
-          (job.worldMinX + job.worldW) > wx0 &&
-          job.worldMinY < wy1 &&
-          (job.worldMinY + job.worldH) > wy0
-        ) {
-          hasOverlap = true;
-        }
-      });
+    if (queue) {
+      const projId = (engine && engine.currentProjectId) || this.projectId || 'default';
+      const cx = (engine && engine.isStatic) ? 0 : (chunk.cx | 0);
+      const cy = (engine && engine.isStatic) ? 0 : (chunk.cy | 0);
+      if (typeof queue.hasPendingForChunk === 'function' && queue.hasPendingForChunk(cx, cy, layer, projId)) {
+        return true;
+      }
+      if (queue.hasPendingForOwner(this)) {
+        queue.forEachInFlightForOwner(this, (job) => {
+          if (hasOverlap || job.layer !== layer) return;
+          if (
+            job.worldMinX < wx1 &&
+            (job.worldMinX + job.worldW) > wx0 &&
+            job.worldMinY < wy1 &&
+            (job.worldMinY + job.worldH) > wy0
+          ) {
+            hasOverlap = true;
+          }
+        });
+      }
     }
     return hasOverlap;
   }
@@ -7159,18 +7190,26 @@ export class GpuSumiSolver {
 
     let hasOverlap = false;
     const queue = this.gpuRenderer?.commitQueue;
-    if (queue && queue.hasPendingForOwner(this)) {
-      queue.forEachInFlightForOwner(this, (job) => {
-        if (hasOverlap || job.layer !== layer) return;
-        if (
-          job.worldMinX < rx &&
-          (job.worldMinX + job.worldW) > lx &&
-          job.worldMinY < by &&
-          (job.worldMinY + job.worldH) > ly
-        ) {
-          hasOverlap = true;
-        }
-      });
+    if (queue) {
+      const projId = (engine && engine.currentProjectId) || this.projectId || 'default';
+      const cx = isStatic ? 0 : (chunk.cx | 0);
+      const cy = isStatic ? 0 : (chunk.cy | 0);
+      if (typeof queue.hasPendingForChunk === 'function' && queue.hasPendingForChunk(cx, cy, layer, projId)) {
+        return true;
+      }
+      if (queue.hasPendingForOwner(this)) {
+        queue.forEachInFlightForOwner(this, (job) => {
+          if (hasOverlap || job.layer !== layer) return;
+          if (
+            job.worldMinX < rx &&
+            (job.worldMinX + job.worldW) > lx &&
+            job.worldMinY < by &&
+            (job.worldMinY + job.worldH) > ly
+          ) {
+            hasOverlap = true;
+          }
+        });
+      }
     }
     return hasOverlap;
   }
@@ -9191,6 +9230,18 @@ export class GpuSumiSolver {
     const sCY = engine.isStatic ? 0 : Math.floor(wy / engine.chunkSize);
     const eCY = engine.isStatic ? 0 : Math.floor((wy + TILE_SIZE - 1) / engine.chunkSize);
 
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.hasPending && queue.hasPending()) {
+      for (let cx = sCX; cx <= eCX; cx++) {
+        for (let cy = sCY; cy <= eCY; cy++) {
+          const chunk = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(`${cx},${cy}`);
+          if (chunk && (!chunk.gpuTextures || !chunk.gpuTextures[layer] || !chunk.gpuDirty || chunk.gpuDirty[layer])) {
+            this._flushPendingCommitForChunk(engine, chunk, layer);
+          }
+        }
+      }
+    }
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.texTileBaseTmp.fbo);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(this.progRectMap);
@@ -10328,6 +10379,23 @@ export class GpuSumiSolver {
     const eCX = engine.isStatic ? 0 : Math.floor((dstX + dstW - 1) / engine.chunkSize);
     const sCY = engine.isStatic ? 0 : Math.floor(dstY / engine.chunkSize);
     const eCY = engine.isStatic ? 0 : Math.floor((dstY + dstH - 1) / engine.chunkSize);
+
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.hasPending && queue.hasPending()) {
+      for (let cx = sCX; cx <= eCX; cx++) {
+        for (let cy = sCY; cy <= eCY; cy++) {
+          const chunk = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(`${cx},${cy}`);
+          if (chunk && (!chunk.gpuTextures || !chunk.gpuTextures[layer] || !chunk.gpuDirty || chunk.gpuDirty[layer])) {
+            this._flushPendingCommitForChunk(engine, chunk, layer);
+          }
+        }
+      }
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindVertexArray(this.gpuRenderer.vao);
+      gl.viewport(0, 0, tr, tr);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo);
+    }
 
     let hasAnyChunkPixels = false;
     gl.useProgram(this.progRectMap);
