@@ -1,5 +1,133 @@
 // Interactive Camera Scene Editor Modal + Reference Slot + Canvas Settings Controller
-import { CAMERA_PRESETS, SHUTTER_OPTIONS } from './cameraPerspective.js';
+import { CAMERA_PRESETS, SENSOR_FORMATS, SHUTTER_OPTIONS } from './cameraPerspective.js';
+
+function drawOpticsThumbnail(canvas, camera, diag, exposurePreview) {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const width = canvas.width;
+  const height = canvas.height;
+  const sensor = SENSOR_FORMATS[camera.sensorFormat] || SENSOR_FORMATS.full_frame;
+  const sensorWidthMm = sensor.widthMm || 36;
+  const focalLengthM = Math.max(0.008, camera.focalLengthMm / 1000);
+  const focusDistanceM = Math.max(focalLengthM + 0.05, camera.focusDistanceM);
+  const fNumber = Math.max(1.2, camera.aperture);
+  const exposureBrightness = exposurePreview
+    ? Math.max(0.3, Math.min(2.4, Math.pow(2, (12 - diag.evCamera) * 0.45)))
+    : 1;
+  const blurForDistance = (distanceM) => {
+    const objectDistanceM = Math.max(focalLengthM + 0.05, distanceM);
+    const cocMm = Math.abs(objectDistanceM - focusDistanceM) / objectDistanceM *
+      (focalLengthM * focalLengthM / (fNumber * (focusDistanceM - focalLengthM))) * 1000;
+    return Math.min(12, (cocMm / sensorWidthMm) * width);
+  };
+  const drawLayer = (blurPx, draw) => {
+    ctx.save();
+    ctx.filter = [
+      exposurePreview ? `brightness(${exposureBrightness.toFixed(2)})` : '',
+      blurPx > 0.15 ? `blur(${blurPx.toFixed(1)}px)` : ''
+    ].filter(Boolean).join(' ') || 'none';
+    draw();
+    ctx.restore();
+  };
+
+  ctx.clearRect(0, 0, width, height);
+  drawLayer(0, () => {
+    const sky = ctx.createLinearGradient(0, 0, 0, height);
+    sky.addColorStop(0, '#28465f');
+    sky.addColorStop(1, '#a9bdba');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = '#324b4d';
+    ctx.fillRect(0, height * 0.69, width, height * 0.31);
+  });
+
+  drawLayer(blurForDistance(600), () => {
+    const sunGlow = ctx.createRadialGradient(width * 0.78, height * 0.22, 2, width * 0.78, height * 0.22, height * 0.42);
+    sunGlow.addColorStop(0, 'rgba(255,244,198,0.95)');
+    sunGlow.addColorStop(1, 'rgba(255,220,150,0)');
+    ctx.fillStyle = sunGlow;
+    ctx.fillRect(width * 0.48, 0, width * 0.52, height * 0.72);
+    ctx.fillStyle = '#f8e6ae';
+    ctx.beginPath();
+    ctx.arc(width * 0.78, height * 0.23, height * 0.08, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#526e73';
+    ctx.beginPath();
+    ctx.moveTo(0, height * 0.66);
+    ctx.lineTo(width * 0.18, height * 0.3);
+    ctx.lineTo(width * 0.34, height * 0.58);
+    ctx.lineTo(width * 0.52, height * 0.25);
+    ctx.lineTo(width * 0.78, height * 0.66);
+    ctx.lineTo(width, height * 0.4);
+    ctx.lineTo(width, height * 0.74);
+    ctx.closePath();
+    ctx.fill();
+  });
+
+  drawLayer(blurForDistance(5), () => {
+    ctx.fillStyle = '#647d5a';
+    ctx.beginPath();
+    ctx.moveTo(0, height * 0.67);
+    ctx.quadraticCurveTo(width * 0.4, height * 0.54, width * 0.68, height * 0.68);
+    ctx.quadraticCurveTo(width * 0.84, height * 0.72, width, height * 0.6);
+    ctx.lineTo(width, height);
+    ctx.lineTo(0, height);
+    ctx.closePath();
+    ctx.fill();
+
+    const signX = width * 0.53;
+    const signY = height * 0.53;
+    ctx.strokeStyle = '#4d4031';
+    ctx.lineWidth = Math.max(2, width * 0.009);
+    ctx.beginPath();
+    ctx.moveTo(signX, signY + height * 0.08);
+    ctx.lineTo(signX, height * 0.9);
+    ctx.stroke();
+    ctx.fillStyle = '#d9b866';
+    ctx.fillRect(signX - width * 0.075, signY - height * 0.11, width * 0.15, height * 0.18);
+    ctx.strokeStyle = '#4d4031';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(signX - width * 0.075, signY - height * 0.11, width * 0.15, height * 0.18);
+  });
+
+  drawLayer(blurForDistance(1.2), () => {
+    ctx.fillStyle = '#263d35';
+    ctx.beginPath();
+    ctx.moveTo(0, height);
+    ctx.lineTo(0, height * 0.56);
+    ctx.quadraticCurveTo(width * 0.12, height * 0.31, width * 0.24, height * 0.57);
+    ctx.lineTo(width * 0.31, height);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#253b32';
+    ctx.lineWidth = Math.max(2, width * 0.01);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(width * 0.84, height);
+    ctx.quadraticCurveTo(width * 0.89, height * 0.72, width * 0.98, height * 0.52);
+    ctx.moveTo(width * 0.9, height * 0.78);
+    ctx.lineTo(width * 0.79, height * 0.65);
+    ctx.moveTo(width * 0.91, height * 0.7);
+    ctx.lineTo(width, height * 0.58);
+    ctx.stroke();
+  });
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,12,16,0.72)';
+  ctx.fillRect(0, height - 19, width, 19);
+  ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#d9e6ef';
+  if (exposurePreview) {
+    const isoStops = Math.log2(Math.max(100, camera.iso) / 100);
+    ctx.fillText(`SCENE LIGHT  ·  EV ${diag.evCamera.toFixed(1)}  ·  ISO ${camera.iso} (+${isoStops.toFixed(1)} STOPS)`, 10, height - 9);
+  } else {
+    ctx.fillText(`NEAR 1.2M                 FOCUS ${camera.focusDistanceM.toFixed(1)}M                 FAR ∞`, 10, height - 9);
+  }
+  ctx.restore();
+}
 
 export class CameraEditorController {
   constructor(app, cameraEngine) {
@@ -19,6 +147,8 @@ export class CameraEditorController {
     this.modal = document.getElementById('modal-camera-editor');
     this.handle = document.getElementById('handle-camera-editor');
     this.previewCanvas = document.getElementById('cam-editor-preview');
+    this.dofPreviewCanvas = document.getElementById('cam-diag-dof-preview');
+    this.lightPreviewCanvas = document.getElementById('cam-diag-light-preview');
 
     // Reference panel persistent CAMERA layer row
     this.refSlot = document.getElementById('ref-camera-slot');
@@ -559,6 +689,8 @@ export class CameraEditorController {
     if (this.isOpen) {
       c.renderSceneEditorPreview(this.previewCanvas, this.app?.engine);
       const diag = c.computeOpticalReadout();
+      drawOpticsThumbnail(this.dofPreviewCanvas, c, diag, false);
+      drawOpticsThumbnail(this.lightPreviewCanvas, c, diag, true);
 
       const dofBadge = document.getElementById('cam-diag-dof-badge');
       const dofText = document.getElementById('cam-diag-dof-text');

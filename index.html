@@ -3201,16 +3201,18 @@
                 <div class="cam-diagnostics-grid">
                     <div class="cam-info-card">
                         <div class="cam-info-head">
-                            <span>DEPTH OF FIELD &amp; BLUR ZONE</span>
+                            <span>DEPTH OF FIELD</span>
                             <span id="cam-diag-dof-badge" class="cam-diag-badge">f/5.6 · 4.0M</span>
                         </div>
+                        <canvas id="cam-diag-dof-preview" class="cam-optics-preview" width="480" height="128" role="img" aria-label="Illustrative depth-of-field preview"></canvas>
                         <div id="cam-diag-dof-text" class="cam-info-body">Loading optical solver...</div>
                     </div>
                     <div class="cam-info-card">
                         <div class="cam-info-head">
-                            <span>EXPOSURE &amp; SENSOR LIGHT</span>
+                            <span>LIGHT</span>
                             <span id="cam-diag-ev-badge" class="cam-diag-badge">EV 12.1</span>
                         </div>
+                        <canvas id="cam-diag-light-preview" class="cam-optics-preview" width="480" height="128" role="img" aria-label="Illustrative exposure and sensor-light preview"></canvas>
                         <div class="cam-ev-meter-track">
                             <div id="cam-diag-ev-fill" class="cam-ev-meter-fill"></div>
                         </div>

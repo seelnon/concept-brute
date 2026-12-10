@@ -5876,6 +5876,15 @@ textarea::-moz-selection,
     font-weight: 600;
 }
 
+.cam-optics-preview {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid #000000;
+    background: #111214;
+    image-rendering: auto;
+}
+
 .cam-ev-meter-track {
     width: 100%;
     height: 7px;
@@ -6720,5 +6729,3 @@ textarea::-moz-selection,
     width: 100%;
     margin: 0;
 }
-
-
