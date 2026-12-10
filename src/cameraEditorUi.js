@@ -22,8 +22,7 @@ export class CameraEditorController {
 
     // Reference panel persistent CAMERA layer row
     this.refSlot = document.getElementById('ref-camera-slot');
-    this.btnRefOn = document.getElementById('btn-ref-camera-on');
-    this.btnRefOff = document.getElementById('btn-ref-camera-off');
+    this.btnRefToggle = document.getElementById('btn-ref-camera-toggle');
 
     // Canvas settings controls
     this.settingsToggle = document.getElementById('settings-camera-toggle');
@@ -124,18 +123,10 @@ export class CameraEditorController {
         this.openModal();
       };
     }
-    if (this.btnRefOn) {
-      this.btnRefOn.onclick = (e) => {
+    if (this.btnRefToggle) {
+      this.btnRefToggle.onclick = (e) => {
         e.stopPropagation();
-        this.cam.setEnabled(true);
-        this.syncUI();
-        this._persist();
-      };
-    }
-    if (this.btnRefOff) {
-      this.btnRefOff.onclick = (e) => {
-        e.stopPropagation();
-        this.cam.setEnabled(false);
+        this.cam.setEnabled(!this.cam.enabled);
         this.syncUI();
         this._persist();
       };
@@ -474,9 +465,10 @@ export class CameraEditorController {
     if (this.refSlot) {
       this.refSlot.classList.toggle('is-on', c.enabled);
     }
-    if (this.btnRefOn && this.btnRefOff) {
-      this.btnRefOn.classList.toggle('active', c.enabled);
-      this.btnRefOff.classList.toggle('active', !c.enabled);
+    if (this.btnRefToggle) {
+      this.btnRefToggle.classList.toggle('gi-on', c.enabled);
+      this.btnRefToggle.textContent = c.enabled ? 'ON' : 'OFF';
+      this.btnRefToggle.setAttribute('aria-pressed', String(c.enabled));
     }
 
     // 2. Settings panel camera section

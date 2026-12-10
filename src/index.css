@@ -1875,7 +1875,7 @@ input[type="range"] {
 }
 
 .ref-camera-slot.is-on {
-    background: #fffbeb;
+    background: #ffffff;
 }
 
 .ref-camera-label {
@@ -1889,32 +1889,11 @@ input[type="range"] {
     min-width: 0;
 }
 
-.ref-camera-btns {
-    display: inline-flex;
-    border: 1px solid #000000;
-    background: #ffffff;
-    flex-shrink: 0;
-}
-
-.ref-cam-state-btn {
-    border: none;
-    background: #ffffff;
-    color: #000000;
-    font-family: inherit;
+.ref-camera-toggle-btn {
+    height: 20px;
+    padding: 0 5px;
     font-size: 8px;
-    font-weight: 950;
-    padding: 2px 5px;
-    cursor: pointer;
-    line-height: 1.1;
-}
-
-.ref-cam-state-btn + .ref-cam-state-btn {
-    border-left: 1px solid #000000;
-}
-
-.ref-cam-state-btn.active {
-    background: #000000;
-    color: #ffffff;
+    box-shadow: none;
 }
 
 .ref-header-actions {
@@ -6741,7 +6720,5 @@ textarea::-moz-selection,
     width: 100%;
     margin: 0;
 }
-
-
 
 
