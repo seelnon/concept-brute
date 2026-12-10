@@ -5876,66 +5876,6 @@ textarea::-moz-selection,
     font-weight: 600;
 }
 
-.cam-optics-scene-card {
-    padding: 0;
-    overflow: hidden;
-}
-
-.cam-optics-scene-wrap {
-    position: relative;
-    width: 100%;
-    aspect-ratio: 16 / 7;
-    overflow: hidden;
-    background: #050608;
-}
-
-.cam-optics-scene-wrap canvas {
-    display: block;
-    width: 100%;
-    height: 100%;
-}
-
-.cam-optics-hud {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    padding: 7px 8px;
-    pointer-events: none;
-    font: 700 8px ui-monospace, SFMono-Regular, Menlo, monospace;
-    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
-}
-
-.cam-optics-hud-row {
-    display: flex;
-    justify-content: space-between;
-    gap: 5px;
-}
-
-.cam-optics-hud-pill {
-    max-width: 48%;
-    overflow: hidden;
-    padding: 3px 5px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    background: rgba(11, 13, 18, 0.72);
-    color: #d1d5db;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-}
-
-.cam-optics-near {
-    color: #60a5fa;
-}
-
-.cam-optics-mid {
-    color: #fbbf24;
-}
-
-.cam-optics-far {
-    color: #9ca3af;
-}
-
 .cam-ev-meter-track {
     width: 100%;
     height: 7px;
@@ -6780,3 +6720,5 @@ textarea::-moz-selection,
     width: 100%;
     margin: 0;
 }
+
+
