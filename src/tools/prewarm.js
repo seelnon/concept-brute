@@ -232,6 +232,7 @@ function createIsolatedGpuProxy(realGr) {
     set wireframeSolver(v) { realGr.wireframeSolver = v; },
     get dryBrushSolver() { return realGr.dryBrushSolver; },
     set dryBrushSolver(v) { realGr.dryBrushSolver = v; },
+    get commitQueue() { return realGr.commitQueue; },
     _compileShader(type, src) {
       return realGr._compileShader(type, src);
     },

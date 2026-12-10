@@ -548,8 +548,9 @@ export class LazyMouseController {
     this._stopLoop();
 
     const engine = this.engine;
-    // Update final cursor position if release event has coordinates
-    if (e && e.clientX !== undefined && e.clientY !== undefined) {
+    const useReleaseCoords = Boolean(e && !e._skipLazyCoords && e.clientX !== undefined && e.clientY !== undefined);
+    // Update final cursor position if release event has valid non-recovery coordinates
+    if (useReleaseCoords) {
       const m = engine._getMousePos(e);
       let wx = m.wx;
       let wy = m.wy;
@@ -566,6 +567,7 @@ export class LazyMouseController {
       }
       this._cursorWorld.x = wx;
       this._cursorWorld.y = wy;
+      engine.lastMousePos = { x: e.clientX, y: e.clientY };
     }
 
     const wasPaintStarted = this._paintStarted;
@@ -577,8 +579,10 @@ export class LazyMouseController {
     const startTs = this._dragStartTime || performance.now();
     const endTs = Math.max(startTs + 24, (engine.lastTime || 0) + 4, (e?.timeStamp || performance.now()));
     const distWorld = Math.hypot(target.x - anchor.x, target.y - anchor.y);
+    const zoom = Math.max(0.05, engine?.zoom || 1);
+    const cursorEvent = e?._cursorEvent || (useReleaseCoords ? e : null);
 
-    // Clear LazyMouse overlay state BEFORE synthetic commit
+    // Clear LazyMouse overlay state BEFORE committing or unlocking
     this.isDragging = false;
     this._paintStarted = false;
     this._settled = true;
@@ -586,33 +590,72 @@ export class LazyMouseController {
     this._bumpOverlay();
 
     if (!wasPaintStarted) {
-      // Straight Line Mode OR short drag inside Elastic Helper leash
-      const synthStart = this._makeSynthEvent(anchor.x, anchor.y, startP, startTs, this._startMeta);
-      engine._startStroke(synthStart);
-      const durationMs = Math.max(40, Math.min(450, distWorld * 0.45));
-      this._emitLinearSegment(anchor, target, startP, endP, startTs, durationMs);
-      const synthEnd = this._makeSynthEvent(target.x, target.y, endP, startTs + durationMs + 8, this._lastMeta);
-      engine._endStroke(synthEnd);
+      if (this._lineModeAtStart) {
+        // Straight Line Mode (100% stiffness): connect anchor -> target as designed
+        const synthStart = this._makeSynthEvent(anchor.x, anchor.y, startP, startTs, this._startMeta);
+        engine._startStroke(synthStart);
+        const durationMs = Math.max(40, Math.min(450, distWorld * 0.45));
+        this._emitLinearSegment(anchor, target, startP, endP, startTs, durationMs);
+        const synthEnd = this._makeSynthEvent(target.x, target.y, endP, startTs + durationMs + 8, this._lastMeta);
+        synthEnd._cursorEvent = cursorEvent;
+        engine._endStroke(synthEnd);
+      } else if (this.catchUpOnRelease || (distWorld * zoom <= 3.0)) {
+        // Elastic Mode with catchUpOnRelease enabled, or a stationary tap dab at anchor
+        const synthStart = this._makeSynthEvent(anchor.x, anchor.y, startP, startTs, this._startMeta);
+        engine._startStroke(synthStart);
+        let endPt = anchor;
+        let endStampTime = startTs + 8;
+        if (this.catchUpOnRelease && distWorld * zoom > 3.0) {
+          const durationMs = Math.max(40, Math.min(450, distWorld * 0.45));
+          this._emitLinearSegment(anchor, target, startP, endP, startTs, durationMs);
+          endPt = target;
+          endStampTime = startTs + durationMs + 8;
+        }
+        const synthEnd = this._makeSynthEvent(endPt.x, endPt.y, endP, endStampTime, this._lastMeta);
+        synthEnd._cursorEvent = cursorEvent;
+        engine._endStroke(synthEnd);
+      } else {
+        // Elastic Mode released inside leash without catchUpOnRelease:
+        // do NOT shoot a straight phantom line — immediately unlock input & restore tip cursor
+        engine.isDrawing = false;
+        engine.isPanning = false;
+        engine.isZooming = false;
+        engine.isMouseDown = false;
+        engine._activeStrokePointerId = null;
+        engine._activeStrokePointerType = null;
+        engine.lastPos = null;
+        engine.shiftOrigin = null;
+        engine.shiftLockAxis = null;
+        if (engine._syncSelectionAnim) engine._syncSelectionAnim();
+        if (engine.onDrawEnd) engine.onDrawEnd();
+        engine._status?.('READY');
+        engine._updateCursor?.();
+        const ptrType = cursorEvent?.pointerType || e?.pointerType;
+        if (ptrType === 'touch') {
+          if (engine.brushCursor) engine.brushCursor.style.display = 'none';
+          if (engine.brushCrosshair) engine.brushCrosshair.style.display = 'none';
+          engine._hideLiquifyCursor?.();
+          engine._hideGpuBrushCursor?.();
+        } else if (cursorEvent) {
+          engine._updateBrushCursor?.(cursorEvent);
+        } else {
+          engine._updateBrushCursor?.();
+        }
+      }
     } else {
       // Elastic Helper already started painting along nib
       let endPt = nib;
       if (this.catchUpOnRelease) {
         const tailDist = Math.hypot(target.x - nib.x, target.y - nib.y);
-        if (tailDist >= 0.75 / Math.max(0.05, engine.zoom || 1)) {
+        if (tailDist >= 0.75 / zoom) {
           const durationMs = Math.max(16, Math.min(180, tailDist * 0.4));
           this._emitLinearSegment(nib, target, this._curPressure, endP, endTs, durationMs);
           endPt = target;
         }
       }
       const synthEnd = this._makeSynthEvent(endPt.x, endPt.y, endP, endTs + 16, this._lastMeta);
+      synthEnd._cursorEvent = cursorEvent;
       engine._endStroke(synthEnd);
-    }
-
-    if (e && e.clientX !== undefined && e.clientY !== undefined) {
-      engine.lastMousePos = { x: e.clientX, y: e.clientY };
-      if (e.pointerType !== 'touch') {
-        engine._updateBrushCursor?.(e);
-      }
     }
   }
 
@@ -628,9 +671,17 @@ export class LazyMouseController {
 
     if (!wasPaintStarted && this.engine) {
       this.engine.isDrawing = false;
+      this.engine.isPanning = false;
+      this.engine.isZooming = false;
+      this.engine.isMouseDown = false;
       this.engine._activeStrokePointerId = null;
       this.engine._activeStrokePointerType = null;
       this.engine.lastPos = null;
+      this.engine.shiftOrigin = null;
+      this.engine.shiftLockAxis = null;
+      if (this.engine.brushCrosshair) this.engine.brushCrosshair.style.display = 'none';
+      this.engine._hideLiquifyCursor?.();
+      this.engine._hideGpuBrushCursor?.();
       this.engine._status?.('READY');
       this.engine._updateCursor?.();
     }

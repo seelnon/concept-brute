@@ -241,6 +241,9 @@ export class StencilManager {
   }
 
   _markMaskDirty() {
+    if (this.engine?.gpuRenderer?.commitQueue?.hasPending?.()) {
+      this.engine.gpuRenderer.commitQueue.flush(this.engine);
+    }
     this._maskDirty = true;
     this._maskVersion++;
     this.engine?.gpuRenderer?.clearSelectionMaskCache?.();
@@ -1338,6 +1341,9 @@ export class StencilManager {
   }
 
   _buildDragState(mode, e) {
+    if (this.engine?.gpuRenderer?.commitQueue?.hasPending?.()) {
+      this.engine.gpuRenderer.commitQueue.flush(this.engine);
+    }
     const pos = this.engine?._getMousePos?.({ clientX: e.clientX, clientY: e.clientY });
     if (!pos) return null;
     const dx = pos.wx - this.state.x;

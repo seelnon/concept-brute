@@ -12,6 +12,7 @@
  */
 
 import { backupChunkRect } from '../engine/backupPool.js';
+import { collectChunkKeysForWorldRect } from '../engine/gpuCommitQueue.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
 import { hasActivePaintMask, doesBoxIntersectSelection, applySelectionMaskToCtx } from './selection.js';
@@ -1274,18 +1275,23 @@ export class GpuFluidSolver {
     }
   }
 
+  _releaseTileToPool(tile) {
+    if (!tile) return;
+    if (this.tilePool.length < MAX_POOL_TILES) {
+      tile.dirty = false;
+      tile.minX = TILE_SIZE;
+      tile.minY = TILE_SIZE;
+      tile.maxX = 0;
+      tile.maxY = 0;
+      this.tilePool.push(tile);
+    } else {
+      this._destroyTileGpu(tile);
+    }
+  }
+
   _releaseAllTiles() {
     this.activeTiles.forEach((tile) => {
-      if (this.tilePool.length < MAX_POOL_TILES) {
-        tile.dirty = false;
-        tile.minX = TILE_SIZE;
-        tile.minY = TILE_SIZE;
-        tile.maxX = 0;
-        tile.maxY = 0;
-        this.tilePool.push(tile);
-      } else {
-        this._destroyTileGpu(tile);
-      }
+      this._releaseTileToPool(tile);
     });
     this.activeTiles.clear();
   }
@@ -1323,7 +1329,7 @@ export class GpuFluidSolver {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
   }
 
-  _ensureBackedUp(engine, chunk, cx, cy, wasEmptyOverride = undefined, rectPx = null) {
+  _ensureBackedUp(engine, chunk, cx, cy, wasEmptyOverride = undefined, rectPx = null, markDirty = true) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = wasEmptyOverride !== undefined
@@ -1332,7 +1338,8 @@ export class GpuFluidSolver {
     backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
-      wasEmpty
+      wasEmpty,
+      markDirty
     });
   }
 
@@ -1341,15 +1348,31 @@ export class GpuFluidSolver {
     let tile = this.activeTiles.get(key);
     if (tile) return tile;
 
+    const layer = engine.activeLayer;
+    const wx = tx * TILE_SIZE;
+    const wy = ty * TILE_SIZE;
+
+    const sCX = engine.isStatic ? 0 : Math.floor(wx / engine.chunkSize);
+    const eCX = engine.isStatic ? 0 : Math.floor((wx + TILE_SIZE - 1) / engine.chunkSize);
+    const sCY = engine.isStatic ? 0 : Math.floor(wy / engine.chunkSize);
+    const eCY = engine.isStatic ? 0 : Math.floor((wy + TILE_SIZE - 1) / engine.chunkSize);
+
+    if (typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+      for (let cx = sCX; cx <= eCX; cx++) {
+        for (let cy = sCY; cy <= eCY; cy++) {
+          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+        }
+      }
+    }
+
     tile = this.tilePool.length > 0 ? this.tilePool.pop() : this._allocTileGpu();
     if (!tile) return null;
 
     const gl = this.gl;
-    const layer = engine.activeLayer;
     tile.tx = tx;
     tile.ty = ty;
-    tile.wx = tx * TILE_SIZE;
-    tile.wy = ty * TILE_SIZE;
+    tile.wx = wx;
+    tile.wy = wy;
     tile.dirty = false;
     tile.minX = TILE_SIZE;
     tile.minY = TILE_SIZE;
@@ -1375,11 +1398,6 @@ export class GpuFluidSolver {
     gl.uniform4f(this.rectLocs.u_dstRect, tile.wx, tile.wy, TILE_SIZE, TILE_SIZE);
     gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
     gl.uniform1i(this.rectLocs.u_tex, 0);
-
-    const sCX = engine.isStatic ? 0 : Math.floor(tile.wx / engine.chunkSize);
-    const eCX = engine.isStatic ? 0 : Math.floor((tile.wx + TILE_SIZE - 1) / engine.chunkSize);
-    const sCY = engine.isStatic ? 0 : Math.floor(tile.wy / engine.chunkSize);
-    const eCY = engine.isStatic ? 0 : Math.floor((tile.wy + TILE_SIZE - 1) / engine.chunkSize);
 
     for (let cx = sCX; cx <= eCX; cx++) {
       for (let cy = sCY; cy <= eCY; cy++) {
@@ -1581,8 +1599,10 @@ export class GpuFluidSolver {
         if (sw <= 0 || sh <= 0) continue;
 
         const id = `${cx},${cy}`;
+        const wasEmpty = !!(chunk.isEmpty && chunk.isEmpty[layer]);
+        this._ensureBackedUp(engine, chunk, cx, cy, wasEmpty, { x: sx, y: sy, w: sw, h: sh }, false);
         if (!this.touchedChunks.has(id)) {
-          this.touchedChunks.set(id, { cx, cy, chunk, wasEmpty: !!(chunk.isEmpty && chunk.isEmpty[layer]) });
+          this.touchedChunks.set(id, { cx, cy, chunk, wasEmpty });
         }
         if (chunk.isEmpty) chunk.isEmpty[layer] = false;
 
@@ -1922,30 +1942,23 @@ export class GpuFluidSolver {
   _commitTilesToChunks(engine) {
     if (this.activeTiles.size === 0) return;
 
-    const gl = this.gl;
     const layer = engine.activeLayer;
+    const projId = (engine && engine.currentProjectId) ? engine.currentProjectId : 'default';
     const layerSet = engine.layerSettings ? engine.layerSettings[layer] : null;
     const alphaLock = !!(layerSet && layerSet.alphaLock);
     const { isShading, depthRatio, glossRatio, heightShield = 0.65, speedHeightMod = 1.0 } = this.lastShadeParams;
     const doShade = (isShading && (depthRatio > 0.005 || glossRatio > 0.005)) ? 1 : 0;
-
-    if (!this._commitCanvas) {
-      this._commitCanvas = document.createElement('canvas');
-      this._commitCanvas.width = TILE_SIZE;
-      this._commitCanvas.height = TILE_SIZE;
-      this._commitCtx = this._commitCanvas.getContext('2d');
-      this._readBuf = new Uint8Array(TILE_SIZE * TILE_SIZE * 4);
-    }
-
     const texel = 1.0 / WORK_SIZE;
 
-    // Collect array first so inner neighbor lookup doesn't mutate activeTiles iteration unexpectedly
     const dirtyTiles = [];
     this.activeTiles.forEach((t) => {
       if (t.dirty && t.maxX > t.minX && t.maxY > t.minY) {
         dirtyTiles.push(t);
       }
     });
+
+    const jobs = [];
+    const batchTilesMap = new Map();
 
     for (let i = 0; i < dirtyTiles.length; i++) {
       const t = dirtyTiles[i];
@@ -1957,125 +1970,10 @@ export class GpuFluidSolver {
       const rh = ry1 - ry0;
       if (rw <= 0 || rh <= 0) continue;
 
-      // Assemble tile + 1px neighbor apron for exact 3x3 Sobel cross-tile continuity
-      const workX = t.wx + rx0 - 1;
-      const workY = t.wy + ry0 - 1;
-      const boxW = rw + 2;
-      const boxH = rh + 2;
-
-      const selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
-      if (selInfo.mode === 'allOutside') continue;
-      const hasSelMask = (selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
-      const selTex = hasSelMask ? selInfo.tex : this.tipTex;
-      const selRect = selInfo.rect || [0, 0, 1, 1];
-
-      const tx0 = Math.floor(workX / TILE_SIZE);
-      const tx1 = Math.floor((workX + boxW - 1) / TILE_SIZE);
-      const ty0 = Math.floor(workY / TILE_SIZE);
-      const ty1 = Math.floor((workY + boxH - 1) / TILE_SIZE);
-
-      gl.disable(gl.BLEND);
-      gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(0, 0, boxW, boxH);
-      gl.bindVertexArray(this.gpuRenderer.vao);
-      gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
-
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.workPaintA.fbo);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.workStateA.fbo);
-      gl.clearColor(0.0, 0.0, -100000.0, 0.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-
-      gl.useProgram(this.progRectMap);
-      gl.uniform4f(this.rectLocs.u_dstRect, workX, workY, WORK_SIZE, WORK_SIZE);
-      gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
-      gl.uniform1i(this.rectLocs.u_tex, 0);
-
-      for (let nx = tx0; nx <= tx1; nx++) {
-        for (let ny = ty0; ny <= ty1; ny++) {
-          const nt = this.activeTiles.get(`${nx},${ny}`);
-          if (!nt) continue;
-          gl.uniform4f(this.rectLocs.u_srcRect, nt.wx, nt.wy, TILE_SIZE, TILE_SIZE);
-
-          gl.bindFramebuffer(gl.FRAMEBUFFER, this.workPaintA.fbo);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, nt.paint.tex);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-          gl.bindFramebuffer(gl.FRAMEBUFFER, this.workStateA.fbo);
-          gl.bindTexture(gl.TEXTURE_2D, nt.state.tex);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
-        }
-      }
-
-      // Compute Sobel 3D impasto lighting inside [1, 1, rw, rh]
-      const commitSurfMgr = engine.surfaceManager;
-      const commitSurfU = commitSurfMgr ? commitSurfMgr.getShaderUniforms() : { active: false };
-      const commitSurfTex = commitSurfU.active ? commitSurfMgr.ensureGpuTextures(gl) : { mapTex: null };
-      const commitHasSurf = !!(commitSurfU.active && commitSurfTex.mapTex);
-
-      gl.scissor(1, 1, rw, rh);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.workLit.fbo);
-      gl.useProgram(this.progLight);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.workPaintA.tex);
-      gl.uniform1i(this.lightLocs.u_paint, 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.workStateA.tex);
-      gl.uniform1i(this.lightLocs.u_state, 1);
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, commitHasSurf ? commitSurfTex.mapTex : getDummySurfaceArrayTex(gl));
-      gl.uniform1i(this.lightLocs.u_surfaceMap, 2);
-      gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, selTex);
-      gl.uniform1i(this.lightLocs.u_selMask, 3);
-      gl.uniform1i(this.lightLocs.u_hasSelMask, hasSelMask);
-      gl.uniform4f(this.lightLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
-      gl.uniform1i(this.lightLocs.u_hasSurface, commitHasSurf ? 1 : 0);
-      gl.uniform2f(this.lightLocs.u_simOrigin, workX, workY);
-      gl.uniform1f(this.lightLocs.u_surfaceInvScale, commitSurfU.invScale || (1.0 / 320.0));
-      gl.uniform1f(this.lightLocs.u_surfaceBiomeMix, commitSurfU.biomeMix ?? 0.88);
-      gl.uniform1f(this.lightLocs.u_surfaceAllowRotate, commitSurfU.allowRotate ?? 1.0);
-      gl.uniform1f(this.lightLocs.u_surfaceScaleSpread, commitSurfU.scaleSpread ?? 1.0);
-      gl.uniform1f(this.lightLocs.u_surfacePatchMix, commitSurfU.patchMix ?? 0.58);
-      gl.uniform1f(this.lightLocs.u_surfaceSeed, commitSurfU.seed ?? 1337);
-      gl.uniform1f(this.lightLocs.u_surfaceDebrisOffMask, commitSurfU.debrisOffMask ?? 0.0);
-      gl.uniform1f(this.lightLocs.u_surfRelief, commitSurfU.relief ?? 0.0);
-      gl.uniform1f(this.lightLocs.u_heightShield, heightShield);
-      gl.uniform1f(this.lightLocs.u_speedHeightMod, speedHeightMod);
-      gl.uniform2f(this.lightLocs.u_texel, texel, texel);
-      gl.uniform4f(this.lightLocs.u_uvClamp, 0.5 * texel, 0.5 * texel, (boxW - 0.5) * texel, (boxH - 0.5) * texel);
-      gl.uniform1i(this.lightLocs.u_doShade, doShade);
-      gl.uniform1f(this.lightLocs.u_bumpScale, depthRatio * 0.36);
-      gl.uniform1f(this.lightLocs.u_diffIntensity, depthRatio * 1.08);
-      gl.uniform1f(this.lightLocs.u_rimMax, depthRatio * 34.0);
-      gl.uniform1f(this.lightLocs.u_specScale, glossRatio);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-      gl.activeTexture(gl.TEXTURE0);
-
-      // Unpremultiply workLit 1:1 into workPaintA at [1, 1, rw, rh]
-      gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
-      gl.scissor(1, 1, rw, rh);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.workPaintA.fbo);
-      gl.useProgram(this.progUnpremult);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.workLit.tex);
-      gl.uniform1i(this.unpremultLocs.u_tex, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-      const byteLen = rw * rh * 4;
-      const view = this._readBuf.subarray(0, byteLen);
-      gl.readPixels(1, 1, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, view);
-
-      const imgData = new ImageData(new Uint8ClampedArray(view), rw, rh);
-      this._commitCtx.putImageData(imgData, 0, 0);
-
       const worldMinX = t.wx + rx0;
       const worldMinY = t.wy + ry0;
-      if (engine.activeSelectionPath) {
-        const hasInside = applySelectionMaskToCtx(engine, this._commitCtx, worldMinX, worldMinY, 0, 0, rw, rh, 1, 'destination-in');
-        if (!hasInside) continue;
+      if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, worldMinX, worldMinY, worldMinX + rw, worldMinY + rh)) {
+        continue;
       }
 
       engine.strokeMinX = Math.min(engine.strokeMinX ?? Infinity, worldMinX);
@@ -2089,6 +1987,7 @@ export class GpuFluidSolver {
       const eCY = engine.isStatic ? 0 : Math.floor((worldMinY + rh - 1) / engine.chunkSize);
       const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
 
+      const chunkSlices = [];
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
           const chunk = engine._getChunk(cx, cy);
@@ -2105,7 +2004,6 @@ export class GpuFluidSolver {
           if (ow <= 0 || oh <= 0) continue;
           if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
 
-          const ctx = chunk.ctxs[layer];
           const pxMinX = Math.max(0, Math.floor((ox - lx) * scale));
           const pxMinY = Math.max(0, Math.floor((oy - ly) * scale));
           const pxMaxX = Math.min(chunk.canvases[layer].width, Math.ceil((ox2 - lx) * scale));
@@ -2115,35 +2013,202 @@ export class GpuFluidSolver {
           if (pxW <= 0 || pxH <= 0) continue;
 
           const dirtyRectPx = { x: pxMinX, y: pxMinY, w: pxW, h: pxH };
-          this._ensureBackedUp(engine, chunk, cx, cy, undefined, dirtyRectPx);
-
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(0, 0, chunk.width, chunk.height);
-          ctx.clip();
-          if (alphaLock) {
-            ctx.globalCompositeOperation = 'source-atop';
-          } else {
-            if (engine.activeSelectionPath) {
-              applySelectionMaskToCtx(engine, ctx, lx + pxMinX / scale, ly + pxMinY / scale, pxMinX, pxMinY, pxW, pxH, scale, 'destination-out');
-            } else {
-              ctx.clearRect(ox - lx, oy - ly, ow, oh);
-            }
-            ctx.globalCompositeOperation = 'source-over';
-          }
-          ctx.drawImage(this._commitCanvas, ox - worldMinX, oy - worldMinY, ow, oh, ox - lx, oy - ly, ow, oh);
-          ctx.restore();
-
+          this._ensureBackedUp(engine, chunk, cx, cy, undefined, dirtyRectPx, false);
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          engine._markDirty(`${cx},${cy}`, layer, false, false, false, false, dirtyRectPx);
+          const keepGpuClean = !!(chunk.gpuTextures && chunk.gpuTextures[layer] && !engine.activeSelectionPath);
+          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
+
+          chunkSlices.push({ chunk, lx, ly, ox, oy, ow, oh, pxMinX, pxMinY, pxW, pxH });
         }
       }
+
+      if (chunkSlices.length === 0) continue;
+
+      // Assemble tile + 1px neighbor apron for exact 3x3 Sobel cross-tile continuity
+      const workX = worldMinX - 1;
+      const workY = worldMinY - 1;
+      const boxW = rw + 2;
+      const boxH = rh + 2;
+      const tx0 = Math.floor(workX / TILE_SIZE);
+      const tx1 = Math.floor((workX + boxW - 1) / TILE_SIZE);
+      const ty0 = Math.floor(workY / TILE_SIZE);
+      const ty1 = Math.floor((workY + boxH - 1) / TILE_SIZE);
+
+      const neighborTiles = [];
+      for (let nx = tx0; nx <= tx1; nx++) {
+        for (let ny = ty0; ny <= ty1; ny++) {
+          const nKey = `${nx},${ny}`;
+          const nt = this.activeTiles.get(nKey);
+          if (!nt) continue;
+          neighborTiles.push(nt);
+          if (!batchTilesMap.has(nKey)) {
+            batchTilesMap.set(nKey, nt);
+          }
+        }
+      }
+
+      jobs.push({
+        owner: this,
+        projId,
+        layer,
+        worldMinX,
+        worldMinY,
+        rw,
+        rh,
+        chunkKeys: collectChunkKeysForWorldRect(engine, worldMinX, worldMinY, rw, rh),
+        renderSource: (gl, eng) => {
+          if (!this.ready || !this.workPaintA || !this.workStateA || !this.workLit || !this.progRectMap || !this.progLight || !this.progUnpremult) {
+            return null;
+          }
+          const selInfo = this.gpuRenderer.prepareWorkSelectionMask(eng, workX, workY, boxW, boxH, WORK_SIZE);
+          if (selInfo.mode === 'allOutside') return null;
+          const hasSelMask = (selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
+          const selTex = hasSelMask ? selInfo.tex : this.tipTex;
+          const selRect = selInfo.rect || [0, 0, 1, 1];
+
+          gl.disable(gl.BLEND);
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(0, 0, boxW, boxH);
+          gl.bindVertexArray(this.gpuRenderer.vao);
+          gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.workPaintA.fbo);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.workStateA.fbo);
+          gl.clearColor(0.0, 0.0, -100000.0, 0.0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+
+          gl.useProgram(this.progRectMap);
+          gl.uniform4f(this.rectLocs.u_dstRect, workX, workY, WORK_SIZE, WORK_SIZE);
+          gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
+          gl.uniform1i(this.rectLocs.u_tex, 0);
+
+          for (let ni = 0; ni < neighborTiles.length; ni++) {
+            const nt = neighborTiles[ni];
+            gl.uniform4f(this.rectLocs.u_srcRect, nt.wx, nt.wy, TILE_SIZE, TILE_SIZE);
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.workPaintA.fbo);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, nt.paint.tex);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.workStateA.fbo);
+            gl.bindTexture(gl.TEXTURE_2D, nt.state.tex);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+          }
+
+          // Compute Sobel 3D impasto lighting inside [1, 1, rw, rh]
+          const commitSurfMgr = eng.surfaceManager;
+          const commitSurfU = commitSurfMgr ? commitSurfMgr.getShaderUniforms() : { active: false };
+          const commitSurfTex = commitSurfU.active ? commitSurfMgr.ensureGpuTextures(gl) : { mapTex: null };
+          const commitHasSurf = !!(commitSurfU.active && commitSurfTex.mapTex);
+
+          gl.scissor(1, 1, rw, rh);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.workLit.fbo);
+          gl.useProgram(this.progLight);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.workPaintA.tex);
+          gl.uniform1i(this.lightLocs.u_paint, 0);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, this.workStateA.tex);
+          gl.uniform1i(this.lightLocs.u_state, 1);
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, commitHasSurf ? commitSurfTex.mapTex : getDummySurfaceArrayTex(gl));
+          gl.uniform1i(this.lightLocs.u_surfaceMap, 2);
+          gl.activeTexture(gl.TEXTURE3);
+          gl.bindTexture(gl.TEXTURE_2D, selTex);
+          gl.uniform1i(this.lightLocs.u_selMask, 3);
+          gl.uniform1i(this.lightLocs.u_hasSelMask, hasSelMask);
+          gl.uniform4f(this.lightLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
+          gl.uniform1i(this.lightLocs.u_hasSurface, commitHasSurf ? 1 : 0);
+          gl.uniform2f(this.lightLocs.u_simOrigin, workX, workY);
+          gl.uniform1f(this.lightLocs.u_surfaceInvScale, commitSurfU.invScale || (1.0 / 320.0));
+          gl.uniform1f(this.lightLocs.u_surfaceBiomeMix, commitSurfU.biomeMix ?? 0.88);
+          gl.uniform1f(this.lightLocs.u_surfaceAllowRotate, commitSurfU.allowRotate ?? 1.0);
+          gl.uniform1f(this.lightLocs.u_surfaceScaleSpread, commitSurfU.scaleSpread ?? 1.0);
+          gl.uniform1f(this.lightLocs.u_surfacePatchMix, commitSurfU.patchMix ?? 0.58);
+          gl.uniform1f(this.lightLocs.u_surfaceSeed, commitSurfU.seed ?? 1337);
+          gl.uniform1f(this.lightLocs.u_surfaceDebrisOffMask, commitSurfU.debrisOffMask ?? 0.0);
+          gl.uniform1f(this.lightLocs.u_surfRelief, commitSurfU.relief ?? 0.0);
+          gl.uniform1f(this.lightLocs.u_heightShield, heightShield);
+          gl.uniform1f(this.lightLocs.u_speedHeightMod, speedHeightMod);
+          gl.uniform2f(this.lightLocs.u_texel, texel, texel);
+          gl.uniform4f(this.lightLocs.u_uvClamp, 0.5 * texel, 0.5 * texel, (boxW - 0.5) * texel, (boxH - 0.5) * texel);
+          gl.uniform1i(this.lightLocs.u_doShade, doShade);
+          gl.uniform1f(this.lightLocs.u_bumpScale, depthRatio * 0.36);
+          gl.uniform1f(this.lightLocs.u_diffIntensity, depthRatio * 1.08);
+          gl.uniform1f(this.lightLocs.u_rimMax, depthRatio * 34.0);
+          gl.uniform1f(this.lightLocs.u_specScale, glossRatio);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          gl.activeTexture(gl.TEXTURE0);
+
+          // Unpremultiply workLit 1:1 into workPaintA at [1, 1, rw, rh]
+          gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+          gl.scissor(1, 1, rw, rh);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.workPaintA.fbo);
+          gl.useProgram(this.progUnpremult);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.workLit.tex);
+          gl.uniform1i(this.unpremultLocs.u_tex, 0);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+          return { readX: 1, readY: 1, fbo: this.workPaintA.fbo };
+        },
+        writeBytes: (eng, u8, w, h, _job, queue) => {
+          const canvas = queue.putReadBytesToScratch(u8, w, h);
+          if (eng.activeSelectionPath) {
+            const hasInside = applySelectionMaskToCtx(eng, canvas.getContext('2d'), worldMinX, worldMinY, 0, 0, w, h, 1, 'destination-in');
+            if (!hasInside) return;
+          }
+          for (let si = 0; si < chunkSlices.length; si++) {
+            const s = chunkSlices[si];
+            const ctx = s.chunk.ctxs[layer];
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, 0, s.chunk.width, s.chunk.height);
+            ctx.clip();
+            if (alphaLock) {
+              ctx.globalCompositeOperation = 'source-atop';
+            } else {
+              if (eng.activeSelectionPath) {
+                applySelectionMaskToCtx(eng, ctx, s.lx + s.pxMinX / scale, s.ly + s.pxMinY / scale, s.pxMinX, s.pxMinY, s.pxW, s.pxH, scale, 'destination-out');
+              } else {
+                ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
+              }
+              ctx.globalCompositeOperation = 'source-over';
+            }
+            ctx.globalAlpha = 1.0;
+            ctx.drawImage(canvas, s.ox - worldMinX, s.oy - worldMinY, s.ow, s.oh, s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
+            ctx.restore();
+            if (s.chunk._cachedOffscreenImageData) {
+              s.chunk._cachedOffscreenImageData[layer] = null;
+            }
+          }
+        }
+      });
     }
 
-    gl.disable(gl.SCISSOR_TEST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this.activeTiles.forEach((t, key) => {
+      if (!batchTilesMap.has(key)) {
+        this._releaseTileToPool(t);
+      }
+    });
+    this.activeTiles.clear();
+
+    const releaseBatchTiles = () => {
+      batchTilesMap.forEach((t) => {
+        this._releaseTileToPool(t);
+      });
+      batchTilesMap.clear();
+    };
+
+    const queue = this.gpuRenderer && this.gpuRenderer.commitQueue;
+    if (jobs.length > 0 && queue) {
+      queue.enqueueBatch(engine, jobs, { releaseTiles: releaseBatchTiles });
+    } else {
+      releaseBatchTiles();
+    }
   }
 
   endStroke(engine) {
@@ -2210,6 +2275,7 @@ export class GpuFluidSolver {
   dispose() {
     const gl = this.gl;
     if (!gl) return;
+    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
     cleanupPendingProgs(gl, this);
     this._releaseAllTiles();
     for (let i = 0; i < this.tilePool.length; i++) {

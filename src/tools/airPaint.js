@@ -677,7 +677,7 @@ export function endAirPaintStroke(engine) {
       solver.injectSegment(engine, p, dabTo, ab.radius, ab.baseColor, effOpacity, flowFactor, params, ab.time, tipInfo);
     }
     finishAirGpuStep(engine, solver, ab, bMinX, bMinY, bMaxX, bMaxY, segMaxY, params);
-  } else if (ab.p1 && ab.midPrev) {
+  } else if (ab.p1 && ab.midPrev && Math.hypot(ab.p1.x - ab.midPrev.x, ab.p1.y - ab.midPrev.y) > 0.75) {
     const sDx = ab.p1.x - ab.midPrev.x;
     const sDy = ab.p1.y - ab.midPrev.y;
     const sL = Math.hypot(sDx, sDy);

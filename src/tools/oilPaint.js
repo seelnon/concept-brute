@@ -1646,7 +1646,7 @@ export function endOilPaintStroke(engine) {
     const dabDist = Math.max(0.8, Math.min(2.5, ob.radius * 0.06));
     const dabTo = { x: p.x + Math.cos(dabAngle) * dabDist, y: p.y + Math.sin(dabAngle) * dabDist };
     runOilStep(engine, ob, p, dabTo, ob.radius, op, ob.baseColor, pr, vf, true);
-  } else if (ob.p1 && ob.midPrev) {
+  } else if (ob.p1 && ob.midPrev && Math.hypot(ob.p1.x - ob.midPrev.x, ob.p1.y - ob.midPrev.y) > 0.75) {
     runOilStep(engine, ob, ob.midPrev, ob.p1, ob.radius, op, ob.baseColor, pr, vf);
   }
 

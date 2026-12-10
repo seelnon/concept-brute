@@ -1547,7 +1547,7 @@ export function endSumiPaintStroke(engine, e = null) {
   const _sumiPerf = engine?.perfMonitor ? engine.perfMonitor.sumiFrameStats : null;
   if (solver && solver.active && solver.ready && _lastMidPt && _lastRawPt) {
     const remDist = Math.hypot(_lastRawPt.x - _lastMidPt.x, _lastRawPt.y - _lastMidPt.y);
-    if (remDist > 0.35) {
+    if (remDist > 0.6) {
       const _tTail0 = _sumiPerf ? performance.now() : 0;
       const modeInt = getModeInt(sumiSettings.mode);
       const sw = engine?.brush?.speedWater ?? 0;

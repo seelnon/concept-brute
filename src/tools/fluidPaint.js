@@ -993,6 +993,9 @@ export function startFluidPaintStroke(engine, worldPos) {
   };
 
   if (!useGpu) {
+    if (engine.gpuRenderer?.commitQueue?.hasPending?.()) {
+      engine.gpuRenderer.commitQueue.flush(engine);
+    }
     // Pre-warm initial chunk backup lazily on pointerdown for CPU fallback
     const cx = engine.isStatic ? 0 : Math.floor(worldPos.x / engine.chunkSize);
     const cy = engine.isStatic ? 0 : Math.floor(worldPos.y / engine.chunkSize);
@@ -2064,7 +2067,7 @@ export function endFluidPaintStroke(engine) {
       const dabDist = Math.max(0.8, Math.min(2.5, fb.radius * 0.06));
       const dabTo = { x: p.x + Math.cos(dabAngle) * dabDist, y: p.y + Math.sin(dabAngle) * dabDist };
       runFluidStep(engine, fb, p, dabTo, fb.radius, op, fb.baseColor, pr, false, true);
-    } else if (fb.p1 && fb.midPrev) {
+    } else if (fb.p1 && fb.midPrev && Math.hypot(fb.p1.x - fb.midPrev.x, fb.p1.y - fb.midPrev.y) > 0.75) {
       // Flush final half-segment smoothly to the exact pointerup coordinate
       runFluidStep(engine, fb, fb.midPrev, fb.p1, fb.radius, op, fb.baseColor, pr, false);
     }

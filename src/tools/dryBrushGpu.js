@@ -12,6 +12,7 @@
  */
 
 import { backupChunkRect } from '../engine/backupPool.js';
+import { collectChunkKeysForWorldRect } from '../engine/gpuCommitQueue.js';
 import { GLSL_RYB_MIX } from '../colorUtils.js';
 import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from '../engine/canvasSurfaceGpu.js';
 import { hasActivePaintMask, getActivePaintMaskBounds } from './selection.js';
@@ -1359,14 +1360,29 @@ export class GpuDryBrushSolver {
     if (locs.u_coarseness) gl.uniform1f(locs.u_coarseness, sp ? sp.coarseness : 0.42);
   }
 
-  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false, rectPx = null) {
+  _releaseTileToPool(tile) {
+    if (!tile) return;
+    if (this.gl && this.ready && this.tilePool.length < MAX_POOL_TILES) {
+      tile.dirty = false;
+      tile.minX = TILE_SIZE;
+      tile.minY = TILE_SIZE;
+      tile.maxX = 0;
+      tile.maxY = 0;
+      this.tilePool.push(tile);
+    } else {
+      this._destroyTileGpu(tile);
+    }
+  }
+
+  _ensureChunkBackup(engine, chunk, cx, cy, wasEmptyOverride = false, rectPx = null, markDirty = true) {
     const id = `${cx},${cy}`;
     const touched = this.touchedChunks.get(id);
     const wasEmpty = touched ? touched.wasEmpty : wasEmptyOverride;
     backupChunkRect(engine, chunk, id, rectPx, {
       layer: engine.activeLayer,
       dirtyIsEmpty: false,
-      wasEmpty
+      wasEmpty,
+      markDirty
     });
   }
 
@@ -1383,6 +1399,14 @@ export class GpuDryBrushSolver {
     const eCX = engine.isStatic ? 0 : Math.floor((wx + TILE_SIZE - 1) / engine.chunkSize);
     const sCY = engine.isStatic ? 0 : Math.floor(wy / engine.chunkSize);
     const eCY = engine.isStatic ? 0 : Math.floor((wy + TILE_SIZE - 1) / engine.chunkSize);
+
+    if (typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+      for (let cx = sCX; cx <= eCX; cx++) {
+        for (let cy = sCY; cy <= eCY; cy++) {
+          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+        }
+      }
+    }
 
     let contentChunks = null;
     for (let cx = sCX; cx <= eCX; cx++) {
@@ -1611,9 +1635,12 @@ export class GpuDryBrushSolver {
         if (sw <= 0 || sh <= 0) continue;
 
         const id = `${cx},${cy}`;
+        const wasEmpty = !!(chunk.isEmpty && chunk.isEmpty[layer]);
+        this._ensureChunkBackup(engine, chunk, cx, cy, wasEmpty, { x: sx, y: sy, w: sw, h: sh }, false);
         if (!this.touchedChunks.has(id)) {
-          this.touchedChunks.set(id, { cx, cy, chunk, wasEmpty: !!(chunk.isEmpty && chunk.isEmpty[layer]) });
+          this.touchedChunks.set(id, { cx, cy, chunk, wasEmpty });
         }
+        if (chunk.isEmpty) chunk.isEmpty[layer] = false;
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.workOut.tex);
@@ -2277,21 +2304,20 @@ export class GpuDryBrushSolver {
   _commitTilesToChunks(engine) {
     if (this.activeTiles.size === 0) return;
 
-    const gl = this.gl;
     const layer = engine.activeLayer;
+    const projId = (engine && engine.currentProjectId) ? engine.currentProjectId : 'default';
     const layerSet = engine.layerSettings ? engine.layerSettings[layer] : null;
     const alphaLock = !!(layerSet && layerSet.alphaLock);
-    const keepExistingGpuTex = (!engine.isStatic || (engine.dpiScale || 1) <= 1);
+    const touchedSet = new Set(this.touchedChunks.keys());
 
-    this._preparePrewarmState();
-    const imgData = this._commitImageData;
-    const dstData = imgData.data;
-
-    gl.disable(gl.BLEND);
-    gl.bindVertexArray(this.gpuRenderer.vao);
+    const jobs = [];
+    const batchTiles = [];
 
     this.activeTiles.forEach((t) => {
-      if (!t.dirty || t.maxX <= t.minX || t.maxY <= t.minY) return;
+      if (!t.dirty || t.maxX <= t.minX || t.maxY <= t.minY) {
+        this._releaseTileToPool(t);
+        return;
+      }
 
       const rx0 = Math.max(0, t.minX | 0);
       const ry0 = Math.max(0, t.minY | 0);
@@ -2299,33 +2325,10 @@ export class GpuDryBrushSolver {
       const ry1 = Math.min(TILE_SIZE, Math.ceil(t.maxY));
       const rw = rx1 - rx0;
       const rh = ry1 - ry0;
-      if (rw <= 0 || rh <= 0) return;
-
-      gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
-      gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(rx0, ry0, rw, rh);
-
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.tileCommitStraight.fbo);
-      gl.useProgram(this.progCommitUnpremult);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, t.sim.tex);
-      gl.uniform1i(this.commitLocs.u_sim, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-      const byteLen = rw * rh * 4;
-      const view = this._readBuf.subarray(0, byteLen);
-      gl.readPixels(rx0, ry0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, view);
-
-      if (rw === TILE_SIZE && rh === TILE_SIZE) {
-        dstData.set(view);
-      } else {
-        const rowBytes = rw * 4;
-        for (let row = 0; row < rh; row++) {
-          const sOff = row * rowBytes;
-          dstData.set(view.subarray(sOff, sOff + rowBytes), row * TILE_SIZE * 4);
-        }
+      if (rw <= 0 || rh <= 0) {
+        this._releaseTileToPool(t);
+        return;
       }
-      this._commitCtx.putImageData(imgData, 0, 0, 0, 0, rw, rh);
 
       const worldMinX = t.wx + rx0;
       const worldMinY = t.wy + ry0;
@@ -2338,12 +2341,15 @@ export class GpuDryBrushSolver {
       const eCX = engine.isStatic ? 0 : Math.floor((worldMinX + rw - 1) / engine.chunkSize);
       const sCY = engine.isStatic ? 0 : Math.floor(worldMinY / engine.chunkSize);
       const eCY = engine.isStatic ? 0 : Math.floor((worldMinY + rh - 1) / engine.chunkSize);
+      const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
 
+      const chunkSlices = [];
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
           const chunk = engine._getChunk(cx, cy);
           if (!chunk) continue;
-          if (alphaLock && chunk.isEmpty && chunk.isEmpty[layer] && !this.touchedChunks.has(`${cx},${cy}`)) continue;
+          const id = `${cx},${cy}`;
+          if (alphaLock && chunk.isEmpty && chunk.isEmpty[layer] && !touchedSet.has(id)) continue;
 
           const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
           const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
@@ -2355,35 +2361,95 @@ export class GpuDryBrushSolver {
           const oh = oy2 - oy;
           if (ow <= 0 || oh <= 0) continue;
 
-          const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+          const pxMinX = Math.max(0, Math.floor((ox - lx) * scale));
+          const pxMinY = Math.max(0, Math.floor((oy - ly) * scale));
+          const pxMaxX = Math.min(chunk.canvases[layer].width, Math.ceil((ox2 - lx) * scale));
+          const pxMaxY = Math.min(chunk.canvases[layer].height, Math.ceil((oy2 - ly) * scale));
+          const pxW = pxMaxX - pxMinX;
+          const pxH = pxMaxY - pxMinY;
           const dirtyRectPx = {
-            x: (ox - lx) * scale,
-            y: (oy - ly) * scale,
-            w: ow * scale,
-            h: oh * scale
+            x: pxW > 0 ? pxMinX : (ox - lx) * scale,
+            y: pxH > 0 ? pxMinY : (oy - ly) * scale,
+            w: pxW > 0 ? pxW : ow * scale,
+            h: pxH > 0 ? pxH : oh * scale
           };
 
-          this._ensureChunkBackup(engine, chunk, cx, cy, !!(chunk.isEmpty && chunk.isEmpty[layer]), dirtyRectPx);
-
-          const ctx = chunk.ctxs[layer];
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(0, 0, chunk.width, chunk.height);
-          ctx.clip();
-          ctx.clearRect(ox - lx, oy - ly, ow, oh);
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.globalAlpha = 1.0;
-          ctx.drawImage(this._commitCanvas, ox - worldMinX, oy - worldMinY, ow, oh, ox - lx, oy - ly, ow, oh);
-          ctx.restore();
-
+          this._ensureChunkBackup(engine, chunk, cx, cy, !!(chunk.isEmpty && chunk.isEmpty[layer]), dirtyRectPx, false);
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          const keepGpuClean = !!(keepExistingGpuTex && chunk.gpuTextures && chunk.gpuTextures[layer]);
-          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
+          const keepGpuClean = !!(chunk.gpuTextures && chunk.gpuTextures[layer]);
+          engine._markDirty(id, layer, false, false, false, keepGpuClean, dirtyRectPx);
+
+          chunkSlices.push({ chunk, lx, ly, ox, oy, ow, oh });
         }
       }
+
+      if (chunkSlices.length === 0) {
+        this._releaseTileToPool(t);
+        return;
+      }
+
+      batchTiles.push(t);
+      jobs.push({
+        owner: this,
+        projId,
+        layer,
+        worldMinX,
+        worldMinY,
+        rw,
+        rh,
+        chunkKeys: collectChunkKeysForWorldRect(engine, worldMinX, worldMinY, rw, rh),
+        renderSource: (gl) => {
+          if (!this.ready || !this.tileCommitStraight || !this.progCommitUnpremult) return null;
+          gl.disable(gl.BLEND);
+          gl.bindVertexArray(this.gpuRenderer.vao);
+          gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(rx0, ry0, rw, rh);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.tileCommitStraight.fbo);
+          gl.useProgram(this.progCommitUnpremult);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, t.sim.tex);
+          gl.uniform1i(this.commitLocs.u_sim, 0);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          return { readX: rx0, readY: ry0, fbo: this.tileCommitStraight.fbo };
+        },
+        writeBytes: (_eng, u8, w, h, _job, queue) => {
+          const canvas = queue.putReadBytesToScratch(u8, w, h);
+          for (let i = 0; i < chunkSlices.length; i++) {
+            const s = chunkSlices[i];
+            const ctx = s.chunk.ctxs[layer];
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, 0, s.chunk.width, s.chunk.height);
+            ctx.clip();
+            ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.globalAlpha = 1.0;
+            ctx.drawImage(canvas, s.ox - worldMinX, s.oy - worldMinY, s.ow, s.oh, s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
+            ctx.restore();
+            if (s.chunk._cachedOffscreenImageData) {
+              s.chunk._cachedOffscreenImageData[layer] = null;
+            }
+          }
+        }
+      });
     });
 
-    this._restoreDefaultGlState();
+    this.activeTiles.clear();
+
+    const releaseBatchTiles = () => {
+      for (let i = 0; i < batchTiles.length; i++) {
+        this._releaseTileToPool(batchTiles[i]);
+      }
+      batchTiles.length = 0;
+    };
+
+    const queue = this.gpuRenderer && this.gpuRenderer.commitQueue;
+    if (jobs.length > 0 && queue) {
+      queue.enqueueBatch(engine, jobs, { releaseTiles: releaseBatchTiles });
+    } else {
+      releaseBatchTiles();
+    }
   }
 
   endStroke(engine) {
@@ -2433,6 +2499,7 @@ export class GpuDryBrushSolver {
   dispose() {
     const gl = this.gl;
     if (!gl) return;
+    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
     cleanupPendingProgs(gl, this);
     this._releaseAllTiles();
     for (const t of this.tilePool) this._destroyTileGpu(t);

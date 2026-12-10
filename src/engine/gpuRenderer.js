@@ -1,5 +1,6 @@
 import { LAYERS_COUNT, TOOLS } from '../constants.js';
 import { GLSL_SURFACE_BIOME_SAMPLER, getDummySurfaceArrayTex } from './canvasSurfaceGpu.js';
+import { GpuAsyncCommitQueue } from './gpuCommitQueue.js';
 import { SelectionGpuRenderer } from '../tools/selectionGpu.js';
 import {
   getCachedSelectionBounds,
@@ -437,6 +438,7 @@ export class GPURenderer {
     });
 
     this.supported = !!this.gl;
+    this.commitQueue = this.gl ? new GpuAsyncCommitQueue(this) : null;
     this._renderPending = false;
     this._contextLost = false;
     this._frameSyncQueue = [];
@@ -484,6 +486,9 @@ export class GPURenderer {
       this._renderPending = false;
       this._frameSyncQueue = [];
       this._backpressureSkips = 0;
+      if (this.commitQueue) {
+        this.commitQueue.onContextLost();
+      }
       if (this.liquifySolver && this.liquifySolver.onContextLost) {
         this.liquifySolver.onContextLost();
       }
@@ -1598,10 +1603,15 @@ export class GPURenderer {
     this.mainBrushSolver?.trimPooledResources?.(opts);
     this.wireframeSolver?.trimPooledResources?.(opts);
     this.dryBrushSolver?.trimPooledResources?.(opts);
+    this.commitQueue?.trimPooledResources?.(opts);
   }
 
   disposeAllTextures() {
     if (!this.gl) return;
+    if (this.commitQueue) {
+      this.commitQueue.dispose();
+      this.commitQueue = null;
+    }
     this.clearFrameSyncs();
     this._disposeFloatingBgCache();
     if (this._blitProg) {

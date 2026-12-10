@@ -359,11 +359,21 @@ export class Engine {
   hasPendingGpuCommits() {
       const sumi = this.gpuRenderer?.sumiSolver;
       const oil = this.gpuRenderer?.oilSolver;
+      const commitQ = this.gpuRenderer?.commitQueue;
       return !!(
           liquify.hasPendingLiquifyCommits(this) ||
           (sumi && sumi.hasPendingSyncs && sumi.hasPendingSyncs()) ||
-          (oil && oil.hasPendingCommits && oil.hasPendingCommits())
+          (oil && oil.hasPendingCommits && oil.hasPendingCommits()) ||
+          (commitQ && commitQ.hasPending && commitQ.hasPending())
       );
+  }
+
+  flushPendingGpuCommitsForChunk(cx, cy, layer = this.activeLayer) {
+      const commitQ = this.gpuRenderer?.commitQueue;
+      if (commitQ && commitQ.hasPending()) {
+          return commitQ.flushForChunk(this, cx, cy, layer, this.currentProjectId || 'default');
+      }
+      return false;
   }
 
   flushPendingGpuCommits(options = {}) {
@@ -412,12 +422,17 @@ export class Engine {
       if (oil && oil.flushPendingCommits) {
           oil.flushPendingCommits(this);
       }
+      const commitQ = this.gpuRenderer?.commitQueue;
+      if (commitQ && commitQ.flush) {
+          commitQ.flush(this);
+      }
   }
 
   whenGpuCommitsDone(cb) {
       if (typeof cb !== 'function') return;
       const oil = this.gpuRenderer?.oilSolver;
-      let pending = 2;
+      const commitQ = this.gpuRenderer?.commitQueue;
+      let pending = 3;
       const done = () => {
           pending--;
           if (pending === 0) cb();
@@ -425,6 +440,11 @@ export class Engine {
       liquify.whenLiquifyCommitsDone(this, done);
       if (oil && oil.whenCommitsDone) {
           oil.whenCommitsDone(done);
+      } else {
+          done();
+      }
+      if (commitQ && commitQ.whenDone) {
+          commitQ.whenDone(done);
       } else {
           done();
       }
@@ -1116,7 +1136,7 @@ export class Engine {
         }
         if (this.isDrawing) {
             this.isMouseDown = false;
-            this._endStroke(e);
+            this._endStroke({ pointerType: e.pointerType, _skipLazyCoords: true, _cursorEvent: e });
             recovered = true;
         } else if (this.isMouseDown) {
             this._clearActiveMoveQueue();
@@ -1260,7 +1280,7 @@ export class Engine {
         ) {
             this.isMouseDown = false;
             if (this.isDrawing) {
-                this._endStroke(e);
+                this._endStroke({ pointerType: e.pointerType, _skipLazyCoords: true, _cursorEvent: e });
             } else {
                 this._clearActiveMoveQueue();
                 this.isPanning = false;
@@ -1451,7 +1471,7 @@ export class Engine {
               } else {
                   this.isMouseDown = false;
                   if (this.isDrawing) {
-                      this._endStroke(e);
+                      this._endStroke({ pointerType: e.pointerType, _skipLazyCoords: true, _cursorEvent: e });
                   } else {
                       this._clearActiveMoveQueue();
                       this.isPanning = false;
@@ -1527,7 +1547,8 @@ export class Engine {
     window.addEventListener('mousemove', (e) => {
         const now = performance.now();
         if (e.buttons === 0 && (this.isDrawing || this.isPanning || this.isZooming) && this._activeStrokePointerType !== 'touch') {
-            if (!this.lastPenTouchTime || (now - this.lastPenTouchTime > 100)) {
+            const penSuppressionMs = (this._activeStrokePointerType === 'pen') ? 350 : 100;
+            if (!this.lastPenTouchTime || (now - this.lastPenTouchTime > penSuppressionMs)) {
                 recoverOrphanedActiveState({
                     pointerType: 'mouse',
                     buttons: 0,
@@ -1547,7 +1568,8 @@ export class Engine {
     window.addEventListener('mouseup', (e) => {
         if (e.button === 0 && e.buttons === 0 && (this.isDrawing || this.isPanning || this.isZooming) && this._activeStrokePointerType !== 'touch') {
             const now = performance.now();
-            if (this._activeStrokePointerType === 'mouse' || !this.lastPenTouchTime || (now - this.lastPenTouchTime > 80)) {
+            const penSuppressionMs = (this._activeStrokePointerType === 'pen') ? 350 : 80;
+            if (this._activeStrokePointerType === 'mouse' || !this.lastPenTouchTime || (now - this.lastPenTouchTime > penSuppressionMs)) {
                 recoverOrphanedActiveState({
                     pointerType: 'mouse',
                     buttons: 0,
@@ -4850,6 +4872,7 @@ export class Engine {
   }
 
   clearSelection() {
+      this.gpuRenderer?.commitQueue?.flush?.(this);
       this.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(this);
       if (this._pinDragRafId) {
           cancelAnimationFrame(this._pinDragRafId);

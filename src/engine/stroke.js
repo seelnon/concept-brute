@@ -169,15 +169,6 @@ export function _startStroke(e) {
       return;
   }
 
-  if (this.flushPendingGpuCommits) {
-      const tF0 = performance.now();
-      this.flushPendingGpuCommits({ keepSumiSession: this.brush.type === TOOLS.SUMI });
-      _initFlushMs = performance.now() - tF0;
-  }
-  if (this.brush.type !== TOOLS.LIQUIFY && this.invalidateLiquifySession) {
-      this.invalidateLiquifySession();
-  }
-
   // No Color Pick for Wireframe
   if (this.brush.type === TOOLS.PICKER) {
       const color = this.pickColor(e.clientX, e.clientY);
@@ -485,33 +476,103 @@ export function _startStroke(e) {
       if (liveTip) this.brush.tip = liveTip;
   }
 
-  if (this.brush.type === TOOLS.SMUDGE) {
+  const toolType = this.brush.type;
+  const isSumiWetSub = toolType === TOOLS.SUMI && !drySettings.enabled;
+  const isOilSub = toolType === TOOLS.FLUID && !!(oilSettings.mode && oilSettings.mode !== 'fluid');
+  const commitQ = this.gpuRenderer?.commitQueue;
+
+  const flushCommitQueueIfPending = () => {
+      if (commitQ && commitQ.hasPending && commitQ.hasPending()) {
+          const tF0 = performance.now();
+          commitQ.flush(this);
+          _initFlushMs += performance.now() - tF0;
+      }
+  };
+
+  if (toolType !== TOOLS.LIQUIFY && toolType !== TOOLS.LASSO) {
+      if (this.gpuRenderer?.liquifySolver?.hasPendingCommits?.()) {
+          const tF0 = performance.now();
+          this.flushPendingGpuCommits?.({ keepSumiSession: isSumiWetSub });
+          _initFlushMs += performance.now() - tF0;
+      }
+      if (this.invalidateLiquifySession) {
+          this.invalidateLiquifySession();
+      }
+  }
+
+  if (!isSumiWetSub && toolType !== TOOLS.LASSO) {
+      const sumi = this.gpuRenderer?.sumiSolver;
+      if (sumi && (sumi.active || sumi.hasPendingSyncs?.())) {
+          const tF0 = performance.now();
+          this.flushPendingGpuCommits?.({ keepSumiSession: false });
+          _initFlushMs += performance.now() - tF0;
+      }
+  }
+
+  if (!isOilSub && toolType !== TOOLS.LASSO) {
+      const oil = this.gpuRenderer?.oilSolver;
+      if (oil && (oil.active || oil.hasPendingCommits?.())) {
+          const tF0 = performance.now();
+          if (this.activeOilBrush) endOilPaintStroke(this);
+          oil.flushPendingCommits?.(this);
+          _initFlushMs += performance.now() - tF0;
+      }
+  }
+
+  const gpuAvailable = !!(
+      this.gpuRenderer &&
+      this.gpuRenderer.supported &&
+      !this.gpuRenderer._contextLost &&
+      this.gpuRenderer.gl &&
+      !this.gpuRenderer.gl.isContextLost()
+  );
+
+  if (toolType === TOOLS.SMUDGE) {
+      if (this.brush?.smudgeAlpha === false || !gpuAvailable) {
+          flushCommitQueueIfPending();
+      }
       startSmudgeStroke(this, worldPos);
-  } else if (this.brush.type === TOOLS.FLUID) {
-      if (oilSettings.mode && oilSettings.mode !== 'fluid') {
+  } else if (toolType === TOOLS.FLUID) {
+      if (isOilSub) {
+          flushCommitQueueIfPending();
           startOilPaintStroke(this, worldPos);
       } else {
+          if (!gpuAvailable) {
+              flushCommitQueueIfPending();
+          }
           startFluidPaintStroke(this, worldPos);
       }
-  } else if (this.brush.type === TOOLS.LIQUIFY) {
+  } else if (toolType === TOOLS.LIQUIFY) {
+      flushCommitQueueIfPending();
       this.liquifySteps = [];
       startLiquifyStroke(this, worldPos);
-  } else if (this.brush.type === TOOLS.AIR) {
+  } else if (toolType === TOOLS.AIR) {
+      if (!gpuAvailable) {
+          flushCommitQueueIfPending();
+      }
       startAirPaintStroke(this);
-  } else if (this.brush.type === TOOLS.DRY) {
+      if (!this.activeAirBrush?.useGpu) {
+          flushCommitQueueIfPending();
+      }
+  } else if (toolType === TOOLS.DRY) {
       startDryBrushStroke(this, worldPos, e);
-  } else if (this.brush.type === TOOLS.SUMI) {
+  } else if (toolType === TOOLS.SUMI) {
       if (drySettings.enabled) {
           startDryBrushStroke(this, worldPos, e);
       } else {
+          flushCommitQueueIfPending();
           startSumiPaintStroke(this, worldPos, e);
       }
-  } else if (this.brush.type === TOOLS.WIREFRAME) {
+  } else if (toolType === TOOLS.WIREFRAME) {
       startWireframeStroke(this, worldPos);
-  } else if (this.brush.type === TOOLS.ERASER) {
+      if (!this.useGpuWireframe && this.activeLayer !== 0) {
+          flushCommitQueueIfPending();
+      }
+  } else if (toolType === TOOLS.ERASER) {
       if (!startEraserStroke(this)) {
           const layerSet = this.layerSettings[this.activeLayer];
-          if (!(layerSet && layerSet.alphaLock)) {
+          if (this.activeLayer !== 0 && !(layerSet && layerSet.alphaLock)) {
+              flushCommitQueueIfPending();
               const halfSpan = (initSize || 10) * 0.75 + 15;
               const overlapsStatic = !this.isStatic || (
                   (worldPos.x + halfSpan) >= (-this.staticWidth * 0.5) &&
@@ -545,8 +606,11 @@ export function _startStroke(e) {
               }
           }
       }
-  } else if (this.brush.type === TOOLS.BRUSH) {
+  } else if (toolType === TOOLS.BRUSH) {
       if (!startMainBrushStroke(this)) {
+          if (this.activeLayer !== 0) {
+              flushCommitQueueIfPending();
+          }
           // Pre-warm tip cache for main brush CPU fallback so first drag move executes with 0 lag
           if (this.brush.tip) {
               const bSize = Math.round(initSize);
@@ -1443,102 +1507,107 @@ export function flushStrokeMoveBatch(engine, queue) {
 }
 
 export function _endStroke(e = null) {
-  if (typeof this._flushActiveMoveQueueSync === 'function') {
+  if (
+      typeof this._flushActiveMoveQueueSync === 'function' &&
+      ((this._activeMoveQueue && this._activeMoveQueue.length > 0) || this._activeMoveFlushRafId)
+  ) {
       this._flushActiveMoveQueueSync();
   }
+
+  const rawCursorEvt = e?._cursorEvent || e;
+  const restoreCursorImmediate = (ptrType) => {
+      if (ptrType === 'touch') {
+          if (this.brushCursor) this.brushCursor.style.display = 'none';
+          if (this.brushCrosshair) this.brushCrosshair.style.display = 'none';
+          this._hideLiquifyCursor?.();
+          this._hideGpuBrushCursor?.();
+      } else if (rawCursorEvt && !rawCursorEvt._skipLazyCoords && rawCursorEvt.clientX !== undefined) {
+          this._updateBrushCursor(rawCursorEvt);
+      } else {
+          this._updateBrushCursor();
+      }
+  };
+
   if (this._isMovingSelection) {
+      const wasSelDrawing = !!this.isDrawing;
       const movedDist = (this._moveSelectionStartWorld && this._moveSelectionPrevWorld)
           ? Math.hypot(
               this._moveSelectionPrevWorld.x - this._moveSelectionStartWorld.x,
               this._moveSelectionPrevWorld.y - this._moveSelectionStartWorld.y
           )
           : 0;
-      if (movedDist > 0.1 && this._selectionBeforeStroke) {
-          this._clearStack(this.redoStack);
-          this._pushHistory({ type: 'selection', path: this._selectionBeforeStroke });
-      }
+      const prevSelPath = this._selectionBeforeStroke;
+      const endPtrType = rawCursorEvt?.pointerType || e?.pointerType || this._activeStrokePointerType;
+      // Immediate liftoff & cursor unlock before selection history/refresh
       this._isMovingSelection = false;
       this._selectionBeforeStroke = null;
       this._moveSelectionStartWorld = null;
       this._moveSelectionPrevWorld = null;
-      if (this.onDrawEnd && this.isDrawing) this.onDrawEnd();
       this.isDrawing = false;
+      this.isMouseDown = false;
       this._activeStrokePointerId = null;
       this._activeStrokePointerType = null;
       this.lastPos = null;
+      if (this.onDrawEnd && wasSelDrawing) this.onDrawEnd();
       this._status('READY');
       this._updateCursor();
-      this.refresh();
-      if (e) {
-          if (e.pointerType === 'touch') {
-              if (this.brushCursor) this.brushCursor.style.display = 'none';
-              if (this.brushCrosshair) this.brushCrosshair.style.display = 'none';
-          } else {
-              this._updateBrushCursor(e);
-          }
-      } else {
-          this._updateBrushCursor();
+      restoreCursorImmediate(endPtrType);
+
+      if (movedDist > 0.1 && prevSelPath) {
+          this._clearStack(this.redoStack);
+          this._pushHistory({ type: 'selection', path: prevSelPath });
       }
+      this.refresh();
       return;
   }
 
   if (this._stencilGizmoDrag) {
-      this.stencilManager?.endGizmoDrag?.(false);
+      const wasStencilDrawing = !!this.isDrawing;
+      const endPtrType = rawCursorEvt?.pointerType || e?.pointerType || this._activeStrokePointerType;
       this._stencilGizmoDrag = false;
-      if (this.onDrawEnd && this.isDrawing) this.onDrawEnd();
       this.isDrawing = false;
+      this.isMouseDown = false;
       this._activeStrokePointerId = null;
       this._activeStrokePointerType = null;
       this.lastPos = null;
+      if (this.onDrawEnd && wasStencilDrawing) this.onDrawEnd();
       this._status('READY');
       this._updateCursor();
-      if (e) {
-          if (e.pointerType === 'touch') {
-              if (this.brushCursor) this.brushCursor.style.display = 'none';
-              if (this.brushCrosshair) this.brushCrosshair.style.display = 'none';
-          } else {
-              this._updateBrushCursor(e);
-          }
-      } else {
-          this._updateBrushCursor();
-      }
+      restoreCursorImmediate(endPtrType);
+      this.stencilManager?.endGizmoDrag?.(false);
       return;
   }
 
   if (this.floatingSelection && (this._gizmoDrag || this._transformStateBeforeDrag)) {
-      if (this._transformStateBeforeDrag && this.isDrawing) {
-          const currentState = this.captureFloatingSelectionState ? this.captureFloatingSelectionState() : null;
-          const serializeMeta = (s) => JSON.stringify({ ...s, _refs: undefined });
-          if (currentState && serializeMeta(this._transformStateBeforeDrag) !== serializeMeta(currentState)) {
-              if (!this.transformHistory) this.transformHistory = [];
-              this.transformHistory.push({
-                  before: this._transformStateBeforeDrag,
-                  after: currentState
-              });
-              this.transformRedoHistory = [];
-          }
-      }
+      const wasGizmoDrawing = !!this.isDrawing;
+      const prevTransformState = this._transformStateBeforeDrag;
+      const endPtrType = rawCursorEvt?.pointerType || e?.pointerType || this._activeStrokePointerType;
       this._transformStateBeforeDrag = null;
       this._gizmoDrag = null;
-      if (this.onDrawEnd && this.isDrawing) this.onDrawEnd();
       this.isDrawing = false;
+      this.isMouseDown = false;
       if (this._syncSelectionAnim) this._syncSelectionAnim();
       this._activeStrokePointerId = null;
       this._activeStrokePointerType = null;
       this.isPanning = false;
       this.isZooming = false;
       this.lastPos = null;
+      if (this.onDrawEnd && wasGizmoDrawing) this.onDrawEnd();
       this._status('READY');
       this._updateCursor();
-      if (e) {
-          if (e.pointerType === 'touch') {
-              if (this.brushCursor) this.brushCursor.style.display = 'none';
-              if (this.brushCrosshair) this.brushCrosshair.style.display = 'none';
-          } else {
-              this._updateBrushCursor(e);
+      restoreCursorImmediate(endPtrType);
+
+      if (prevTransformState && wasGizmoDrawing) {
+          const currentState = this.captureFloatingSelectionState ? this.captureFloatingSelectionState() : null;
+          const serializeMeta = (s) => JSON.stringify({ ...s, _refs: undefined });
+          if (currentState && serializeMeta(prevTransformState) !== serializeMeta(currentState)) {
+              if (!this.transformHistory) this.transformHistory = [];
+              this.transformHistory.push({
+                  before: prevTransformState,
+                  after: currentState
+              });
+              this.transformRedoHistory = [];
           }
-      } else {
-          this._updateBrushCursor();
       }
       if (this.gpuRenderer?.supported) {
           this.gpuRenderer.requestRender();
@@ -1551,25 +1620,56 @@ export function _endStroke(e = null) {
       return;
   }
 
-  const _pmEnd0 = (this.perfMonitor && this.perfMonitor.enabled) ? performance.now() : 0;
-  // Finish last part of smoothed curve first
-  if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length > 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
-      const p_last = this.strokePoints[this.strokePoints.length - 1];
-      const p_prev = this.strokePoints[this.strokePoints.length - 2];
-      const mid = _lerpStrokePoint(p_prev, p_last, 0.5);
-      this._paintOnChunks(mid, p_last, mid.size, mid.opacity, mid.color, p_last.size, p_last.opacity, p_last.color);
-  } else if (this.isDrawing && this.brush.type !== TOOLS.LASSO && this.strokePoints.length === 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
-      const p = this.strokePoints[0];
-      this._paintOnChunks(p, p, p.size, p.opacity, p.color);
+  const wasDrawing = !!this.isDrawing;
+  const endPointerType = rawCursorEvt?.pointerType || e?.pointerType || this._activeStrokePointerType;
+
+  // Step 1: Achieve immediate liftoff — end paint input state, unlock cursor, and return control to user FIRST
+  this.isDrawing = false;
+  this.isPanning = false;
+  this.isZooming = false;
+  this.isMouseDown = false;
+  if (this._syncSelectionAnim) this._syncSelectionAnim();
+  this._activeStrokePointerId = null;
+  this._activeStrokePointerType = null;
+  this.lastPos = null;
+  this.shiftOrigin = null;
+  this.shiftLockAxis = null;
+  if (this.onDrawEnd && wasDrawing) this.onDrawEnd();
+  this._status('READY');
+  this._updateCursor();
+  restoreCursorImmediate(endPointerType);
+
+  if (!wasDrawing) {
+      return;
   }
 
-  const endedGpuMainBrush = (this.isDrawing && this.brush.type === TOOLS.BRUSH)
-      ? endMainBrushStroke(this)
-      : false;
+  const _pmEnd0 = (this.perfMonitor && this.perfMonitor.enabled) ? performance.now() : 0;
 
+  // Step 2: Finish tiny smoothed midpoint tail (if moved) & run tool-end baking / readPixels / history push
+  this._isEndingStroke = true;
+  let endedGpuMainBrush = false;
   let endedGpuWireframe = false;
-  if (this.isDrawing && this.brush.type === TOOLS.WIREFRAME) {
-      endedGpuWireframe = !!endWireframeStroke(this);
+  try {
+      if (this.brush.type !== TOOLS.LASSO && this.strokePoints.length > 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
+          const p_last = this.strokePoints[this.strokePoints.length - 1];
+          const p_prev = this.strokePoints[this.strokePoints.length - 2];
+          const mid = _lerpStrokePoint(p_prev, p_last, 0.5);
+          if (Math.hypot(p_last.x - mid.x, p_last.y - mid.y) > 0.75) {
+              this._paintOnChunks(mid, p_last, mid.size, mid.opacity, mid.color, p_last.size, p_last.opacity, p_last.color);
+          }
+      } else if (this.brush.type !== TOOLS.LASSO && this.strokePoints.length === 1 && this.brush.type !== TOOLS.WIREFRAME && this.brush.type !== TOOLS.LIQUIFY && this.brush.type !== TOOLS.FLUID && this.brush.type !== TOOLS.AIR && this.brush.type !== TOOLS.SUMI && this.brush.type !== TOOLS.DRY) {
+          const p = this.strokePoints[0];
+          this._paintOnChunks(p, p, p.size, p.opacity, p.color);
+      }
+
+      if (this.brush.type === TOOLS.BRUSH) {
+          endedGpuMainBrush = !!endMainBrushStroke(this);
+      }
+      if (this.brush.type === TOOLS.WIREFRAME) {
+          endedGpuWireframe = !!endWireframeStroke(this);
+      }
+  } finally {
+      this._isEndingStroke = false;
   }
 
   // 1. Calculate bounding box of this stroke based on actual generated/scattered stamp bounds
@@ -1894,7 +1994,7 @@ export function _endStroke(e = null) {
       this.clearAllOffscreenCanvases();
   }
   
-  if (this._transformStateBeforeDrag && this.isDrawing) {
+  if (this._transformStateBeforeDrag && wasDrawing) {
       const currentState = this.captureFloatingSelectionState ? this.captureFloatingSelectionState() : null;
       if (currentState && JSON.stringify(this._transformStateBeforeDrag) !== JSON.stringify(currentState)) {
           if (!this.transformHistory) this.transformHistory = [];
@@ -1908,22 +2008,11 @@ export function _endStroke(e = null) {
   this._transformStateBeforeDrag = null;
   this._gizmoDrag = null;
 
-  if (this.onDrawEnd && this.isDrawing) this.onDrawEnd();
-  
-  this.isDrawing = false;
-  if (this._syncSelectionAnim) this._syncSelectionAnim();
-  this._activeStrokePointerId = null;
-  this._activeStrokePointerType = null;
   this._fluidBristles = null;
-  this.isPanning = false;
-  this.isZooming = false;
-  this.lastPos = null;
   this.lassoPath = null;
   this.lassoStrokeMode = null;
-  this.shiftOrigin = null;
-  this.shiftLockAxis = null;
-  this._status('READY');
-  this._updateCursor();
+  this.strokePoints = [];
+
   if (this.perfMonitor) {
       if (_pmEnd0) {
           this.perfMonitor.recordWork(performance.now() - _pmEnd0, this.perfMonitor.currentPhase || 'stroke_end');
@@ -1945,16 +2034,6 @@ export function _endStroke(e = null) {
       }
   }
   
-  if (e) {
-      if (e.pointerType === 'touch') {
-          if (this.brushCursor) this.brushCursor.style.display = 'none';
-          if (this.brushCrosshair) this.brushCrosshair.style.display = 'none';
-      } else {
-          this._updateBrushCursor(e);
-      }
-  } else {
-      this._updateBrushCursor();
-  }
   if (typeof this._postStrokeLightweightCleanup === 'function') {
       this._postStrokeLightweightCleanup();
   }
@@ -2486,7 +2565,7 @@ export function _paintOnChunks(from, to, size, opacity, color, endSize = size, e
           }
       }
 
-      if (this.isDrawing) {
+      if (this.isDrawing || this._isEndingStroke) {
           backupChunkRect(this, chunk, id, { x: px0, y: py0, w: pw, h: ph }, {
               layer: this.activeLayer,
               willReadFrequently: (this.brush.type === TOOLS.LIQUIFY)

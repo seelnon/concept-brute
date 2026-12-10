@@ -945,6 +945,10 @@ export function startSmudgeStroke(engine, worldPos) {
     return;
   }
 
+  if (engine.gpuRenderer?.commitQueue?.hasPending?.()) {
+    engine.gpuRenderer.commitQueue.flush(engine);
+  }
+
   const sz = worldPos.size || engine.brush.size || 50;
   const sR = Math.max(2.0, sz * 0.5);
   const boxX = Math.floor(worldPos.x - sR - 2);

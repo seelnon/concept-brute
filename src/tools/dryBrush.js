@@ -1708,7 +1708,7 @@ export function endDryBrushStroke(engine, e = null) {
   const solver = engine?.gpuRenderer?.dryBrushSolver;
   if (solver && solver.active && _lastMidPt && _lastRawPt) {
     const remDist = Math.hypot(_lastRawPt.x - _lastMidPt.x, _lastRawPt.y - _lastMidPt.y);
-    if (remDist > 0.35) {
+    if (remDist > 0.6) {
       const endTs = (e && Number.isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : performance.now();
       const dt = Math.max(0.004, Math.min(0.05, (endTs - _lastStrokeTime) / 1000));
       const velMag = Math.min(28, (remDist / dt) * 0.04);
