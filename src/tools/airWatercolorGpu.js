@@ -1692,6 +1692,17 @@ export class GpuWatercolorSolver {
     this._pendingProgs = new Map();
     this._initPromise = null;
 
+    this._pboSupported = !!(
+      this.gl &&
+      typeof WebGL2RenderingContext !== 'undefined' &&
+      this.gl instanceof WebGL2RenderingContext &&
+      typeof this.gl.fenceSync === 'function' &&
+      typeof this.gl.getBufferSubData === 'function'
+    );
+    this._probePboRing = [];
+    this._inFlightProbes = [];
+    this._lastProbeResult = null;
+
     if (!opts.deferCompile) {
       this.ensureReadySync();
     }
@@ -2372,10 +2383,16 @@ export class GpuWatercolorSolver {
     const sCY = engine.isStatic ? 0 : Math.floor(wy / engine.chunkSize);
     const eCY = engine.isStatic ? 0 : Math.floor((wy + TILE_SIZE - 1) / engine.chunkSize);
 
-    if (typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+    const commitQ = this.gpuRenderer?.commitQueue;
+    if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+      const projId = engine.currentProjectId || 'default';
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
-          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+          const ch = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(`${cx},${cy}`);
+          if (ch && (!ch.gpuTextures?.[layer] || ch.gpuDirty?.[layer]) &&
+              commitQ.hasPendingForChunk(cx, cy, layer, projId)) {
+            engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+          }
         }
       }
     }
@@ -2866,6 +2883,73 @@ export class GpuWatercolorSolver {
     }
   }
 
+  _ensureProbePboRing() {
+    const gl = this.gl;
+    if (!gl || !this._pboSupported || gl.isContextLost() || this._probePboRing.length > 0) return;
+    for (let i = 0; i < 2; i++) {
+      const pbo = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, 4, gl.STREAM_READ);
+      this._probePboRing.push({ pbo, inUse: false, _needsRecreate: false });
+    }
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  }
+
+  _drainProbePBOs() {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost() || this._inFlightProbes.length === 0) return;
+    let boundPbo = false;
+    while (this._inFlightProbes.length > 0) {
+      const head = this._inFlightProbes[0];
+      const status = gl.clientWaitSync(head.sync, 0, 0);
+      if (status === gl.TIMEOUT_EXPIRED) break;
+      this._inFlightProbes.shift();
+      gl.deleteSync(head.sync);
+      if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, head.slot.pbo);
+        boundPbo = true;
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this._probeBuf, 0, 4);
+        this._lastProbeResult = {
+          bottomHit: this._probeBuf[0] > 10 && this._probeBuf[1] > 4,
+          maxWater: this._probeBuf[0] / 255.0,
+          bottomY: head.bottomY
+        };
+      } else {
+        head.slot._needsRecreate = true;
+      }
+      head.slot.inUse = false;
+    }
+    if (boundPbo) {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    }
+  }
+
+  consumeCompletedProbe() {
+    if (this._inFlightProbes.length > 0) {
+      this._drainProbePBOs();
+    }
+    const res = this._lastProbeResult;
+    this._lastProbeResult = null;
+    return res;
+  }
+
+  _discardProbeReads() {
+    const gl = this.gl;
+    if (gl && !gl.isContextLost()) {
+      for (let i = 0; i < this._inFlightProbes.length; i++) {
+        try { gl.deleteSync(this._inFlightProbes[i].sync); } catch (_) {}
+      }
+    }
+    for (let i = 0; i < this._probePboRing.length; i++) {
+      if (this._probePboRing[i].inUse) {
+        this._probePboRing[i]._needsRecreate = true;
+      }
+      this._probePboRing[i].inUse = false;
+    }
+    this._inFlightProbes.length = 0;
+    this._lastProbeResult = null;
+  }
+
   solveAndFlowStep(engine, minX, minY, maxX, maxY, params, dt = 1.0, opts = null) {
     if (!this.ready || !this.active || !this.gl || this.gl.isContextLost()) return null;
     if (this.batchAbortedOutside) {
@@ -3026,6 +3110,10 @@ export class GpuWatercolorSolver {
       this._swapWork();
     }
 
+    if (this._inFlightProbes.length > 0) {
+      this._drainProbePBOs();
+    }
+
     let probeRes = null;
     if (opts && opts.probeBottom && this.probe1x1 && this.progProbeBottom) {
       const stripH = Math.min(34, Math.max(4, boxH - apron * 2));
@@ -3033,6 +3121,8 @@ export class GpuWatercolorSolver {
       const v0 = Math.max(apron, boxH - apron - stripH) * texel;
       const uW = Math.max(1, boxW - apron * 2) * texel;
       const vH = stripH * texel;
+      const bottomY = workY + boxH - apron;
+
       gl.disable(gl.BLEND);
       gl.disable(gl.SCISSOR_TEST);
       gl.bindVertexArray(this.gpuRenderer.vao);
@@ -3047,13 +3137,47 @@ export class GpuWatercolorSolver {
       gl.uniform1i(this.probeBottomLocs.u_pigment, 1);
       gl.uniform4f(this.probeBottomLocs.u_probeRect, u0, v0, uW, vH);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
-      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this._probeBuf);
+
+      if (this._pboSupported) {
+        this._ensureProbePboRing();
+        let slot = null;
+        for (let i = 0; i < this._probePboRing.length; i++) {
+          if (!this._probePboRing[i].inUse) {
+            slot = this._probePboRing[i];
+            break;
+          }
+        }
+        if (slot) {
+          slot.inUse = true;
+          if (slot._needsRecreate || !slot.pbo) {
+            if (slot.pbo) gl.deleteBuffer(slot.pbo);
+            slot.pbo = gl.createBuffer();
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+            gl.bufferData(gl.PIXEL_PACK_BUFFER, 4, gl.STREAM_READ);
+            slot._needsRecreate = false;
+          } else {
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+          }
+          gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+          const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+          if (sync) {
+            this._inFlightProbes.push({ slot, sync, bottomY });
+            gl.flush();
+          } else {
+            slot.inUse = false;
+          }
+        }
+        probeRes = this.consumeCompletedProbe();
+      } else {
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this._probeBuf);
+        probeRes = {
+          bottomHit: this._probeBuf[0] > 10 && this._probeBuf[1] > 4,
+          maxWater: this._probeBuf[0] / 255.0,
+          bottomY
+        };
+      }
       gl.activeTexture(gl.TEXTURE0);
-      probeRes = {
-        bottomHit: this._probeBuf[0] > 10 && this._probeBuf[1] > 4,
-        maxWater: this._probeBuf[0] / 255.0,
-        bottomY: workY + boxH - apron
-      };
     }
 
     this._storeTilesAndUpdateChunks(engine, tiles, workX, workY, boxW, boxH, Math.min(apron, 2));
@@ -3073,6 +3197,7 @@ export class GpuWatercolorSolver {
     const wetnessVal = params ? params.wetness : 1.0;
     const backrunVal = params ? (params.backrun || 0.0) : 0.0;
     const texel = 1.0 / WORK_SIZE;
+    const queue = this.gpuRenderer && this.gpuRenderer.commitQueue;
 
     const dirtyTiles = [];
     this.activeTiles.forEach((t) => {
@@ -3195,7 +3320,7 @@ export class GpuWatercolorSolver {
       const eCY = engine.isStatic ? 0 : Math.floor((worldMinY + rh - 1) / engine.chunkSize);
       const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
 
-      const chunkSlices = [];
+      const fallbackSlices = [];
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
           const chunk = engine._getChunk(cx, cy);
@@ -3220,6 +3345,7 @@ export class GpuWatercolorSolver {
           const pxH = pxMaxY - pxMinY;
           if (pxW <= 0 || pxH <= 0) continue;
 
+          const id = `${cx},${cy}`;
           const dirtyRectPx = { x: pxMinX, y: pxMinY, w: pxW, h: pxH };
           this._ensureBackedUp(engine, chunk, cx, cy, undefined, dirtyRectPx, false);
 
@@ -3261,13 +3387,17 @@ export class GpuWatercolorSolver {
 
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
           const keepGpuClean = !!(blittedGpuTex && !alphaLock && !engine.activeSelectionPath);
-          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
+          engine._markDirty(id, layer, false, false, false, keepGpuClean, dirtyRectPx);
 
-          chunkSlices.push({ chunk, lx, ly, ox, oy, ow, oh, pxMinX, pxMinY, pxW, pxH });
+          if (queue && keepGpuClean) {
+            queue.enqueueChunkTexSync(engine, chunk, id, layer, dirtyRectPx, { owner: this, projId });
+          } else {
+            fallbackSlices.push({ chunk, lx, ly, ox, oy, ow, oh, pxMinX, pxMinY, pxW, pxH });
+          }
         }
       }
 
-      if (chunkSlices.length === 0) continue;
+      if (fallbackSlices.length === 0) continue;
 
       for (let ni = 0; ni < neighborTiles.length; ni++) {
         const nt = neighborTiles[ni];
@@ -3363,14 +3493,14 @@ export class GpuWatercolorSolver {
 
           return { readX: 1, readY: 1, fbo: this.workPigA.fbo };
         },
-        writeBytes: (eng, u8, w, h, _job, queue) => {
-          const canvas = queue.putReadBytesToScratch(u8, w, h);
+        writeBytes: (eng, u8, w, h, _job, q) => {
+          const canvas = q.putReadBytesToScratch(u8, w, h);
           if (eng.activeSelectionPath) {
             const hasInside = applySelectionMaskToCtx(eng, canvas.getContext('2d'), worldMinX, worldMinY, 0, 0, w, h, 1, 'destination-in');
             if (!hasInside) return;
           }
-          for (let si = 0; si < chunkSlices.length; si++) {
-            const s = chunkSlices[si];
+          for (let si = 0; si < fallbackSlices.length; si++) {
+            const s = fallbackSlices[si];
             const ctx = s.chunk.ctxs[layer];
             ctx.save();
             ctx.beginPath();
@@ -3418,7 +3548,6 @@ export class GpuWatercolorSolver {
       batchTilesMap.clear();
     };
 
-    const queue = this.gpuRenderer && this.gpuRenderer.commitQueue;
     if (jobs.length > 0 && queue) {
       queue.enqueueBatch(engine, jobs, { releaseTiles: releaseBatchTiles });
     } else {
@@ -3429,6 +3558,7 @@ export class GpuWatercolorSolver {
   endStroke(engine, params) {
     if (!this.ready || !this.active) return;
 
+    this._discardProbeReads();
     this._commitTilesToChunks(engine, params);
     this._releaseAllTiles();
     this.touchedChunks.clear();
@@ -3444,6 +3574,7 @@ export class GpuWatercolorSolver {
   }
 
   cancel(engine = null) {
+    this._discardProbeReads();
     const targetEngine = engine || (this.gpuRenderer ? this.gpuRenderer.engine : null);
     const layer = targetEngine ? targetEngine.activeLayer : -1;
     if (layer >= 0 && this.touchedChunks.size > 0) {
@@ -3471,6 +3602,20 @@ export class GpuWatercolorSolver {
     }
   }
 
+  onContextLost() {
+    this._discardProbeReads();
+    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
+    cleanupPendingProgs(null, this);
+    this._probePboRing = [];
+    this.activeTiles.clear();
+    this.tilePool = [];
+    this.touchedChunks.clear();
+    this.active = false;
+    this.ready = false;
+    this._resourcesReady = false;
+    this._pipelinesWarmed = false;
+  }
+
   resetProjectState(_prevProjId = null) {
     this.cancel(null);
     while (this.tilePool.length > 4) {
@@ -3489,6 +3634,7 @@ export class GpuWatercolorSolver {
   dispose() {
     const gl = this.gl;
     if (!gl) return;
+    this._discardProbeReads();
     this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
     cleanupPendingProgs(gl, this);
     this._releaseAllTiles();
@@ -3496,6 +3642,10 @@ export class GpuWatercolorSolver {
       this._destroyTileGpu(this.tilePool[i]);
     }
     this.tilePool = [];
+    for (let i = 0; i < this._probePboRing.length; i++) {
+      if (this._probePboRing[i].pbo) gl.deleteBuffer(this._probePboRing[i].pbo);
+    }
+    this._probePboRing = [];
     this.touchedChunks.clear();
 
     const delTexFbo = (o) => {

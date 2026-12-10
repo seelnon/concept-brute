@@ -406,14 +406,17 @@ function finishAirGpuStep(engine, solver, ab, bMinX, bMinY, bMaxX, bMaxY, segMax
     }
   }
 
-  if (hasDrip && lowestRes && lowestRes.bottomHit) {
-    const grow = Math.max(112, Math.ceil(ab.radius * 0.90 + 72));
-    ab.dripExtraDown = Math.min(4096, (ab.dripExtraDown || 0) + grow);
-    ab.dripReachY = Math.max(ab.dripReachY || bMaxY, lowestRes.bottomY + grow);
-    ab.simMaxY = Math.max(ab.simMaxY ?? -Infinity, ab.dripReachY);
-    ab.probeCooldown = 2;
-  } else if (shouldProbe) {
-    ab.probeCooldown = 2;
+  if (hasDrip) {
+    const probeHit = (lowestRes && lowestRes.bottomHit) ? lowestRes : solver.consumeCompletedProbe?.();
+    if (probeHit && probeHit.bottomHit) {
+      const grow = Math.max(112, Math.ceil(ab.radius * 0.90 + 72));
+      ab.dripExtraDown = Math.min(4096, (ab.dripExtraDown || 0) + grow);
+      ab.dripReachY = Math.max(ab.dripReachY || bMaxY, probeHit.bottomY + grow);
+      ab.simMaxY = Math.max(ab.simMaxY ?? -Infinity, ab.dripReachY);
+      ab.probeCooldown = 2;
+    } else if (shouldProbe) {
+      ab.probeCooldown = 2;
+    }
   }
 }
 

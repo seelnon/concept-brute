@@ -5414,8 +5414,11 @@ class App {
         if (this.engine.isDrawing) {
           try { this.engine._endStroke(); } catch (e) { this.engine.isDrawing = false; }
         }
-        if (this.engine.flushPendingGpuCommits) {
-          this.engine.flushPendingGpuCommits({ keepSumiSession: true });
+        if (valid === 'fluid') {
+          const oil = this.engine.gpuRenderer?.oilSolver;
+          if (oil && (oil.active || oil.hasPendingCommits?.())) {
+            oil.flushPendingCommits?.(this.engine);
+          }
         }
       }
       const subCfg = this._getFluidSubtoolConfig(valid);
@@ -5489,9 +5492,6 @@ class App {
         if (this.engine.isDrawing) {
           try { this.engine._endStroke(); } catch (e) { this.engine.isDrawing = false; }
         }
-        if (this.engine.flushPendingGpuCommits) {
-          this.engine.flushPendingGpuCommits({ keepSumiSession: true });
-        }
       }
       if (this.tipManager) {
         this.tipManager.activeBankIndex = subCfg?.activeBankIndex !== undefined ? subCfg.activeBankIndex : 0;
@@ -5555,9 +5555,7 @@ class App {
         if (this.engine.isDrawing) {
           try { this.engine._endStroke(); } catch (e) { this.engine.isDrawing = false; }
         }
-        if (this.engine.flushPendingGpuCommits) {
-          this.engine.flushPendingGpuCommits({ keepSumiSession: true });
-        }
+        this.engine.gpuRenderer?.sumiSolver?.pumpAsyncWork?.(this.engine);
       }
       if (this.tipManager) {
         this.tipManager.activeBankIndex = subCfg?.activeBankIndex !== undefined ? subCfg.activeBankIndex : 0;
@@ -5734,8 +5732,8 @@ class App {
             try { this.engine._endStroke(); } catch (e) { this.engine.isDrawing = false; }
         }
         this.engine._resetInteractionState({ cancelActive: false });
-        if (this.engine.flushPendingGpuCommits) {
-            this.engine.flushPendingGpuCommits({ keepSumiSession: true });
+        if ((tool === TOOLS.EXPORT || tool === TOOLS.DEFORM) && this.engine.flushPendingGpuCommits) {
+            this.engine.flushPendingGpuCommits({ keepSumiSession: false });
         }
     }
 

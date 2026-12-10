@@ -3816,35 +3816,38 @@ export function applySelection(engine) {
     // Fast seamless GPU bake path when pin-warped, skewed, perspectived, or multi-step rebased
     const selGpu = engine.gpuRenderer && engine.gpuRenderer.selectionGpu;
     if ((hasWarp || hasSkew || hasPersp || hasBaseOps) && selGpu) {
-        const baked = selGpu.bakeSelectionWorldCanvas(engine, sel);
-        if (baked && baked.canvas) {
-            const { canvas: bakedCanvas, worldX, worldY, worldW, worldH } = baked;
-            const startCX = engine.isStatic ? 0 : Math.floor(worldX / engine.chunkSize);
-            const startCY = engine.isStatic ? 0 : Math.floor(worldY / engine.chunkSize);
-            const endCX = engine.isStatic ? 0 : Math.floor((worldX + worldW) / engine.chunkSize);
-            const endCY = engine.isStatic ? 0 : Math.floor((worldY + worldH) / engine.chunkSize);
+        const bakedToChunks = selGpu.bakeSelectionIntoChunks?.(engine, sel, applyHistory);
+        if (!bakedToChunks) {
+            const baked = selGpu.bakeSelectionWorldCanvas(engine, sel);
+            if (baked && baked.canvas) {
+                const { canvas: bakedCanvas, worldX, worldY, worldW, worldH } = baked;
+                const startCX = engine.isStatic ? 0 : Math.floor(worldX / engine.chunkSize);
+                const startCY = engine.isStatic ? 0 : Math.floor(worldY / engine.chunkSize);
+                const endCX = engine.isStatic ? 0 : Math.floor((worldX + worldW) / engine.chunkSize);
+                const endCY = engine.isStatic ? 0 : Math.floor((worldY + worldH) / engine.chunkSize);
 
-            for (let cx = startCX; cx <= endCX; cx++) {
-                for (let cy = startCY; cy <= endCY; cy++) {
-                    const id = `${cx},${cy}`;
-                    const chunk = engine._getChunk(cx, cy);
-                    const ctx = chunk.ctxs[engine.activeLayer];
-                    const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
-                    const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
-                    if (!applyHistory.has(id)) {
-                        applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
+                for (let cx = startCX; cx <= endCX; cx++) {
+                    for (let cy = startCY; cy <= endCY; cy++) {
+                        const id = `${cx},${cy}`;
+                        const chunk = engine._getChunk(cx, cy);
+                        const ctx = chunk.ctxs[engine.activeLayer];
+                        const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
+                        const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
+                        if (!applyHistory.has(id)) {
+                            applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
+                        }
+                        ctx.save();
+                        ctx.imageSmoothingEnabled = true;
+                        ctx.imageSmoothingQuality = 'high';
+                        ctx.globalAlpha = 1.0; // opacity already baked cleanly in world FBO
+                        ctx.drawImage(bakedCanvas, worldX - lx, worldY - ly, worldW, worldH);
+                        ctx.restore();
+                        engine._markDirty(id, engine.activeLayer);
                     }
-                    ctx.save();
-                    ctx.imageSmoothingEnabled = true;
-                    ctx.imageSmoothingQuality = 'high';
-                    ctx.globalAlpha = 1.0; // opacity already baked cleanly in world FBO
-                    ctx.drawImage(bakedCanvas, worldX - lx, worldY - ly, worldW, worldH);
-                    ctx.restore();
-                    engine._markDirty(id, engine.activeLayer);
                 }
+                bakedCanvas.width = 1;
+                bakedCanvas.height = 1;
             }
-            bakedCanvas.width = 1;
-            bakedCanvas.height = 1;
         }
     } else if (hasBaseOps) {
         const wb = computeFloatingSelectionWorldBounds(sel);

@@ -823,10 +823,16 @@ export class GpuWireframeSolver {
     const sCY = engine.isStatic ? 0 : Math.floor(wy / engine.chunkSize);
     const eCY = engine.isStatic ? 0 : Math.floor((wy + TILE_SIZE - 1) / engine.chunkSize);
 
-    if (typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+    const commitQ = this.gpuRenderer?.commitQueue;
+    if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+      const projId = engine.currentProjectId || 'default';
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
-          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+          const ch = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(`${cx},${cy}`);
+          if (ch && (!ch.gpuTextures?.[layer] || ch.gpuDirty?.[layer]) &&
+              commitQ.hasPendingForChunk(cx, cy, layer, projId)) {
+            engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+          }
         }
       }
     }
@@ -1390,6 +1396,7 @@ export class GpuWireframeSolver {
     const alphaLock = !!(layerSet && layerSet.alphaLock);
     const brushOpacity = this.lastBrushOpacity;
     const touchedSet = new Set(this.touchedChunks.keys());
+    const queue = this.gpuRenderer && this.gpuRenderer.commitQueue;
 
     const jobs = [];
     const batchTiles = [];
@@ -1424,7 +1431,7 @@ export class GpuWireframeSolver {
       const eCY = engine.isStatic ? 0 : Math.floor((worldMinY + rh - 1) / engine.chunkSize);
       const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
 
-      const chunkSlices = [];
+      const fallbackSlices = [];
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
           const chunk = engine._getChunk(cx, cy);
@@ -1460,11 +1467,15 @@ export class GpuWireframeSolver {
           const keepGpuClean = !!(chunk.gpuTextures && chunk.gpuTextures[layer]);
           engine._markDirty(id, layer, false, false, false, keepGpuClean, dirtyRectPx);
 
-          chunkSlices.push({ chunk, lx, ly, ox, oy, ow, oh });
+          if (queue && keepGpuClean) {
+            queue.enqueueChunkTexSync(engine, chunk, id, layer, dirtyRectPx, { owner: this, projId });
+          } else {
+            fallbackSlices.push({ chunk, lx, ly, ox, oy, ow, oh });
+          }
         }
       }
 
-      if (chunkSlices.length === 0) {
+      if (fallbackSlices.length === 0) {
         this._releaseTileToPool(t);
         return;
       }
@@ -1498,10 +1509,10 @@ export class GpuWireframeSolver {
           gl.drawArrays(gl.TRIANGLES, 0, 6);
           return { readX: rx0, readY: ry0, fbo: this.tileCommitStraight.fbo };
         },
-        writeBytes: (_eng, u8, w, h, _job, queue) => {
-          const canvas = queue.putReadBytesToScratch(u8, w, h);
-          for (let i = 0; i < chunkSlices.length; i++) {
-            const s = chunkSlices[i];
+        writeBytes: (_eng, u8, w, h, _job, q) => {
+          const canvas = q.putReadBytesToScratch(u8, w, h);
+          for (let i = 0; i < fallbackSlices.length; i++) {
+            const s = fallbackSlices[i];
             const ctx = s.chunk.ctxs[layer];
             ctx.save();
             ctx.beginPath();
@@ -1528,7 +1539,6 @@ export class GpuWireframeSolver {
       batchTiles.length = 0;
     };
 
-    const queue = this.gpuRenderer && this.gpuRenderer.commitQueue;
     if (jobs.length > 0 && queue) {
       queue.enqueueBatch(engine, jobs, { releaseTiles: releaseBatchTiles });
     } else {

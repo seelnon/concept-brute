@@ -1357,10 +1357,16 @@ export class GpuFluidSolver {
     const sCY = engine.isStatic ? 0 : Math.floor(wy / engine.chunkSize);
     const eCY = engine.isStatic ? 0 : Math.floor((wy + TILE_SIZE - 1) / engine.chunkSize);
 
-    if (typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+    const commitQ = this.gpuRenderer?.commitQueue;
+    if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+      const projId = engine.currentProjectId || 'default';
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
-          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+          const ch = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(`${cx},${cy}`);
+          if (ch && (!ch.gpuTextures?.[layer] || ch.gpuDirty?.[layer]) &&
+              commitQ.hasPendingForChunk(cx, cy, layer, projId)) {
+            engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+          }
         }
       }
     }
@@ -1949,6 +1955,7 @@ export class GpuFluidSolver {
     const { isShading, depthRatio, glossRatio, heightShield = 0.65, speedHeightMod = 1.0 } = this.lastShadeParams;
     const doShade = (isShading && (depthRatio > 0.005 || glossRatio > 0.005)) ? 1 : 0;
     const texel = 1.0 / WORK_SIZE;
+    const queue = this.gpuRenderer && this.gpuRenderer.commitQueue;
 
     const dirtyTiles = [];
     this.activeTiles.forEach((t) => {
@@ -1987,7 +1994,7 @@ export class GpuFluidSolver {
       const eCY = engine.isStatic ? 0 : Math.floor((worldMinY + rh - 1) / engine.chunkSize);
       const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
 
-      const chunkSlices = [];
+      const fallbackSlices = [];
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
           const chunk = engine._getChunk(cx, cy);
@@ -2012,17 +2019,22 @@ export class GpuFluidSolver {
           const pxH = pxMaxY - pxMinY;
           if (pxW <= 0 || pxH <= 0) continue;
 
+          const id = `${cx},${cy}`;
           const dirtyRectPx = { x: pxMinX, y: pxMinY, w: pxW, h: pxH };
           this._ensureBackedUp(engine, chunk, cx, cy, undefined, dirtyRectPx, false);
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
           const keepGpuClean = !!(chunk.gpuTextures && chunk.gpuTextures[layer] && !engine.activeSelectionPath);
-          engine._markDirty(`${cx},${cy}`, layer, false, false, false, keepGpuClean, dirtyRectPx);
+          engine._markDirty(id, layer, false, false, false, keepGpuClean, dirtyRectPx);
 
-          chunkSlices.push({ chunk, lx, ly, ox, oy, ow, oh, pxMinX, pxMinY, pxW, pxH });
+          if (queue && keepGpuClean) {
+            queue.enqueueChunkTexSync(engine, chunk, id, layer, dirtyRectPx, { owner: this, projId });
+          } else {
+            fallbackSlices.push({ chunk, lx, ly, ox, oy, ow, oh, pxMinX, pxMinY, pxW, pxH });
+          }
         }
       }
 
-      if (chunkSlices.length === 0) continue;
+      if (fallbackSlices.length === 0) continue;
 
       // Assemble tile + 1px neighbor apron for exact 3x3 Sobel cross-tile continuity
       const workX = worldMinX - 1;
@@ -2155,14 +2167,14 @@ export class GpuFluidSolver {
 
           return { readX: 1, readY: 1, fbo: this.workPaintA.fbo };
         },
-        writeBytes: (eng, u8, w, h, _job, queue) => {
-          const canvas = queue.putReadBytesToScratch(u8, w, h);
+        writeBytes: (eng, u8, w, h, _job, q) => {
+          const canvas = q.putReadBytesToScratch(u8, w, h);
           if (eng.activeSelectionPath) {
             const hasInside = applySelectionMaskToCtx(eng, canvas.getContext('2d'), worldMinX, worldMinY, 0, 0, w, h, 1, 'destination-in');
             if (!hasInside) return;
           }
-          for (let si = 0; si < chunkSlices.length; si++) {
-            const s = chunkSlices[si];
+          for (let si = 0; si < fallbackSlices.length; si++) {
+            const s = fallbackSlices[si];
             const ctx = s.chunk.ctxs[layer];
             ctx.save();
             ctx.beginPath();
@@ -2203,7 +2215,6 @@ export class GpuFluidSolver {
       batchTilesMap.clear();
     };
 
-    const queue = this.gpuRenderer && this.gpuRenderer.commitQueue;
     if (jobs.length > 0 && queue) {
       queue.enqueueBatch(engine, jobs, { releaseTiles: releaseBatchTiles });
     } else {

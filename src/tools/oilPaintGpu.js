@@ -33,8 +33,6 @@ const WORK_SIZE = 1024;
 const MAX_CLUMPS = 48;
 const MAX_POOL_TILES = 48;
 const MAX_HEIGHT = 64.0;
-const PBO_RING_SIZE = 12;
-const ASYNC_FRAME_BUDGET_MS = 5.0;
 const MAX_PASSIVE_TILES = 160;
 
 const QUAD_UNIT_VS = `#version 300 es
@@ -2267,11 +2265,10 @@ export class GpuOilSolver {
 
     this.tipBuf = new Uint8Array(64 * 64 * 4);
     this.clumpUploadBuf = new Float32Array(MAX_CLUMPS * 2 * 4);
-    this._packReadBuf = new Uint8Array(TILE_SIZE * TILE_SIZE * 4);
     this._resReadBuf = new Uint8Array(MAX_CLUMPS * 4);
     this._lastResSyncTime = 0;
 
-    // Async PBO commit & reservoir readback rings (zero blocking gl.readPixels on pen-up)
+    // Async PBO reservoir readback ring
     const gl = this.gl;
     this._pboSupported = !!(
       gl &&
@@ -2280,15 +2277,6 @@ export class GpuOilSolver {
       typeof gl.fenceSync === 'function' &&
       typeof gl.getBufferSubData === 'function'
     );
-    this._tilePboRing = [];
-    this._pendingTileQueue = [];
-    this._inFlightTilePBOs = [];
-    this._commitBatchTilesMap = null;
-    this._commitBatchTileList = [];
-    this._commitRafId = null;
-    this._commitEngineRef = null;
-    this._onAllCommitsDone = [];
-    this._litImgDataMap = new Map();
 
     this._resPboRing = [];
     this._resInFlight = [];
@@ -3040,13 +3028,6 @@ export class GpuOilSolver {
   }
 
   _preparePrewarmState(tipRaw, tipBump, tipGray, tipVersion) {
-    if (!this._commitCanvas) {
-      this._commitCanvas = document.createElement('canvas');
-      this._commitCanvas.width = TILE_SIZE;
-      this._commitCanvas.height = TILE_SIZE;
-      this._commitCtx = this._commitCanvas.getContext('2d');
-      this._readBuf = new Uint8Array(TILE_SIZE * TILE_SIZE * 4);
-    }
     if (tipRaw && tipBump) {
       this.uploadTipMaps(tipRaw, tipBump, tipGray, 64, tipVersion);
     }
@@ -3659,6 +3640,11 @@ export class GpuOilSolver {
         const chunk = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(`${cx},${cy}`);
         if (!chunk) continue;
 
+        const commitQ = this.gpuRenderer?.commitQueue;
+        if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+        }
+
         if (chunk.isEmpty && chunk.isEmpty[layer]) {
           if (chunk.gpuDirty && chunk.gpuDirty[layer] && chunk.gpuTextures && chunk.gpuTextures[layer]) {
             gl.deleteTexture(chunk.gpuTextures[layer]);
@@ -4000,6 +3986,11 @@ export class GpuOilSolver {
         const oh = oy2 - oy;
         if (ow <= 0 || oh <= 0) continue;
         if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
+
+        const commitQ = this.gpuRenderer?.commitQueue;
+        if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+        }
 
         if (!chunk.gpuTextures) chunk.gpuTextures = new Array(engine.layerSettings.length).fill(null);
         if (!chunk.gpuDirty) chunk.gpuDirty = new Array(engine.layerSettings.length).fill(true);
@@ -4802,84 +4793,16 @@ export class GpuOilSolver {
   }
 
   hasPendingCommits() {
-    return this._pendingTileQueue.length > 0 || this._inFlightTilePBOs.length > 0;
+    return !!this.gpuRenderer?.commitQueue?.hasPendingForOwner?.(this);
   }
 
   whenCommitsDone(cb) {
     if (typeof cb !== 'function') return;
-    if (!this.hasPendingCommits()) {
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.whenDoneForOwner) {
+      queue.whenDoneForOwner(this, cb);
+    } else {
       cb();
-      return;
-    }
-    this._onAllCommitsDone.push(cb);
-  }
-
-  _notifyAllCommitsDone() {
-    if (this._onAllCommitsDone.length === 0) return;
-    const cbs = this._onAllCommitsDone.slice();
-    this._onAllCommitsDone.length = 0;
-    for (let i = 0; i < cbs.length; i++) {
-      try {
-        cbs[i]();
-      } catch (e) {
-        console.warn('GPU oil commit callback error:', e);
-      }
-    }
-  }
-
-  _ensureCommitResources() {
-    const gl = this.gl;
-    if (!this._commitCanvas) {
-      this._commitCanvas = document.createElement('canvas');
-      this._commitCanvas.width = TILE_SIZE;
-      this._commitCanvas.height = TILE_SIZE;
-      this._commitCtx = this._commitCanvas.getContext('2d');
-      this._readBuf = new Uint8Array(TILE_SIZE * TILE_SIZE * 4);
-    }
-    if (this._pboSupported && this._tilePboRing.length === 0 && gl && !gl.isContextLost()) {
-      const maxBytes = TILE_SIZE * TILE_SIZE * 4;
-      for (let i = 0; i < PBO_RING_SIZE; i++) {
-        const pbo = gl.createBuffer();
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-        gl.bufferData(gl.PIXEL_PACK_BUFFER, maxBytes, gl.STREAM_READ);
-        this._tilePboRing.push({ pbo, inUse: false, _needsRecreate: false });
-      }
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    }
-  }
-
-  _getLitImgData(rw, rh) {
-    const key = `${rw}x${rh}`;
-    let entry = this._litImgDataMap.get(key);
-    if (!entry) {
-      if (this._litImgDataMap.size >= 16) {
-        this._litImgDataMap.clear();
-      }
-      const imgData = this._commitCtx.createImageData(rw, rh);
-      entry = {
-        imgData,
-        u8: new Uint8Array(imgData.data.buffer)
-      };
-      this._litImgDataMap.set(key, entry);
-    }
-    return entry;
-  }
-
-  _releaseBatchTiles() {
-    if (this._commitBatchTileList && this._commitBatchTileList.length > 0) {
-      for (let i = 0; i < this._commitBatchTileList.length; i++) {
-        const t = this._commitBatchTileList[i];
-        if (this.tilePool.length < MAX_POOL_TILES) {
-          this.tilePool.push(t);
-        } else {
-          this._destroyTileGpu(t);
-        }
-      }
-      this._commitBatchTileList.length = 0;
-    }
-    if (this._commitBatchTilesMap) {
-      this._commitBatchTilesMap.clear();
-      this._commitBatchTilesMap = null;
     }
   }
 
@@ -4991,13 +4914,18 @@ export class GpuOilSolver {
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
-  _writeLitTileToCanvas2D(engine, job, imgData) {
+  _writeLitTileToCanvas2D(engine, job, scratchCanvas) {
     const { worldMinX, worldMinY, rw, rh, layer, alphaLock } = job;
-    this._commitCtx.putImageData(imgData, 0, 0);
+    if (!scratchCanvas) return;
 
     if (engine.activeSelectionPath) {
-      const hasInside = applySelectionMaskToCtx(engine, this._commitCtx, worldMinX, worldMinY, 0, 0, rw, rh, 1, 'destination-in');
-      if (!hasInside) return;
+      const scratchCtx = scratchCanvas.getContext('2d');
+      if (scratchCtx) {
+        scratchCtx.save();
+        const hasInside = applySelectionMaskToCtx(engine, scratchCtx, worldMinX, worldMinY, 0, 0, rw, rh, 1, 'destination-in');
+        scratchCtx.restore();
+        if (!hasInside) return;
+      }
     }
 
     const sCX = engine.isStatic ? 0 : Math.floor(worldMinX / engine.chunkSize);
@@ -5049,7 +4977,7 @@ export class GpuOilSolver {
           }
           ctx.globalCompositeOperation = 'source-over';
         }
-        ctx.drawImage(this._commitCanvas, ox - worldMinX, oy - worldMinY, ow, oh, ox - lx, oy - ly, ow, oh);
+        ctx.drawImage(scratchCanvas, ox - worldMinX, oy - worldMinY, ow, oh, ox - lx, oy - ly, ow, oh);
         ctx.restore();
 
         if (chunk.isEmpty) chunk.isEmpty[layer] = false;
@@ -5104,318 +5032,18 @@ export class GpuOilSolver {
     }
   }
 
-  _dispatchNextTilePBOs(maxTiles = 2) {
-    const gl = this.gl;
-    if (!gl || !this._pboSupported || this._pendingTileQueue.length === 0) return 0;
-
-    let freeCount = 0;
-    for (let i = 0; i < this._tilePboRing.length; i++) {
-      if (!this._tilePboRing[i].inUse) freeCount++;
-    }
-    const canTiles = Math.min(maxTiles, Math.floor(freeCount / 3), this._pendingTileQueue.length);
-    if (canTiles <= 0) return 0;
-
-    const allocSlot = () => {
-      for (let i = 0; i < this._tilePboRing.length; i++) {
-        if (!this._tilePboRing[i].inUse) {
-          const s = this._tilePboRing[i];
-          s.inUse = true;
-          return s;
-        }
-      }
-      return null;
-    };
-
-    const bindPackPbo = (slot) => {
-      const maxBytes = TILE_SIZE * TILE_SIZE * 4;
-      if (slot._needsRecreate || !slot.pbo) {
-        if (slot.pbo) gl.deleteBuffer(slot.pbo);
-        slot.pbo = gl.createBuffer();
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-        gl.bufferData(gl.PIXEL_PACK_BUFFER, maxBytes, gl.STREAM_READ);
-        slot._needsRecreate = false;
-      } else {
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-      }
-    };
-
-    let dispatched = 0;
-    const hasPackProg = this._ensureAux('progPackState');
-
-    while (dispatched < canTiles && this._pendingTileQueue.length > 0) {
-      const job = this._pendingTileQueue.shift();
-      const slotLit = allocSlot();
-      const slotPaint = allocSlot();
-      const slotState = allocSlot();
-      if (!slotLit || !slotPaint || !slotState) {
-        if (slotLit) slotLit.inUse = false;
-        if (slotPaint) slotPaint.inUse = false;
-        if (slotState) slotState.inUse = false;
-        this._pendingTileQueue.unshift(job);
-        break;
-      }
-
-      // 1. Render lit & unpremult -> PBO slotLit
-      this._renderTileCommitSourcesToFbos(job);
-      bindPackPbo(slotLit);
-      gl.readPixels(1, 1, job.rw, job.rh, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-
-      // 2. Render tile.paint -> PBO slotPaint
-      gl.disable(gl.BLEND);
-      gl.disable(gl.SCISSOR_TEST);
-      gl.bindVertexArray(this.gpuRenderer.vao);
-      gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.packScratch.fbo);
-      gl.useProgram(this.progRectMap);
-      gl.uniform4f(this.rectLocs.u_srcRect, 0, 0, 1, 1);
-      gl.uniform4f(this.rectLocs.u_dstRect, 0, 0, 1, 1);
-      gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, job.t.paint.tex);
-      gl.uniform1i(this.rectLocs.u_tex, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-      bindPackPbo(slotPaint);
-      gl.readPixels(0, 0, TILE_SIZE, TILE_SIZE, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-
-      // 3. Render packed tile.state -> PBO slotState
-      if (hasPackProg) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.packScratch.fbo);
-        gl.useProgram(this.progPackState);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, job.t.state.tex);
-        gl.uniform1i(this.packLocs.u_state, 0);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-        bindPackPbo(slotState);
-        gl.readPixels(0, 0, TILE_SIZE, TILE_SIZE, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-      }
-
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      this._inFlightTilePBOs.push({ job, slotLit, slotPaint, slotState, hasPackProg, sync });
-      dispatched++;
-    }
-
-    gl.disable(gl.SCISSOR_TEST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    if (dispatched > 0) {
-      gl.flush();
-    }
-    return dispatched;
-  }
-
-  _scheduleCommitPump(engine = null) {
-    if (engine) this._commitEngineRef = engine;
-    if (this._commitRafId !== null) return;
-    if (!this.hasPendingCommits()) return;
-    this._commitRafId = requestAnimationFrame(() => {
-      this._commitRafId = null;
-      this._pumpAsyncCommits(this._commitEngineRef || this.gpuRenderer?.engine);
-    });
-  }
-
-  _pumpAsyncCommits(engine) {
-    const gl = this.gl;
-    if (!this.ready || !gl || gl.isContextLost() || !engine) {
-      this._discardPendingCommits();
-      return;
-    }
-
-    const tStart = performance.now();
-    this._ensureCommitResources();
-
-    const byteLenFull = TILE_SIZE * TILE_SIZE * 4;
-    let boundPbo = false;
-    while (this._inFlightTilePBOs.length > 0) {
-      const head = this._inFlightTilePBOs[0];
-      const status = gl.clientWaitSync(head.sync, 0, 0);
-      if (status === gl.TIMEOUT_EXPIRED) {
-        break;
-      }
-      this._inFlightTilePBOs.shift();
-      gl.deleteSync(head.sync);
-
-      if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
-        const { job, slotLit, slotPaint, slotState, hasPackProg } = head;
-        const { imgData, u8 } = this._getLitImgData(job.rw, job.rh);
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slotLit.pbo);
-        boundPbo = true;
-        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, u8, 0, job.rw * job.rh * 4);
-        this._writeLitTileToCanvas2D(engine, job, imgData);
-
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slotPaint.pbo);
-        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this._packReadBuf, 0, byteLenFull);
-        let packedStateBytes = null;
-        if (hasPackProg) {
-          packedStateBytes = new Uint8Array(byteLenFull);
-          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slotState.pbo);
-          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, packedStateBytes, 0, byteLenFull);
-        }
-        this._storePassiveEntryFromBuffers(engine, job, this._packReadBuf, packedStateBytes);
-      } else {
-        head.slotLit._needsRecreate = true;
-        head.slotPaint._needsRecreate = true;
-        head.slotState._needsRecreate = true;
-      }
-
-      head.slotLit.inUse = false;
-      head.slotPaint.inUse = false;
-      head.slotState.inUse = false;
-
-      if ((performance.now() - tStart) >= ASYNC_FRAME_BUDGET_MS) {
-        break;
-      }
-    }
-    if (boundPbo) {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    }
-
-    if (this._pendingTileQueue.length > 0 && (performance.now() - tStart) < ASYNC_FRAME_BUDGET_MS) {
-      this._dispatchNextTilePBOs(4);
-    }
-
-    if (this.hasPendingCommits()) {
-      this._scheduleCommitPump(engine);
-    } else {
-      this._releaseBatchTiles();
-      this._notifyAllCommitsDone();
-    }
-  }
-
   flushPendingCommits(engine = null) {
-    if (this._commitRafId !== null) {
-      cancelAnimationFrame(this._commitRafId);
-      this._commitRafId = null;
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.flushByOwner) {
+      queue.flushByOwner(engine || this.gpuRenderer?.engine, this);
     }
-    const targetEngine = engine || this._commitEngineRef || this.gpuRenderer?.engine;
-    if (!this.hasPendingCommits()) {
-      this._releaseBatchTiles();
-      this._notifyAllCommitsDone();
-      return;
-    }
-
-    const gl = this.gl;
-    if (!this.ready || !gl || gl.isContextLost() || !targetEngine) {
-      this._discardPendingCommits();
-      return;
-    }
-
-    this._ensureCommitResources();
-    const byteLenFull = TILE_SIZE * TILE_SIZE * 4;
-
-    if (this._inFlightTilePBOs.length > 0) {
-      gl.finish();
-      let boundPbo = false;
-      while (this._inFlightTilePBOs.length > 0) {
-        const head = this._inFlightTilePBOs.shift();
-        const status = gl.clientWaitSync(head.sync, 0, 0);
-        gl.deleteSync(head.sync);
-        if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
-          const { job, slotLit, slotPaint, slotState, hasPackProg } = head;
-          const { imgData, u8 } = this._getLitImgData(job.rw, job.rh);
-          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slotLit.pbo);
-          boundPbo = true;
-          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, u8, 0, job.rw * job.rh * 4);
-          this._writeLitTileToCanvas2D(targetEngine, job, imgData);
-
-          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slotPaint.pbo);
-          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this._packReadBuf, 0, byteLenFull);
-          let packedStateBytes = null;
-          if (hasPackProg) {
-            packedStateBytes = new Uint8Array(byteLenFull);
-            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slotState.pbo);
-            gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, packedStateBytes, 0, byteLenFull);
-          }
-          this._storePassiveEntryFromBuffers(targetEngine, job, this._packReadBuf, packedStateBytes);
-        } else {
-          head.slotLit._needsRecreate = true;
-          head.slotPaint._needsRecreate = true;
-          head.slotState._needsRecreate = true;
-        }
-        head.slotLit.inUse = false;
-        head.slotPaint.inUse = false;
-        head.slotState.inUse = false;
-      }
-      if (boundPbo) {
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      }
-    }
-
-    if (this._pendingTileQueue.length > 0) {
-      const hasPackProg = this._ensureAux('progPackState');
-      while (this._pendingTileQueue.length > 0) {
-        const job = this._pendingTileQueue.shift();
-        this._renderTileCommitSourcesToFbos(job);
-        const { imgData, u8 } = this._getLitImgData(job.rw, job.rh);
-        gl.readPixels(1, 1, job.rw, job.rh, gl.RGBA, gl.UNSIGNED_BYTE, u8);
-        this._writeLitTileToCanvas2D(targetEngine, job, imgData);
-
-        gl.disable(gl.BLEND);
-        gl.disable(gl.SCISSOR_TEST);
-        gl.bindVertexArray(this.gpuRenderer.vao);
-        gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.packScratch.fbo);
-        gl.useProgram(this.progRectMap);
-        gl.uniform4f(this.rectLocs.u_srcRect, 0, 0, 1, 1);
-        gl.uniform4f(this.rectLocs.u_dstRect, 0, 0, 1, 1);
-        gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, job.t.paint.tex);
-        gl.uniform1i(this.rectLocs.u_tex, 0);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-        gl.readPixels(0, 0, TILE_SIZE, TILE_SIZE, gl.RGBA, gl.UNSIGNED_BYTE, this._packReadBuf);
-
-        let packedStateBytes = null;
-        if (hasPackProg) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, this.packScratch.fbo);
-          gl.useProgram(this.progPackState);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, job.t.state.tex);
-          gl.uniform1i(this.packLocs.u_state, 0);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
-          packedStateBytes = new Uint8Array(byteLenFull);
-          gl.readPixels(0, 0, TILE_SIZE, TILE_SIZE, gl.RGBA, gl.UNSIGNED_BYTE, packedStateBytes);
-        }
-        this._storePassiveEntryFromBuffers(targetEngine, job, this._packReadBuf, packedStateBytes);
-      }
-      gl.disable(gl.SCISSOR_TEST);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    }
-
-    this._releaseBatchTiles();
-    this._notifyAllCommitsDone();
-  }
-
-  _discardPendingCommits() {
-    if (this._commitRafId !== null) {
-      cancelAnimationFrame(this._commitRafId);
-      this._commitRafId = null;
-    }
-    const gl = this.gl;
-    if (gl && !gl.isContextLost()) {
-      for (let i = 0; i < this._inFlightTilePBOs.length; i++) {
-        try { gl.deleteSync(this._inFlightTilePBOs[i].sync); } catch (_) {}
-      }
-    }
-    for (let i = 0; i < this._tilePboRing.length; i++) {
-      if (this._tilePboRing[i].inUse) {
-        this._tilePboRing[i]._needsRecreate = true;
-      }
-      this._tilePboRing[i].inUse = false;
-    }
-    this._inFlightTilePBOs.length = 0;
-    this._pendingTileQueue.length = 0;
-    this._releaseBatchTiles();
-    this._notifyAllCommitsDone();
   }
 
   _commitTilesToChunks(engine, syncImmediate = false) {
     if (this.activeTiles.size === 0) return;
 
     const gl = this.gl;
+    const queue = this.gpuRenderer?.commitQueue;
     const layer = this._strokeLayer >= 0 ? this._strokeLayer : engine.activeLayer;
     const projId = this._strokeProjId || engine.currentProjectId || 'default';
     const layerSet = engine.layerSettings ? engine.layerSettings[layer] : null;
@@ -5423,20 +5051,19 @@ export class GpuOilSolver {
     const { isShading, impasto, gloss, heightShield = 0.65 } = this.lastShadeParams;
     const doShade = (isShading && (impasto > 0.005 || gloss > 0.005)) ? 1 : 0;
 
-    this._ensureCommitResources();
-
     const surfMgr = engine.surfaceManager;
     const surfU = surfMgr ? surfMgr.getShaderUniforms() : { active: false };
     const surfTex = surfU.active ? surfMgr.ensureGpuTextures(gl) : { mapTex: null };
     const hasSurf = !!(surfU.active && surfTex.mapTex);
 
     const tilesMap = new Map();
+    const batchTileList = [];
     const dirtyTiles = [];
     this.activeTiles.forEach((t, key) => {
       if (t.dirty && t.maxX > t.minX && t.maxY > t.minY) {
         dirtyTiles.push(t);
         tilesMap.set(key, t);
-        this._commitBatchTileList.push(t);
+        batchTileList.push(t);
       } else {
         // Check if needed as a 1px apron neighbor by any adjacent dirty tile
         let neededAsNeighbor = false;
@@ -5451,7 +5078,7 @@ export class GpuOilSolver {
         }
         if (neededAsNeighbor) {
           tilesMap.set(key, t);
-          this._commitBatchTileList.push(t);
+          batchTileList.push(t);
         } else if (this.tilePool.length < MAX_POOL_TILES) {
           this.tilePool.push(t);
         } else {
@@ -5460,7 +5087,22 @@ export class GpuOilSolver {
       }
     });
     this.activeTiles.clear();
-    this._commitBatchTilesMap = tilesMap;
+
+    const releaseBatchTiles = () => {
+      for (let i = 0; i < batchTileList.length; i++) {
+        const t = batchTileList[i];
+        if (this.gl && !this.gl.isContextLost() && this.tilePool.length < MAX_POOL_TILES) {
+          this.tilePool.push(t);
+        } else {
+          this._destroyTileGpu(t);
+        }
+      }
+      batchTileList.length = 0;
+      tilesMap.clear();
+    };
+
+    const hasPackProg = this._ensureAux('progPackState');
+    const jobs = [];
 
     for (let i = 0; i < dirtyTiles.length; i++) {
       const t = dirtyTiles[i];
@@ -5490,14 +5132,60 @@ export class GpuOilSolver {
       engine.strokeMinY = Math.min(engine.strokeMinY ?? Infinity, worldMinY);
       engine.strokeMaxY = Math.max(engine.strokeMaxY ?? -Infinity, worldMinY + rh);
 
-      this._pendingTileQueue.push({
+      jobs.push({
+        owner: this,
         t, rw, rh, workX, workY, boxW, boxH,
         worldMinX, worldMinY,
         layer, projId, alphaLock,
         hasSelMask, selTex, selRect,
         hasSurf, surfU: { ...surfU }, surfTex,
         doShade, impasto, gloss, heightShield,
-        tilesMap
+        tilesMap,
+        coalesceKey: `oil|${projId}|${layer}|${t.tx},${t.ty}`,
+        coalesceMode: 'replace',
+        pinsTiles: true,
+        bufferCount: hasPackProg ? 3 : 2,
+        renderMultiSources: (glCtx, _eng, job, capture) => {
+          if (!this.ready || !this.workUnpremult || !this.packScratch) return false;
+
+          // 1. Render lit & unpremult
+          this._renderTileCommitSourcesToFbos(job);
+          if (!capture(this.workUnpremult.fbo, 1, 1, job.rw, job.rh)) return false;
+
+          // 2. Render tile.paint
+          glCtx.disable(glCtx.BLEND);
+          glCtx.disable(glCtx.SCISSOR_TEST);
+          glCtx.bindVertexArray(this.gpuRenderer.vao);
+          glCtx.viewport(0, 0, TILE_SIZE, TILE_SIZE);
+          glCtx.bindFramebuffer(glCtx.FRAMEBUFFER, this.packScratch.fbo);
+          glCtx.useProgram(this.progRectMap);
+          glCtx.uniform4f(this.rectLocs.u_srcRect, 0, 0, 1, 1);
+          glCtx.uniform4f(this.rectLocs.u_dstRect, 0, 0, 1, 1);
+          glCtx.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
+          glCtx.activeTexture(glCtx.TEXTURE0);
+          glCtx.bindTexture(glCtx.TEXTURE_2D, job.t.paint.tex);
+          glCtx.uniform1i(this.rectLocs.u_tex, 0);
+          glCtx.drawArrays(glCtx.TRIANGLES, 0, 6);
+          if (!capture(this.packScratch.fbo, 0, 0, TILE_SIZE, TILE_SIZE)) return false;
+
+          // 3. Render packed tile.state
+          if (hasPackProg) {
+            glCtx.bindFramebuffer(glCtx.FRAMEBUFFER, this.packScratch.fbo);
+            glCtx.useProgram(this.progPackState);
+            glCtx.activeTexture(glCtx.TEXTURE0);
+            glCtx.bindTexture(glCtx.TEXTURE_2D, job.t.state.tex);
+            glCtx.uniform1i(this.packLocs.u_state, 0);
+            glCtx.drawArrays(glCtx.TRIANGLES, 0, 6);
+            if (!capture(this.packScratch.fbo, 0, 0, TILE_SIZE, TILE_SIZE)) return false;
+          }
+          return true;
+        },
+        writeBuffers: (eng, buffers, _specs, job, q) => {
+          const scratchCanvas = q.putReadBytesToScratch(buffers[0], job.rw, job.rh);
+          this._writeLitTileToCanvas2D(eng, job, scratchCanvas);
+          const packedStateBytes = (hasPackProg && buffers[2]) ? new Uint8Array(buffers[2]) : null;
+          this._storePassiveEntryFromBuffers(eng, job, buffers[1], packedStateBytes);
+        }
       });
     }
 
@@ -5511,19 +5199,16 @@ export class GpuOilSolver {
       engine._markDirty(id, layer, false, false, true, keepGpuClean);
     });
 
-    if (this._pendingTileQueue.length === 0) {
-      this._releaseBatchTiles();
-      this._notifyAllCommitsDone();
+    if (jobs.length === 0 || !queue) {
+      releaseBatchTiles();
       return;
     }
 
-    const mustSync = syncImmediate || !this._pboSupported || engine.currentProjectId === '__prewarm__';
-    if (mustSync) {
-      this.flushPendingCommits(engine);
-    } else {
-      this._dispatchNextTilePBOs(4);
-      this._scheduleCommitPump(engine);
-    }
+    queue.enqueueBatch(engine, jobs, {
+      releaseTiles: releaseBatchTiles,
+      pinsTiles: true,
+      syncImmediate
+    });
   }
 
   hasPendingOilHistory() {
@@ -5626,7 +5311,7 @@ export class GpuOilSolver {
 
   cancel(engine = null, restoreDirty = true) {
     this._resetMoveBatch();
-    this._discardPendingCommits();
+    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
     this._discardReservoirReads();
     const targetEngine = engine || (this.gpuRenderer ? this.gpuRenderer.engine : null);
     const layer = this._strokeLayer >= 0 ? this._strokeLayer : (targetEngine ? targetEngine.activeLayer : -1);
@@ -5659,10 +5344,9 @@ export class GpuOilSolver {
   }
 
   onContextLost() {
-    this._discardPendingCommits();
+    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
     this._discardReservoirReads();
     cleanupPendingProgs(null, this);
-    this._tilePboRing = [];
     this._resPboRing = [];
     this.activeTiles.clear();
     this.tilePool = [];
@@ -5698,20 +5382,10 @@ export class GpuOilSolver {
     while (this.tilePool.length > keep) {
       this._destroyTileGpu(this.tilePool.pop());
     }
-    if (aggressive) {
-      if (this._commitCanvas) {
-        this._commitCanvas.width = 0;
-        this._commitCanvas.height = 0;
-        this._commitCanvas = null;
-        this._commitCtx = null;
-      }
-      this._litImgDataMap.clear();
-      this._readBuf = null;
-    }
   }
 
   dispose() {
-    this._discardPendingCommits();
+    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
     this._discardReservoirReads();
     const gl = this.gl;
     if (!gl) return;
@@ -5721,17 +5395,12 @@ export class GpuOilSolver {
       this._destroyTileGpu(this.tilePool[i]);
     }
     this.tilePool = [];
-    for (let i = 0; i < this._tilePboRing.length; i++) {
-      if (this._tilePboRing[i].pbo) gl.deleteBuffer(this._tilePboRing[i].pbo);
-    }
-    this._tilePboRing = [];
     for (let i = 0; i < this._resPboRing.length; i++) {
       if (this._resPboRing[i].pbo) gl.deleteBuffer(this._resPboRing[i].pbo);
     }
     this._resPboRing = [];
     this.touchedChunks.clear();
     this.passiveTiles.clear();
-    this._litImgDataMap.clear();
 
     const delTexFbo = (o) => {
       if (!o) return;
@@ -5755,9 +5424,6 @@ export class GpuOilSolver {
       this.progLight, this.progUnpremult
     ].forEach(p => { if (p) gl.deleteProgram(p); });
 
-    this._commitCanvas = null;
-    this._commitCtx = null;
-    this._readBuf = null;
     this.ready = false;
     this._resourcesReady = false;
     this._initPromise = null;

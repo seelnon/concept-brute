@@ -598,6 +598,7 @@ export class Engine {
               this.gpuRenderer.mainBrushSolver?.trimPooledResources?.(opts);
               this.gpuRenderer.wireframeSolver?.trimPooledResources?.(opts);
               this.gpuRenderer.dryBrushSolver?.trimPooledResources?.(opts);
+              this.gpuRenderer.commitQueue?.trimPooledResources?.(opts);
           }
       }
   }

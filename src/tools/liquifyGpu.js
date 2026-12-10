@@ -22,9 +22,6 @@ import {
 } from '../engine/shaderCompiler.js';
 
 const TILE_SIZE = 256;
-const COMMIT_TILE = 512;
-const PBO_RING_SIZE = 4;
-const ASYNC_FRAME_BUDGET_MS = 2.2;
 const DEFAULT_DISP_RES = 256;
 const WORK_WORLD = 2048;
 const MAX_DISP_POOL = 96;
@@ -294,22 +291,6 @@ void main() {
 }
 `;
 
-// Converts premultiplied RGBA chunk texture -> straight RGBA for Canvas2D endStroke commit
-const UNPREMULT_FS = `#version 300 es
-precision highp float;
-in vec2 v_uv;
-uniform sampler2D u_tex;
-out vec4 outRgba;
-void main() {
-  vec4 p = texture(u_tex, v_uv);
-  if (p.a <= 0.002) {
-    outRgba = vec4(0.0);
-  } else {
-    outRgba = vec4(clamp(p.rgb / p.a, 0.0, 1.0), p.a);
-  }
-}
-`;
-
 export class GpuLiquifySolver {
   constructor(gpuRenderer, opts = {}) {
     this.gpuRenderer = gpuRenderer;
@@ -349,19 +330,6 @@ export class GpuLiquifySolver {
     this.boundMaxDx = 0;
     this.boundMinDy = 0;
     this.boundMaxDy = 0;
-
-    // Async PBO commit pipeline state
-    this._pboSupported = false;
-    this._pboRing = [];
-    this._pendingQueue = [];
-    this._inFlightPBOs = [];
-    this._commitRafId = null;
-    this._onAllCommitsDone = [];
-    this._commitCanvas = null;
-    this._commitCtx = null;
-    this._commitImgData = null;
-    this._commitU8 = null;
-    this._edgeImgDataMap = new Map();
 
     if (!opts.deferCompile) {
       this.ensureReadySync();
@@ -412,15 +380,6 @@ export class GpuLiquifySolver {
         fs: WARP_CRISP_FS,
         label: 'Liquify:warpCrisp',
         uniforms: warpUniforms,
-        tier: 'core'
-      },
-      {
-        prop: 'progUnpremult',
-        locsProp: 'unpremultLocs',
-        vs: RECT_MAP_VS,
-        fs: UNPREMULT_FS,
-        label: 'Liquify:unpremult',
-        uniforms: ['u_srcRect', 'u_dstRect', 'u_uvSubRect', 'u_tex'],
         tier: 'core'
       },
       {
@@ -552,19 +511,10 @@ export class GpuLiquifySolver {
     }
 
     this.chunkBlitFbo = gl.createFramebuffer();
-    this.commitTile = this._createTexFbo(COMMIT_TILE, COMMIT_TILE, false);
-    if (!this.chunkBlitFbo || !this.commitTile) {
+    if (!this.chunkBlitFbo) {
       this.dispose();
       return false;
     }
-
-    this._pboSupported = (
-      typeof gl.PIXEL_PACK_BUFFER === 'number' &&
-      typeof gl.fenceSync === 'function' &&
-      typeof gl.clientWaitSync === 'function' &&
-      typeof gl.getBufferSubData === 'function' &&
-      typeof gl.deleteSync === 'function'
-    );
 
     // Pre-warm 4 displacement tiles for default resolution
     const initPool = this.dispPools[this._activeDispRes];
@@ -644,7 +594,6 @@ export class GpuLiquifySolver {
 
   _preparePrewarmResources(engine) {
     const gl = this.gl;
-    this._ensureCommitResources();
 
     const cw = engine?.isStatic ? (engine.staticWidth || 1024) : (engine?.chunkSize || 1024);
     const ch = engine?.isStatic ? (engine.staticHeight || 1024) : (engine?.chunkSize || 1024);
@@ -734,9 +683,12 @@ export class GpuLiquifySolver {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (stepIdx === 3) {
       const dummyOrigTex = (this.origPool[0] && this.origPool[0].tex) ? this.origPool[0].tex : this.workDispA.tex;
+      const tempTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tempTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.chunkBlitFbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.commitTile.tex, 0);
-      gl.viewport(0, 0, COMMIT_TILE, COMMIT_TILE);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tempTex, 0);
+      gl.viewport(0, 0, 4, 4);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
 
@@ -756,28 +708,15 @@ export class GpuLiquifySolver {
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.workDispB.tex);
         gl.uniform1i(locs.u_workDisp, 1);
-        gl.uniform4f(locs.u_dstWorldRect, 0, 0, COMMIT_TILE, COMMIT_TILE);
-        gl.uniform4f(locs.u_srcWorldBounds, 0, 0, COMMIT_TILE, COMMIT_TILE);
+        gl.uniform4f(locs.u_dstWorldRect, 0, 0, 4, 4);
+        gl.uniform4f(locs.u_srcWorldBounds, 0, 0, 4, 4);
         gl.uniform2f(locs.u_dispOrigin, 0, 0);
         gl.uniform1f(locs.u_dispWorldSize, WORK_WORLD);
         gl.uniform4f(locs.u_dispClamp, 0.001, 0.001, 0.999, 0.999);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
-    } else if (stepIdx === 4) {
-      const dummyOrigTex = (this.origPool[0] && this.origPool[0].tex) ? this.origPool[0].tex : this.workDispA.tex;
-      gl.viewport(0, 0, COMMIT_TILE, COMMIT_TILE);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.commitTile.fbo);
-      gl.useProgram(this.progUnpremult);
-      gl.uniform4f(this.unpremultLocs.u_srcRect, 0, 0, 4, 4);
-      gl.uniform4f(this.unpremultLocs.u_dstRect, 0, 0, COMMIT_TILE, COMMIT_TILE);
-      gl.uniform4f(this.unpremultLocs.u_uvSubRect, 0, 0, 0.01, 0.01);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, dummyOrigTex);
-      gl.uniform1i(this.unpremultLocs.u_tex, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (tempTex) gl.deleteTexture(tempTex);
     }
   }
 
@@ -790,7 +729,7 @@ export class GpuLiquifySolver {
     if (this._pipelinesWarmed) return;
 
     this._runPrewarmClear(gl);
-    for (let s = 0; s < 5; s++) {
+    for (let s = 0; s < 4; s++) {
       this._runPrewarmStep(gl, s, cfg);
     }
     this._restoreDefaultGlState();
@@ -813,12 +752,12 @@ export class GpuLiquifySolver {
     this._runPrewarmClear(gl);
     this._restoreDefaultGlState();
 
-    for (let s = 0; s < 5; s++) {
+    for (let s = 0; s < 4; s++) {
       await yieldBrowserSlice(yieldMs, preferRaf);
       if (!this.ready || gl.isContextLost() || opts.shouldAbort?.()) return false;
       this._runPrewarmStep(gl, s, cfg);
       this._restoreDefaultGlState();
-      opts.onPipelineProgress?.(s + 1, 5);
+      opts.onPipelineProgress?.(s + 1, 4);
     }
     this._pipelinesWarmed = true;
     return true;
@@ -923,6 +862,10 @@ export class GpuLiquifySolver {
     if (!chunk) return null;
 
     const layer = engine.activeLayer;
+    const commitQ = this.gpuRenderer?.commitQueue;
+    if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+      engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+    }
     const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
     const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
     const cw = engine.isStatic ? engine.staticWidth : (chunk.width || engine.chunkSize);
@@ -1507,334 +1450,28 @@ export class GpuLiquifySolver {
   }
 
   hasPendingCommits() {
-    return this._pendingQueue.length > 0 || this._inFlightPBOs.length > 0;
+    return !!this.gpuRenderer?.commitQueue?.hasPendingForOwner(this);
   }
 
   whenCommitsDone(cb) {
     if (typeof cb !== 'function') return;
-    if (!this.hasPendingCommits()) {
-      cb();
-      return;
-    }
-    this._onAllCommitsDone.push(cb);
-  }
-
-  _notifyAllCommitsDone() {
-    if (this._onAllCommitsDone.length === 0) return;
-    const cbs = this._onAllCommitsDone.slice();
-    this._onAllCommitsDone.length = 0;
-    for (let i = 0; i < cbs.length; i++) {
-      try {
-        cbs[i]();
-      } catch (e) {
-        console.warn('GPU commit completion callback error:', e);
-      }
-    }
-  }
-
-  _ensureCommitResources() {
-    const gl = this.gl;
-    if (!this._commitCanvas) {
-      this._commitCanvas = document.createElement('canvas');
-      this._commitCanvas.width = COMMIT_TILE;
-      this._commitCanvas.height = COMMIT_TILE;
-      this._commitCtx = this._commitCanvas.getContext('2d');
-      this._commitImgData = this._commitCtx.createImageData(COMMIT_TILE, COMMIT_TILE);
-      this._commitU8 = new Uint8Array(this._commitImgData.data.buffer);
-    }
-    if (this._pboSupported && this._pboRing.length === 0 && gl && !gl.isContextLost()) {
-      const maxBytes = COMMIT_TILE * COMMIT_TILE * 4;
-      for (let i = 0; i < PBO_RING_SIZE; i++) {
-        const pbo = gl.createBuffer();
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-        gl.bufferData(gl.PIXEL_PACK_BUFFER, maxBytes, gl.STREAM_READ);
-        this._pboRing.push({ pbo, inUse: false, _needsRecreate: false });
-      }
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    }
-  }
-
-  _getTileImgData(rw, rh) {
-    if (rw === COMMIT_TILE && rh === COMMIT_TILE) {
-      return { imgData: this._commitImgData, u8: this._commitU8 };
-    }
-    const key = `${rw}x${rh}`;
-    let entry = this._edgeImgDataMap.get(key);
-    if (!entry) {
-      if (this._edgeImgDataMap.size >= 16) {
-        this._edgeImgDataMap.clear();
-      }
-      const imgData = this._commitCtx.createImageData(rw, rh);
-      entry = {
-        imgData,
-        u8: new Uint8Array(imgData.data.buffer)
-      };
-      this._edgeImgDataMap.set(key, entry);
-    }
-    return entry;
-  }
-
-  _beginReadbackPass() {
-    const gl = this.gl;
-    gl.disable(gl.BLEND);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.bindVertexArray(this.gpuRenderer.vao);
-    gl.useProgram(this.progUnpremult);
-    gl.uniform1i(this.unpremultLocs.u_tex, 0);
-    gl.uniform4f(this.unpremultLocs.u_dstRect, 0, 0, COMMIT_TILE, COMMIT_TILE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.commitTile.fbo);
-    gl.viewport(0, 0, COMMIT_TILE, COMMIT_TILE);
-    gl.enable(gl.SCISSOR_TEST);
-  }
-
-  _endReadbackPass() {
-    const gl = this.gl;
-    if (this._pboSupported) {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    }
-    gl.disable(gl.SCISSOR_TEST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.bindVertexArray(null);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  }
-
-  _writeTileToCanvas2D(item, imgData) {
-    const { ctx, tx, ty, rw, rh } = item;
-    if (!ctx) return;
-    this._commitCtx.putImageData(imgData, 0, 0);
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 1.0;
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(tx, ty, rw, rh);
-    ctx.drawImage(this._commitCanvas, 0, 0, rw, rh, tx, ty, rw, rh);
-    ctx.restore();
-  }
-
-  _dispatchNextPBOs(maxDispatch = PBO_RING_SIZE) {
-    const gl = this.gl;
-    if (!gl || !this._pboSupported || this._pendingQueue.length === 0) return 0;
-
-    let freeCount = 0;
-    for (let i = 0; i < this._pboRing.length; i++) {
-      if (!this._pboRing[i].inUse) freeCount++;
-    }
-    const targetDispatch = Math.min(maxDispatch, freeCount, this._pendingQueue.length);
-    if (targetDispatch <= 0) return 0;
-
-    this._beginReadbackPass();
-    let dispatched = 0;
-    while (dispatched < targetDispatch && this._pendingQueue.length > 0) {
-      let slot = null;
-      for (let i = 0; i < this._pboRing.length; i++) {
-        if (!this._pboRing[i].inUse) {
-          slot = this._pboRing[i];
-          break;
-        }
-      }
-      if (!slot) break;
-
-      const tile = this._pendingQueue.shift();
-      const { tex, tx, ty, rw, rh, texW, texH } = tile;
-
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.scissor(0, 0, rw, rh);
-      gl.uniform4f(this.unpremultLocs.u_srcRect, 0, 0, rw, rh);
-      gl.uniform4f(
-        this.unpremultLocs.u_uvSubRect,
-        tx / texW,
-        ty / texH,
-        rw / texW,
-        rh / texH
-      );
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-      slot.inUse = true;
-      if (slot._needsRecreate || !slot.pbo) {
-        if (slot.pbo) gl.deleteBuffer(slot.pbo);
-        slot.pbo = gl.createBuffer();
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-        gl.bufferData(gl.PIXEL_PACK_BUFFER, COMMIT_TILE * COMMIT_TILE * 4, gl.STREAM_READ);
-        slot._needsRecreate = false;
-      } else {
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-      }
-      gl.readPixels(0, 0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      this._inFlightPBOs.push({ slot, sync, tile });
-      dispatched++;
-    }
-    this._endReadbackPass();
-    if (dispatched > 0) {
-      gl.flush();
-    }
-    return dispatched;
-  }
-
-  _scheduleCommitPump() {
-    if (this._commitRafId !== null) return;
-    if (!this.hasPendingCommits()) return;
-    this._commitRafId = requestAnimationFrame(() => {
-      this._commitRafId = null;
-      this._pumpAsyncCommits();
-    });
-  }
-
-  _pumpAsyncCommits() {
-    const gl = this.gl;
-    if (!this.ready || !gl || gl.isContextLost()) {
-      this._discardPendingCommits();
-      return;
-    }
-
-    const tStart = performance.now();
-    this._ensureCommitResources();
-
-    // 1. Drain completed PBOs with zero-blocking clientWaitSync (timeout 0)
-    let boundPbo = false;
-    while (this._inFlightPBOs.length > 0) {
-      const head = this._inFlightPBOs[0];
-      const status = gl.clientWaitSync(head.sync, 0, 0);
-      if (status === gl.TIMEOUT_EXPIRED) {
-        break;
-      }
-      this._inFlightPBOs.shift();
-      gl.deleteSync(head.sync);
-
-      if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
-        const { tile, slot } = head;
-        const { imgData, u8 } = this._getTileImgData(tile.rw, tile.rh);
-        const byteLen = tile.rw * tile.rh * 4;
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-        boundPbo = true;
-        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, u8, 0, byteLen);
-        this._writeTileToCanvas2D(tile, imgData);
-      } else {
-        head.slot._needsRecreate = true;
-      }
-      head.slot.inUse = false;
-
-      if ((performance.now() - tStart) >= ASYNC_FRAME_BUDGET_MS) {
-        break;
-      }
-    }
-    if (boundPbo) {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    }
-
-    // 2. Dispatch next batch of non-blocking PBO reads if within CPU budget
-    if (this._pendingQueue.length > 0 && (performance.now() - tStart) < ASYNC_FRAME_BUDGET_MS) {
-      this._dispatchNextPBOs(3);
-    }
-
-    if (this.hasPendingCommits()) {
-      this._scheduleCommitPump();
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue) {
+      queue.whenDoneForOwner(this, cb);
     } else {
-      this._notifyAllCommitsDone();
+      cb();
     }
   }
 
   flushPendingCommits(engine = null) {
-    if (this._commitRafId !== null) {
-      cancelAnimationFrame(this._commitRafId);
-      this._commitRafId = null;
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue) {
+      queue.flushByOwner(engine || this.gpuRenderer?.engine, this);
     }
-    if (!this.hasPendingCommits()) {
-      this._notifyAllCommitsDone();
-      return;
-    }
-
-    const gl = this.gl;
-    if (!this.ready || !gl || gl.isContextLost()) {
-      this._discardPendingCommits();
-      return;
-    }
-
-    this._ensureCommitResources();
-
-    // 1. Complete any in-flight PBO readbacks with a single gl.finish()
-    if (this._inFlightPBOs.length > 0) {
-      gl.finish();
-      let boundPbo = false;
-      while (this._inFlightPBOs.length > 0) {
-        const item = this._inFlightPBOs.shift();
-        const status = gl.clientWaitSync(item.sync, 0, 0);
-        gl.deleteSync(item.sync);
-        if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
-          const { tile, slot } = item;
-          const { imgData, u8 } = this._getTileImgData(tile.rw, tile.rh);
-          const byteLen = tile.rw * tile.rh * 4;
-          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-          boundPbo = true;
-          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, u8, 0, byteLen);
-          this._writeTileToCanvas2D(tile, imgData);
-        } else {
-          item.slot._needsRecreate = true;
-        }
-        item.slot.inUse = false;
-      }
-      if (boundPbo) {
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      }
-    }
-
-    // 2. Drain any remaining queued tiles synchronously
-    if (this._pendingQueue.length > 0) {
-      this._beginReadbackPass();
-      while (this._pendingQueue.length > 0) {
-        const tile = this._pendingQueue.shift();
-        const { tex, tx, ty, rw, rh, texW, texH } = tile;
-        const { imgData, u8 } = this._getTileImgData(rw, rh);
-
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.scissor(0, 0, rw, rh);
-        gl.uniform4f(this.unpremultLocs.u_srcRect, 0, 0, rw, rh);
-        gl.uniform4f(
-          this.unpremultLocs.u_uvSubRect,
-          tx / texW,
-          ty / texH,
-          rw / texW,
-          rh / texH
-        );
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-        gl.readPixels(0, 0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, u8);
-        this._writeTileToCanvas2D(tile, imgData);
-      }
-      this._endReadbackPass();
-    }
-
-    this._notifyAllCommitsDone();
-  }
-
-  _discardPendingCommits() {
-    if (this._commitRafId !== null) {
-      cancelAnimationFrame(this._commitRafId);
-      this._commitRafId = null;
-    }
-    const gl = this.gl;
-    if (gl && !gl.isContextLost()) {
-      for (let i = 0; i < this._inFlightPBOs.length; i++) {
-        try { gl.deleteSync(this._inFlightPBOs[i].sync); } catch (_) {}
-      }
-    }
-    for (let i = 0; i < this._pboRing.length; i++) {
-      if (this._pboRing[i].inUse) {
-        this._pboRing[i]._needsRecreate = true;
-      }
-      this._pboRing[i].inUse = false;
-    }
-    this._inFlightPBOs.length = 0;
-    this._pendingQueue.length = 0;
-    this._notifyAllCommitsDone();
   }
 
   onContextLost() {
-    this._discardPendingCommits();
+    this.gpuRenderer?.commitQueue?.discardByOwner(this);
     cleanupPendingProgs(null, this);
     this.activeDispTiles.clear();
     this.dispPools = { 128: [], 256: [] };
@@ -1845,10 +1482,8 @@ export class GpuLiquifySolver {
     this._sumiStrokeBefore = null;
     this._sumiStrokeDstBounds = null;
     this._sumiWarpedThisStroke = false;
-    this._pboRing = [];
     this.workDispA = null;
     this.workDispB = null;
-    this.commitTile = null;
     this.chunkBlitFbo = null;
     this.progRectMap = null;
     this.progBlit = null;
@@ -1856,7 +1491,6 @@ export class GpuLiquifySolver {
     this.progWarpFast = null;
     this.progWarpCrisp = null;
     this.progWarpUltra = null;
-    this.progUnpremult = null;
     this._sessionActive = false;
     this._sessionProjectId = null;
     this._sessionLayer = -1;
@@ -1870,7 +1504,9 @@ export class GpuLiquifySolver {
     if (this.touchedDestChunks.size === 0) return;
 
     const layer = engine.activeLayer;
-    this._ensureCommitResources();
+    const queue = this.gpuRenderer?.commitQueue;
+    const projId = engine.currentProjectId || 'default';
+    const requireSync = !!(syncImmediate || hasActivePaintMask(engine) || !queue?.isAsyncSupported());
 
     if (!engine.offscreenDirty) {
       engine.offscreenDirty = new Set();
@@ -1921,40 +1557,15 @@ export class GpuLiquifySolver {
       engine.dirtyChunks.add(`${id}|${layer}`);
       engine.offscreenDirty.add(`${id}|${layer}`);
 
-      for (let ty = ry0; ty < ry1; ty += COMMIT_TILE) {
-        const rh = Math.min(COMMIT_TILE, ry1 - ty);
-        for (let tx = rx0; tx < rx1; tx += COMMIT_TILE) {
-          const rw = Math.min(COMMIT_TILE, rx1 - tx);
-          this._pendingQueue.push({
-            id,
-            layer,
-            chunk,
-            ctx,
-            tex,
-            tx,
-            ty,
-            rw,
-            rh,
-            texW,
-            texH
-          });
-        }
-      }
+      queue?.enqueueChunkTexSync(
+        engine,
+        chunk,
+        id,
+        layer,
+        { x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0 },
+        { owner: this, projId, syncImmediate: requireSync }
+      );
     });
-
-    if (!this.hasPendingCommits()) return;
-
-    const requireSync = syncImmediate || !this._pboSupported || hasActivePaintMask(engine);
-    if (requireSync) {
-      this.flushPendingCommits(engine);
-    } else {
-      // Kick off first ring batch of non-blocking async PBO DMA transfers immediately,
-      // then drain across upcoming rAF slices with 0 blocking gl.readPixels stalls.
-      this._dispatchNextPBOs(PBO_RING_SIZE);
-      if (this.hasPendingCommits()) {
-        this._scheduleCommitPump();
-      }
-    }
   }
 
   _warpSumiPassiveAfterCommit(engine) {
@@ -2075,9 +1686,8 @@ export class GpuLiquifySolver {
   }
 
   resetProjectState() {
-    this._discardPendingCommits();
+    this.gpuRenderer?.commitQueue?.discardByOwner(this);
     this.cancel(null);
-    this._edgeImgDataMap.clear();
     const gl = this.gl;
     if (gl && !gl.isContextLost()) {
       for (const res of [128, 256]) {
@@ -2093,10 +1703,7 @@ export class GpuLiquifySolver {
   }
 
   trimPooledResources({ aggressive = true } = {}) {
-    if (this.active || this._sessionActive || (this._pendingCommits && this._pendingCommits.length > 0)) return;
-    if (aggressive && this._edgeImgDataMap) {
-      this._edgeImgDataMap.clear();
-    }
+    if (this.active || this._sessionActive || this.hasPendingCommits()) return;
     const gl = this.gl;
     if (!gl || gl.isContextLost()) return;
     const keepDisp = aggressive ? 0 : 2;
@@ -2112,16 +1719,10 @@ export class GpuLiquifySolver {
         this._delTexFbo(this.origPool.pop());
       }
     }
-    if (aggressive && this._commitCanvas) {
-      this._commitCanvas.width = 0;
-      this._commitCanvas.height = 0;
-      this._commitCanvas = null;
-      this._commitCtx = null;
-    }
   }
 
   dispose() {
-    this._discardPendingCommits();
+    this.gpuRenderer?.commitQueue?.discardByOwner(this);
     const gl = this.gl;
     if (!gl) return;
     cleanupPendingProgs(gl, this);
@@ -2141,12 +1742,8 @@ export class GpuLiquifySolver {
       for (const o of this.origPool) {
         this._delTexFbo(o);
       }
-      for (const slot of this._pboRing) {
-        if (slot && slot.pbo) gl.deleteBuffer(slot.pbo);
-      }
       this._delTexFbo(this.workDispA);
       this._delTexFbo(this.workDispB);
-      this._delTexFbo(this.commitTile);
       if (this.chunkBlitFbo) gl.deleteFramebuffer(this.chunkBlitFbo);
       [
         this.progRectMap,
@@ -2154,8 +1751,7 @@ export class GpuLiquifySolver {
         this.progDisplace,
         this.progWarpFast,
         this.progWarpCrisp,
-        this.progWarpUltra,
-        this.progUnpremult
+        this.progWarpUltra
       ].forEach((p) => {
         if (p) gl.deleteProgram(p);
       });
@@ -2167,15 +1763,8 @@ export class GpuLiquifySolver {
     this.progWarpFast = null;
     this.progWarpCrisp = null;
     this.progWarpUltra = null;
-    this.progUnpremult = null;
     this.dispPools = { 128: [], 256: [] };
     this.origPool = [];
-    this._pboRing = [];
-    this._edgeImgDataMap.clear();
-    this._commitCanvas = null;
-    this._commitCtx = null;
-    this._commitImgData = null;
-    this._commitU8 = null;
     this.ready = false;
     this._resourcesReady = false;
     this.active = false;

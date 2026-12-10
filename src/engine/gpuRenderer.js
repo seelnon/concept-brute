@@ -509,8 +509,12 @@ export class GPURenderer {
         }
       }
       if (this.airSolver) {
-        this.airSolver.active = false;
-        this.airSolver.ready = false;
+        if (this.airSolver.onContextLost) {
+          this.airSolver.onContextLost();
+        } else {
+          this.airSolver.active = false;
+          this.airSolver.ready = false;
+        }
       }
       if (this.sumiSolver) {
         if (this.sumiSolver.onContextLost) {

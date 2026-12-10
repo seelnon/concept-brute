@@ -227,6 +227,27 @@ export function captureLayerSnapshot(engine, chunk, layer, options = {}) {
     };
 }
 
+function _attachContainerSyncHandlers(container) {
+    if (!container || container._hasContainerSyncHandlers) return;
+    container._hasContainerSyncHandlers = true;
+    container._resolveSync = () => {
+        if (!container.patches) return;
+        container.patches.forEach((p) => {
+            if (p && typeof p._resolveSync === 'function') {
+                p._resolveSync();
+            }
+        });
+    };
+    container._cancelSync = () => {
+        if (!container.patches) return;
+        container.patches.forEach((p) => {
+            if (p && typeof p._cancelSync === 'function') {
+                p._cancelSync();
+            }
+        });
+    };
+}
+
 export function backupChunkRect(engine, chunk, id, rectPx, options = {}) {
     if (!engine || !chunk) return null;
     const layer = options.layer !== undefined ? options.layer : engine.activeLayer;
@@ -238,6 +259,27 @@ export function backupChunkRect(engine, chunk, id, rectPx, options = {}) {
     const needCanvas = !!options.needCanvas;
     const willReadFrequently = !!options.willReadFrequently;
 
+    const commitQ = engine.gpuRenderer?.commitQueue;
+    const projId = engine.currentProjectId || 'default';
+    const hasGpuTex = !!(chunk.gpuTextures && chunk.gpuTextures[layer]);
+    const gpuClean = hasGpuTex && !(chunk.gpuDirty && chunk.gpuDirty[layer]);
+    const gpuAhead = !!(
+        commitQ &&
+        typeof commitQ.hasPendingForChunk === 'function' &&
+        commitQ.hasPendingForChunk(chunk.cx, chunk.cy, layer, projId)
+    );
+    const allowGpuBackup = !options.fromSumi && !options.forceCpuBackup;
+    const useGpuSnapshot = !!(
+        allowGpuBackup &&
+        gpuAhead &&
+        gpuClean &&
+        commitQ.canCaptureGpuBackup?.(engine, chunk, layer)
+    );
+
+    if (gpuAhead && !gpuClean && allowGpuBackup && !useGpuSnapshot && typeof commitQ.flushForChunk === 'function') {
+        commitQ.flushForChunk(engine, chunk.cx, chunk.cy, layer, projId);
+    }
+
     if (existing) {
         if (!existing.isPatchList) {
             return existing;
@@ -246,7 +288,8 @@ export function backupChunkRect(engine, chunk, id, rectPx, options = {}) {
         const wasChunkEmpty = options.wasEmpty !== undefined
             ? !!options.wasEmpty
             : !!(chunk.isEmpty && chunk.isEmpty[layer]);
-        if (!needCanvas && wasChunkEmpty) {
+        const allowEmptyFastPath = !needCanvas && wasChunkEmpty && !(gpuAhead && options.wasEmpty === undefined);
+        if (allowEmptyFastPath) {
             const emptyEntry = {
                 layer,
                 canvas: null,
@@ -264,12 +307,13 @@ export function backupChunkRect(engine, chunk, id, rectPx, options = {}) {
             return emptyEntry;
         }
 
-        if (!rectPx || (srcCanvas.width * srcCanvas.height) <= 512 * 512) {
+        if (!useGpuSnapshot && (!rectPx || (srcCanvas.width * srcCanvas.height) <= 512 * 512)) {
             return backupChunkLayer(engine, chunk, id, options);
         }
     }
 
-    const bounds = _normalizeRectPx(rectPx, srcCanvas.width, srcCanvas.height);
+    const effectiveRect = rectPx || { x: 0, y: 0, w: srcCanvas.width, h: srcCanvas.height };
+    const bounds = _normalizeRectPx(effectiveRect, srcCanvas.width, srcCanvas.height);
     if (!bounds) {
         return existing || null;
     }
@@ -296,6 +340,8 @@ export function backupChunkRect(engine, chunk, id, rectPx, options = {}) {
     const ty0 = Math.floor(bounds.y0 / PATCH_TILE_SIZE);
     const ty1 = Math.floor((bounds.y1 - 1) / PATCH_TILE_SIZE);
 
+    const gpuCaptureItems = useGpuSnapshot ? [] : null;
+
     for (let ty = ty0; ty <= ty1; ty++) {
         for (let tx = tx0; tx <= tx1; tx++) {
             const pk = `${tx},${ty}`;
@@ -313,14 +359,8 @@ export function backupChunkRect(engine, chunk, id, rectPx, options = {}) {
                 pCtx = patchCanvas.getContext('2d', willReadFrequently ? { willReadFrequently: true } : undefined);
                 patchCanvas._cached2dCtx = pCtx;
             }
-            pCtx.save();
-            pCtx.setTransform(1, 0, 0, 1, 0, 0);
-            pCtx.globalAlpha = 1.0;
-            pCtx.globalCompositeOperation = 'copy';
-            pCtx.drawImage(srcCanvas, rx, ry, rw, rh, 0, 0, rw, rh);
-            pCtx.restore();
 
-            container.patches.set(pk, {
+            const patchEntry = {
                 rx,
                 ry,
                 rw,
@@ -330,7 +370,41 @@ export function backupChunkRect(engine, chunk, id, rectPx, options = {}) {
                 width: rw,
                 height: rh,
                 _willReadFrequently: willReadFrequently
-            });
+            };
+            container.patches.set(pk, patchEntry);
+
+            if (useGpuSnapshot) {
+                gpuCaptureItems.push({ entry: patchEntry, rx, ry, rw, rh });
+            } else {
+                pCtx.save();
+                pCtx.setTransform(1, 0, 0, 1, 0, 0);
+                pCtx.globalAlpha = 1.0;
+                pCtx.globalCompositeOperation = 'copy';
+                pCtx.drawImage(srcCanvas, rx, ry, rw, rh, 0, 0, rw, rh);
+                pCtx.restore();
+            }
+        }
+    }
+
+    if (gpuCaptureItems && gpuCaptureItems.length > 0) {
+        const captured = commitQ.captureGpuBackupPatches(engine, chunk, layer, gpuCaptureItems);
+        if (captured) {
+            _attachContainerSyncHandlers(container);
+        } else {
+            // Safe fallback if GL backup capture could not initialize
+            if (typeof commitQ.flushForChunk === 'function') {
+                commitQ.flushForChunk(engine, chunk.cx, chunk.cy, layer, projId);
+            }
+            for (let i = 0; i < gpuCaptureItems.length; i++) {
+                const { entry, rx, ry, rw, rh } = gpuCaptureItems[i];
+                entry._pboPending = false;
+                entry.ctx.save();
+                entry.ctx.setTransform(1, 0, 0, 1, 0, 0);
+                entry.ctx.globalAlpha = 1.0;
+                entry.ctx.globalCompositeOperation = 'copy';
+                entry.ctx.drawImage(srcCanvas, rx, ry, rw, rh, 0, 0, rw, rh);
+                entry.ctx.restore();
+            }
         }
     }
 
@@ -345,6 +419,29 @@ export function backupChunkLayer(engine, chunk, id, options = {}) {
     const targetMap = options.targetMap || engine.currentStrokeDirtyChunks || (engine.currentStrokeDirtyChunks = new Map());
     if (!targetMap.has(id)) {
         const layer = options.layer !== undefined ? options.layer : engine.activeLayer;
+        const srcCanvas = chunk.canvases ? chunk.canvases[layer] : null;
+        const commitQ = engine.gpuRenderer?.commitQueue;
+        const projId = engine.currentProjectId || 'default';
+        const hasGpuTex = !!(chunk.gpuTextures && chunk.gpuTextures[layer]);
+        const gpuClean = hasGpuTex && !(chunk.gpuDirty && chunk.gpuDirty[layer]);
+        const gpuAhead = !!(
+            commitQ &&
+            typeof commitQ.hasPendingForChunk === 'function' &&
+            commitQ.hasPendingForChunk(chunk.cx, chunk.cy, layer, projId)
+        );
+        const allowGpuBackup = !options.fromSumi && !options.forceCpuBackup;
+        if (allowGpuBackup && gpuAhead && gpuClean && srcCanvas && commitQ.canCaptureGpuBackup?.(engine, chunk, layer)) {
+            return backupChunkRect(
+                engine,
+                chunk,
+                id,
+                { x: 0, y: 0, w: srcCanvas.width, h: srcCanvas.height },
+                options
+            );
+        }
+        if (allowGpuBackup && gpuAhead && !gpuClean && typeof commitQ.flushForChunk === 'function') {
+            commitQ.flushForChunk(engine, chunk.cx, chunk.cy, layer, projId);
+        }
         const entry = captureLayerSnapshot(engine, chunk, layer, options);
         targetMap.set(id, entry);
         if (options.markDirty !== false) {
@@ -358,6 +455,7 @@ export function backupChunkLayer(engine, chunk, id, options = {}) {
 
 export function drawBackupRegionToCtx(backup, dstCtx, px, py, pw, ph) {
     if (!backup || !dstCtx || pw <= 0 || ph <= 0) return false;
+    resolveBackupEntry(backup);
     if (backup.wasEmpty) {
         dstCtx.clearRect(px, py, pw, ph);
         return true;
@@ -401,6 +499,7 @@ let _patchReadScratchCtx = null;
 
 export function readBackupImageData(backup, sx, sy, w, h) {
     if (!backup || w <= 0 || h <= 0) return null;
+    resolveBackupEntry(backup);
     if (backup.wasEmpty) {
         return new ImageData(w, h);
     }

@@ -2041,8 +2041,6 @@ export class GpuSumiSolver {
     this._commitCtx = this._commitCanvas.getContext('2d', { willReadFrequently: true });
 
     this._pboSupported = !!(this.gl && typeof WebGL2RenderingContext !== 'undefined' && (this.gl instanceof WebGL2RenderingContext));
-    this._syncPboRing = [];
-    this._inFlightSyncs = [];
     this._probePboRing = [];
     this._inFlightProbes = [];
     this._packPboRing = [];
@@ -2104,7 +2102,7 @@ export class GpuSumiSolver {
       s.wetTiles = wc;
     }
     s.passiveTiles = this.passiveTiles.size;
-    s.inFlightSyncs = this._inFlightSyncs.length;
+    s.inFlightSyncs = this.getInFlightSyncCount();
     s.inFlightBackups = this._inFlightChunkBackups.length;
     s.retireQueue = this._retireDryQueue ? this._retireDryQueue.size : 0;
     s.isStatic = !!(engine && engine.isStatic);
@@ -2512,15 +2510,6 @@ export class GpuSumiSolver {
   _initPboRings() {
     const gl = this.gl;
     if (!gl || !this._pboSupported || gl.isContextLost()) return;
-    if (this._syncPboRing.length === 0) {
-      const maxSyncBytes = TILE_SIZE * TILE_SIZE * 4;
-      for (let i = 0; i < PBO_RING_SIZE; i++) {
-        const pbo = gl.createBuffer();
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-        gl.bufferData(gl.PIXEL_PACK_BUFFER, maxSyncBytes, gl.STREAM_READ);
-        this._syncPboRing.push({ pbo, inUse: false, _needsRecreate: false, byteLen: maxSyncBytes });
-      }
-    }
     if (this._packPboRing.length === 0) {
       const maxPackBytes = TILE_SIZE * TILE_SIZE * 4;
       for (let i = 0; i < PBO_RING_SIZE; i++) {
@@ -5583,14 +5572,14 @@ export class GpuSumiSolver {
         engine.history.length > 0 &&
         engine.history[engine.history.length - 1] === this._activeHistoryAction
       ) ? this._activeHistoryAction.chunks : null;
-      if (prevMap && this._inFlightSyncs.length > 0) {
+      const queue = this.gpuRenderer?.commitQueue;
+      if (prevMap && queue && queue.hasPendingForOwner(this)) {
         const prevSeq = this._strokeSeq;
-        for (let i = 0; i < this._inFlightSyncs.length; i++) {
-          const job = this._inFlightSyncs[i];
+        queue.forEachInFlightForOwner(this, (job) => {
           if (!job.targetMapOverride && (!job.ownerSeq || job.ownerSeq === prevSeq)) {
             job.targetMapOverride = prevMap;
           }
-        }
+        });
       }
       this.pumpAsyncWork(engine);
     }
@@ -6752,7 +6741,7 @@ export class GpuSumiSolver {
       this._pumpAsyncProbes(engine, 12);
       this._pumpAsyncPacks(4);
       if (!isSaving) {
-        this._pumpAsyncSyncs(engine, 2, 2.2);
+        this.gpuRenderer?.commitQueue?.pump?.(2.2);
       }
     }
 
@@ -6979,10 +6968,14 @@ export class GpuSumiSolver {
     return this._hasCpuDirty;
   }
 
+  getInFlightSyncCount() {
+    return this.gpuRenderer?.commitQueue?.getInFlightCountForOwner?.(this) || 0;
+  }
+
   hasPendingSyncs() {
-    return (
+    return !!(
       this._hasCpuDirty ||
-      this._inFlightSyncs.length > 0 ||
+      this.gpuRenderer?.commitQueue?.hasPendingForOwner?.(this) ||
       this._inFlightChunkBackups.length > 0 ||
       (this._retireDryQueue && this._retireDryQueue.size > 0)
     );
@@ -6991,17 +6984,7 @@ export class GpuSumiSolver {
   _discardPendingAsync() {
     const gl = this.gl;
     const validGl = !!(gl && !gl.isContextLost());
-    for (let i = 0; i < this._inFlightSyncs.length; i++) {
-      const job = this._inFlightSyncs[i];
-      if (job.sync && validGl) {
-        try { gl.deleteSync(job.sync); } catch (_) {}
-      }
-      if (job.slot) {
-        job.slot._needsRecreate = true;
-        job.slot.inUse = false;
-      }
-    }
-    this._inFlightSyncs.length = 0;
+    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
 
     for (let i = 0; i < this._inFlightProbes.length; i++) {
       const job = this._inFlightProbes[i];
@@ -7063,7 +7046,6 @@ export class GpuSumiSolver {
     }
     this._inFlightChunkBackups.length = 0;
 
-    for (let i = 0; i < this._syncPboRing.length; i++) this._syncPboRing[i].inUse = false;
     for (let i = 0; i < this._probePboRing.length; i++) this._probePboRing[i].inUse = false;
     for (let i = 0; i < this._packPboRing.length; i++) this._packPboRing[i].inUse = false;
     for (let i = 0; i < this._chunkBackupPboRing.length; i++) this._chunkBackupPboRing[i].inUse = false;
@@ -7072,45 +7054,10 @@ export class GpuSumiSolver {
   }
 
   _flushSyncForTile(engine, tile) {
-    if (!tile || this._inFlightSyncs.length === 0) return;
+    const queue = this.gpuRenderer?.commitQueue;
+    if (!tile || !queue || !queue.hasPendingForOwner(this)) return;
     const syncGen = tile._syncGen || 0;
-    let lastMatchIdx = -1;
-    for (let i = this._inFlightSyncs.length - 1; i >= 0; i--) {
-      const job = this._inFlightSyncs[i];
-      if (job.tile === tile && job.tileSyncInstance === syncGen) {
-        lastMatchIdx = i;
-        break;
-      }
-    }
-    if (lastMatchIdx < 0) return;
-
-    const gl = this.gl;
-    if (!gl || gl.isContextLost()) return;
-    gl.finish();
-
-    let boundPbo = false;
-    for (let n = 0; n <= lastMatchIdx && this._inFlightSyncs.length > 0; n++) {
-      const job = this._inFlightSyncs.shift();
-      if (job.sync) {
-        try { gl.clientWaitSync(job.sync, 0, 0); } catch (_) {}
-        gl.deleteSync(job.sync);
-        job.sync = null;
-      }
-      if (engine && job.projectId === (this.projectId || engine.currentProjectId || 'default')) {
-        const byteLen = job.rw * job.rh * 4;
-        const view = this._readBuf.subarray(0, byteLen);
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, job.slot.pbo);
-        boundPbo = true;
-        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, view, 0, byteLen);
-        this._writeSyncBytesToChunks(engine, job, view);
-      } else if (job.slot) {
-        job.slot._needsRecreate = true;
-      }
-      if (job.slot) job.slot.inUse = false;
-    }
-    if (boundPbo) {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    }
+    queue.flushByOwner(engine, this, (job) => job.tile === tile && job.tileSyncInstance === syncGen);
   }
 
   _ensureChunkBackupResources(w, h, byteLen) {
@@ -7174,19 +7121,22 @@ export class GpuSumiSolver {
     const wy0 = tile.wy;
     const wx1 = wx0 + TILE_SIZE;
     const wy1 = wy0 + TILE_SIZE;
-    for (let i = 0; i < this._inFlightSyncs.length; i++) {
-      const job = this._inFlightSyncs[i];
-      if (job.layer !== layer) continue;
-      if (
-        job.worldMinX < wx1 &&
-        (job.worldMinX + job.worldW) > wx0 &&
-        job.worldMinY < wy1 &&
-        (job.worldMinY + job.worldH) > wy0
-      ) {
-        return true;
-      }
+    let hasOverlap = false;
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.hasPendingForOwner(this)) {
+      queue.forEachInFlightForOwner(this, (job) => {
+        if (hasOverlap || job.layer !== layer) return;
+        if (
+          job.worldMinX < wx1 &&
+          (job.worldMinX + job.worldW) > wx0 &&
+          job.worldMinY < wy1 &&
+          (job.worldMinY + job.worldH) > wy0
+        ) {
+          hasOverlap = true;
+        }
+      });
     }
-    return false;
+    return hasOverlap;
   }
 
   _chunkNeedsGpuBackup(engine, chunk, layer) {
@@ -7207,19 +7157,22 @@ export class GpuSumiSolver {
     });
     if (needs) return true;
 
-    for (let i = 0; i < this._inFlightSyncs.length; i++) {
-      const job = this._inFlightSyncs[i];
-      if (job.layer !== layer) continue;
-      if (
-        job.worldMinX < rx &&
-        (job.worldMinX + job.worldW) > lx &&
-        job.worldMinY < by &&
-        (job.worldMinY + job.worldH) > ly
-      ) {
-        return true;
-      }
+    let hasOverlap = false;
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.hasPendingForOwner(this)) {
+      queue.forEachInFlightForOwner(this, (job) => {
+        if (hasOverlap || job.layer !== layer) return;
+        if (
+          job.worldMinX < rx &&
+          (job.worldMinX + job.worldW) > lx &&
+          job.worldMinY < by &&
+          (job.worldMinY + job.worldH) > ly
+        ) {
+          hasOverlap = true;
+        }
+      });
     }
-    return false;
+    return hasOverlap;
   }
 
   _pumpAsyncChunkBackups(engine = null, budget = 6, forceLarge = false, maxMs = 0) {
@@ -7997,12 +7950,13 @@ export class GpuSumiSolver {
   _writeSyncBytesToChunks(engine, job, bytes) {
     if (job.tile && job.tile._syncGen === job.tileSyncInstance && job.tile._blitGen > job.tileGen) {
       let hasNewerSync = false;
-      for (let i = 0; i < this._inFlightSyncs.length; i++) {
-        const other = this._inFlightSyncs[i];
-        if (other && other.tile === job.tile && other.tileSyncInstance === job.tileSyncInstance && other.tileGen >= job.tile._blitGen) {
-          hasNewerSync = true;
-          break;
-        }
+      const queue = this.gpuRenderer?.commitQueue;
+      if (queue && queue.hasPendingForOwner(this)) {
+        queue.forEachInFlightForOwner(this, (other) => {
+          if (!hasNewerSync && other && other.tile === job.tile && other.tileSyncInstance === job.tileSyncInstance && other.tileGen >= job.tile._blitGen) {
+            hasNewerSync = true;
+          }
+        });
       }
       if (!hasNewerSync && job.tile.maxX > job.tile.minX && job.tile.maxY > job.tile.minY) {
         job.tile.cpuDirty = true;
@@ -8104,106 +8058,10 @@ export class GpuSumiSolver {
     }
   }
 
-  _pumpAsyncSyncs(engine, budget = 2, maxMs = 2.2) {
-    const gl = this.gl;
-    if (!gl || gl.isContextLost() || this._inFlightSyncs.length === 0) return;
-
-    const now = performance.now();
-    if ((now - (this._lastSyncPumpMs || 0)) < 8 && this._inFlightSyncs.length < 4) return;
-    this._lastSyncPumpMs = now;
-
-    const _ts0 = now;
-    let done = 0;
-    let boundPbo = false;
-    while (this._inFlightSyncs.length > 0 && done < budget) {
-      if (done >= 1 && maxMs > 0 && (performance.now() - _ts0) >= maxMs) break;
-      const job = this._inFlightSyncs[0];
-      const status = gl.clientWaitSync(job.sync, 0, 0);
-      if (status === gl.TIMEOUT_EXPIRED) break;
-
-      this._inFlightSyncs.shift();
-      gl.deleteSync(job.sync);
-      job.sync = null;
-
-      if (
-        (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) &&
-        engine &&
-        job.projectId === (this.projectId || engine.currentProjectId || 'default')
-      ) {
-        const byteLen = job.rw * job.rh * 4;
-        const view = this._readBuf.subarray(0, byteLen);
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, job.slot.pbo);
-        boundPbo = true;
-        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, view, 0, byteLen);
-        this._writeSyncBytesToChunks(engine, job, view);
-      } else if (job.slot) {
-        job.slot._needsRecreate = true;
-      }
-      if (job.slot) job.slot.inUse = false;
-      done++;
-    }
-    if (boundPbo) {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    }
-    if (done > 0) {
-      const _sPerf = this._getPerfStats(engine);
-      if (_sPerf) {
-        if (!this._inSyncOuter) {
-          _sPerf.syncMs += performance.now() - _ts0;
-        }
-        _sPerf.syncTiles += done;
-        this._snapContextStats(engine);
-      }
-    }
-  }
-
   flushPendingSyncs(engine = null) {
-    if (this._inFlightSyncs.length === 0) return;
-    const gl = this.gl;
-    if (!gl || gl.isContextLost()) {
-      for (let i = 0; i < this._inFlightSyncs.length; i++) {
-        if (this._inFlightSyncs[i].slot) this._inFlightSyncs[i].slot.inUse = false;
-      }
-      this._inFlightSyncs.length = 0;
-      return;
-    }
-
-    const _ts0 = performance.now();
-    let done = 0;
-    gl.finish();
-    let boundPbo = false;
-    while (this._inFlightSyncs.length > 0) {
-      const job = this._inFlightSyncs.shift();
-      if (job.sync) {
-        try { gl.clientWaitSync(job.sync, 0, 0); } catch (_) {}
-        gl.deleteSync(job.sync);
-        job.sync = null;
-      }
-      if (engine && job.projectId === (this.projectId || engine.currentProjectId || 'default')) {
-        const byteLen = job.rw * job.rh * 4;
-        const view = this._readBuf.subarray(0, byteLen);
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, job.slot.pbo);
-        boundPbo = true;
-        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, view, 0, byteLen);
-        this._writeSyncBytesToChunks(engine, job, view);
-      } else if (job.slot) {
-        job.slot._needsRecreate = true;
-      }
-      if (job.slot) job.slot.inUse = false;
-      done++;
-    }
-    if (boundPbo) {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    }
-    if (done > 0 && engine) {
-      const _sPerf = this._getPerfStats(engine);
-      if (_sPerf) {
-        if (!this._inSyncOuter) {
-          _sPerf.syncMs += performance.now() - _ts0;
-        }
-        _sPerf.syncTiles += done;
-        this._snapContextStats(engine);
-      }
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.flushByOwner) {
+      queue.flushByOwner(engine || this.gpuRenderer?.engine, this);
     }
   }
 
@@ -8213,7 +8071,7 @@ export class GpuSumiSolver {
       const isDraw = !!engine.isDrawing;
       this._pumpAsyncProbes(engine, isDraw ? 6 : 10);
       if (!skipCpuSync) {
-        this._pumpAsyncSyncs(engine, 2, 2.2);
+        this.gpuRenderer?.commitQueue?.pump?.(2.2);
       }
       this._pumpAsyncChunkBackups(engine, isDraw ? 2 : 3, false, isDraw ? 1.8 : 2.4);
     }
@@ -8306,6 +8164,9 @@ export class GpuSumiSolver {
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     const job = {
+      owner: this,
+      pinsTiles: false,
+      allowDuringStroke: true,
       layer,
       projId,
       projectId: projId,
@@ -8324,42 +8185,28 @@ export class GpuSumiSolver {
       tile: t,
       tileGen: t._blitGen || 0,
       tileSyncInstance: t._syncGen || 0,
-      slot: null,
-      sync: null
+      writeBytes: (eng, bytes, _rw, _rh, jobItem) => {
+        if (eng && jobItem.projectId === (this.projectId || eng.currentProjectId || 'default')) {
+          this._writeSyncBytesToChunks(eng, jobItem, bytes);
+        }
+      }
     };
 
-    if (asyncPreferred && this._pboSupported && !targetMapOverride) {
-      this._initPboRings();
-      let slot = null;
-      for (let i = 0; i < this._syncPboRing.length; i++) {
-        if (!this._syncPboRing[i].inUse) {
-          slot = this._syncPboRing[i];
-          break;
+    const queue = this.gpuRenderer?.commitQueue;
+    if (asyncPreferred && !targetMapOverride && queue?.enqueueImmediatePboRead(gl, engine, job, this.texTileUnpremult.fbo, rx0, ry0, rw, rh)) {
+      engine.strokeMinX = Math.min(engine.strokeMinX ?? Infinity, worldMinX);
+      engine.strokeMaxX = Math.max(engine.strokeMaxX ?? -Infinity, worldMinX + worldW);
+      engine.strokeMinY = Math.min(engine.strokeMinY ?? Infinity, worldMinY);
+      engine.strokeMaxY = Math.max(engine.strokeMaxY ?? -Infinity, worldMinY + worldH);
+      t.cpuDirty = false;
+      if (_sPerf) {
+        if (!this._inSyncOuter) {
+          const _subDelta = _sPerf.subBakeMs - _subPrev;
+          _sPerf.syncMs += Math.max(0, (performance.now() - _ts0) - _subDelta);
         }
+        _sPerf.syncTiles += 1;
       }
-      if (slot) {
-        engine.strokeMinX = Math.min(engine.strokeMinX ?? Infinity, worldMinX);
-        engine.strokeMaxX = Math.max(engine.strokeMaxX ?? -Infinity, worldMinX + worldW);
-        engine.strokeMinY = Math.min(engine.strokeMinY ?? Infinity, worldMinY);
-        engine.strokeMaxY = Math.max(engine.strokeMaxY ?? -Infinity, worldMinY + worldH);
-
-        slot.inUse = true;
-        job.slot = slot;
-        this._bindWritePboSlot(slot, TILE_SIZE * TILE_SIZE * 4);
-        gl.readPixels(rx0, ry0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-        job.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-        this._inFlightSyncs.push(job);
-        t.cpuDirty = false;
-        if (_sPerf) {
-          if (!this._inSyncOuter) {
-            const _subDelta = _sPerf.subBakeMs - _subPrev;
-            _sPerf.syncMs += Math.max(0, (performance.now() - _ts0) - _subDelta);
-          }
-          _sPerf.syncTiles += 1;
-        }
-        return true;
-      }
+      return true;
     }
 
     const byteLen = rw * rh * 4;
@@ -8392,7 +8239,8 @@ export class GpuSumiSolver {
     this._inSyncOuter = true;
 
     try {
-      this._pumpAsyncSyncs(engine, 2, 2.2);
+      const queue = this.gpuRenderer?.commitQueue;
+      queue?.pump?.(2.2);
 
       if (!asyncPreferred || targetMapOverride) {
         this.flushPendingSyncs(engine);
@@ -8405,11 +8253,11 @@ export class GpuSumiSolver {
         }
       });
 
-      if (asyncPreferred && this._pboSupported && !targetMapOverride) {
+      if (asyncPreferred && queue?.isAsyncSupported?.() && !targetMapOverride) {
         let queuedAny = false;
         let queued = 0;
         for (let i = 0; i < dirtyTiles.length; i++) {
-          if (queued >= 2 || this._inFlightSyncs.length >= 4) break;
+          if (queued >= 2 || queue.getInFlightCountForOwner(this) >= 4) break;
           if (this._syncSingleTileToCanvas2D(engine, dirtyTiles[i], activeParams, targetMapOverride, true)) {
             queuedAny = true;
             queued++;
@@ -8443,7 +8291,9 @@ export class GpuSumiSolver {
   }
 
   syncSettledTilesAsync(engine, maxQueued = 2) {
-    if (!this.ready || !this.active || !engine || !this._pboSupported || this.activeTiles.size === 0) return;
+    if (!this.ready || !this.active || !engine || this.activeTiles.size === 0) return;
+    const queue = this.gpuRenderer?.commitQueue;
+    if (!queue?.isAsyncSupported?.()) return;
     if (!this._hasCpuDirty) return;
     const gl = this.gl;
     if (!gl || gl.isContextLost()) return;
@@ -8455,13 +8305,13 @@ export class GpuSumiSolver {
     this._inSyncOuter = true;
 
     try {
-      this._pumpAsyncSyncs(engine, 2, 2.2);
+      queue.pump?.(2.2);
       const activeParams = this.lastParams || {};
       const cap = Math.min(maxQueued, 2);
       let queued = 0;
       let queuedAny = false;
       this.activeTiles.forEach((t) => {
-        if (queued >= cap || this._inFlightSyncs.length >= 3) return;
+        if (queued >= cap || queue.getInFlightCountForOwner(this) >= 3) return;
         if (t.cpuDirty && t.wetTicks === 0 && t.maxX > t.minX && t.maxY > t.minY) {
           if (this._syncSingleTileToCanvas2D(engine, t, activeParams, null, true)) {
             queuedAny = true;
@@ -11134,52 +10984,12 @@ export class GpuSumiSolver {
     const gl = this.gl;
     const validGl = !!(gl && !gl.isContextLost());
 
-    if (this._inFlightSyncs.length > 0) {
-      if (validGl) {
-        let hasPriorSync = false;
-        for (let i = 0; i < this._inFlightSyncs.length; i++) {
-          const job = this._inFlightSyncs[i];
-          if (job && job.ownerSeq > 0 && job.ownerSeq < cancelledSeq) {
-            hasPriorSync = true;
-            break;
-          }
-        }
-        if (hasPriorSync) {
-          gl.finish();
-        }
-        let boundPbo = false;
-        while (this._inFlightSyncs.length > 0) {
-          const job = this._inFlightSyncs.shift();
-          if (job.sync) {
-            try { gl.clientWaitSync(job.sync, 0, 0); } catch (_) {}
-            gl.deleteSync(job.sync);
-            job.sync = null;
-          }
-          if (
-            job.ownerSeq > 0 &&
-            job.ownerSeq < cancelledSeq &&
-            job.projectId === (this.projectId || engine.currentProjectId || 'default') &&
-            job.slot
-          ) {
-            const byteLen = job.rw * job.rh * 4;
-            const view = this._readBuf.subarray(0, byteLen);
-            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, job.slot.pbo);
-            boundPbo = true;
-            gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, view, 0, byteLen);
-            this._writeSyncBytesToChunks(engine, job, view);
-          } else if (job.slot) {
-            job.slot._needsRecreate = true;
-          }
-          if (job.slot) job.slot.inUse = false;
-        }
-        if (boundPbo) {
-          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-        }
+    const queue = this.gpuRenderer?.commitQueue;
+    if (queue && queue.hasPendingForOwner(this)) {
+      if (validGl && engine) {
+        queue.flushAndDiscardByOwner(engine, this, (job) => job.ownerSeq > 0 && job.ownerSeq < cancelledSeq);
       } else {
-        for (let i = 0; i < this._inFlightSyncs.length; i++) {
-          if (this._inFlightSyncs[i]?.slot) this._inFlightSyncs[i].slot.inUse = false;
-        }
-        this._inFlightSyncs.length = 0;
+        queue.discardByOwner(this);
       }
     }
 
@@ -11324,7 +11134,6 @@ export class GpuSumiSolver {
     this.tilePool = [];
     this.touchedChunks.clear();
     this._retireDryQueue.clear();
-    this._syncPboRing = [];
     this._probePboRing = [];
     this._packPboRing = [];
     this._packTexPool = [];
@@ -11427,10 +11236,6 @@ export class GpuSumiSolver {
       this._selWarpVbo = null;
       this._clearSmudgeTiles();
 
-      for (let i = 0; i < this._syncPboRing.length; i++) {
-        if (this._syncPboRing[i]?.pbo) gl.deleteBuffer(this._syncPboRing[i].pbo);
-      }
-      this._syncPboRing = [];
       for (let i = 0; i < this._probePboRing.length; i++) {
         if (this._probePboRing[i]?.pbo) gl.deleteBuffer(this._probePboRing[i].pbo);
       }

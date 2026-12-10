@@ -1078,7 +1078,7 @@ function ensureLiveSimLoop(engine) {
       }
       if (!engine.isDrawing && !isSaving) {
         dripCounter = (dripCounter + 1) & 7;
-        if (dripCounter === 0 && solver._inFlightSyncs && solver._inFlightSyncs.length < 2 && solver.syncSettledTilesAsync) {
+        if (dripCounter === 0 && (!solver.getInFlightSyncCount || solver.getInFlightSyncCount() < 2) && solver.syncSettledTilesAsync) {
           solver.syncSettledTilesAsync(engine, 2);
         }
       }

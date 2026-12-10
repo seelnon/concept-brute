@@ -4,6 +4,8 @@ import {
     getSelectionOpList,
     computeFloatingSelectionWorldBounds
 } from './selection.js';
+import { captureLayerSnapshot } from '../engine/backupPool.js';
+import { LAYERS_COUNT } from '../constants.js';
 
 const MAX_OPS = 12;
 const MAX_GPU_PINS = 48;
@@ -198,6 +200,21 @@ void main() {
 }
 `;
 
+const SEL_RECT_BLIT_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_unitPos;
+uniform vec4 u_srcRect;
+uniform vec4 u_dstRect;
+uniform vec4 u_uvSubRect;
+out vec2 v_uv;
+void main() {
+    v_uv = u_uvSubRect.xy + a_unitPos * u_uvSubRect.zw;
+    vec2 worldPos = u_srcRect.xy + a_unitPos * u_srcRect.zw;
+    vec2 normDst = (worldPos - u_dstRect.xy) / max(u_dstRect.zw, vec2(1.0));
+    gl_Position = vec4(normDst * 2.0 - 1.0, 0.0, 1.0);
+}
+`;
+
 export class SelectionGpuRenderer {
     constructor(gpuRenderer) {
         this.gpu = gpuRenderer;
@@ -226,6 +243,10 @@ export class SelectionGpuRenderer {
         this.previewTexH = 0;
         this.blitProgram = null;
         this.blitLocs = null;
+        this.rectBlitProgram = null;
+        this.rectBlitLocs = null;
+        this.chunkFbo = null;
+        this._worldReadBuf = null;
 
         this.maxTexSize = 4096;
 
@@ -240,7 +261,7 @@ export class SelectionGpuRenderer {
     _ensureInit() {
         const gl = this.gpu && this.gpu.gl;
         if (!gl || gl.isContextLost()) return false;
-        if (this.program && this.blitProgram && this.gridVao) return true;
+        if (this.program && this.blitProgram && this.rectBlitProgram && this.gridVao) return true;
 
         this.maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
         if (!this.program) {
@@ -253,6 +274,17 @@ export class SelectionGpuRenderer {
             this.blitLocs = {
                 u_tex: gl.getUniformLocation(this.blitProgram, 'u_tex'),
                 u_opacity: gl.getUniformLocation(this.blitProgram, 'u_opacity')
+            };
+        }
+        if (!this.rectBlitProgram) {
+            this.rectBlitProgram = this.gpu._createProgram(SEL_RECT_BLIT_VS, SEL_BLIT_FS);
+            if (!this.rectBlitProgram) return false;
+            this.rectBlitLocs = {
+                u_srcRect: gl.getUniformLocation(this.rectBlitProgram, 'u_srcRect'),
+                u_dstRect: gl.getUniformLocation(this.rectBlitProgram, 'u_dstRect'),
+                u_uvSubRect: gl.getUniformLocation(this.rectBlitProgram, 'u_uvSubRect'),
+                u_tex: gl.getUniformLocation(this.rectBlitProgram, 'u_tex'),
+                u_opacity: gl.getUniformLocation(this.rectBlitProgram, 'u_opacity')
             };
         }
 
@@ -636,7 +668,11 @@ export class SelectionGpuRenderer {
         gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
         gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
 
-        const pixels = new Uint8ClampedArray(pixW * pixH * 4);
+        const neededBytes = pixW * pixH * 4;
+        if (!this._worldReadBuf || this._worldReadBuf.length < neededBytes) {
+            this._worldReadBuf = new Uint8ClampedArray(neededBytes);
+        }
+        const pixels = this._worldReadBuf.subarray(0, neededBytes);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         gl.readPixels(0, 0, pixW, pixH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
 
@@ -662,11 +698,261 @@ export class SelectionGpuRenderer {
         };
     }
 
+    bakeSelectionIntoChunks(engine, sel, applyHistory) {
+        if (!engine || !sel || !(sel.originalCanvas || sel.canvas)) return false;
+        const layer = engine.activeLayer;
+        const queue = this.gpu && this.gpu.commitQueue;
+        if (layer < 0 || !queue || !this.gpu?.vao) return false;
+        if (!this._ensureInit() || !this._ensureSourceTexture(sel)) return false;
+
+        const gl = this.gpu.gl;
+        const srcCanvas = sel.originalCanvas || sel.canvas;
+        const opacity = sel.opacity !== undefined ? sel.opacity : 1.0;
+
+        const bounds = this.computeWorldBounds(sel);
+        const worldX = Math.floor(bounds.minX) - 2;
+        const worldY = Math.floor(bounds.minY) - 2;
+        const worldW = Math.max(1, Math.ceil(bounds.maxX) + 2 - worldX);
+        const worldH = Math.max(1, Math.ceil(bounds.maxY) + 2 - worldY);
+
+        const startCX = engine.isStatic ? 0 : Math.floor(worldX / engine.chunkSize);
+        const startCY = engine.isStatic ? 0 : Math.floor(worldY / engine.chunkSize);
+        const endCX = engine.isStatic ? 0 : Math.floor((worldX + worldW - 1) / engine.chunkSize);
+        const endCY = engine.isStatic ? 0 : Math.floor((worldY + worldH - 1) / engine.chunkSize);
+
+        const maxDim = Math.min(4096, this.maxTexSize || 4096);
+        const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+        const targets = [];
+
+        for (let cx = startCX; cx <= endCX; cx++) {
+            for (let cy = startCY; cy <= endCY; cy++) {
+                const chunk = engine._getChunk(cx, cy);
+                if (!chunk || !chunk.canvases || !chunk.canvases[layer]) continue;
+                const srcCv = chunk.canvases[layer];
+                if (srcCv.width <= 0 || srcCv.height <= 0 || srcCv.width > this.maxTexSize || srcCv.height > this.maxTexSize) {
+                    return false;
+                }
+                const lx = engine.isStatic ? -engine.staticWidth * 0.5 : cx * engine.chunkSize;
+                const ly = engine.isStatic ? -engine.staticHeight * 0.5 : cy * engine.chunkSize;
+                const ox = Math.max(worldX, lx);
+                const oy = Math.max(worldY, ly);
+                const ox2 = Math.min(worldX + worldW, lx + chunk.width);
+                const oy2 = Math.min(worldY + worldH, ly + chunk.height);
+                const ow = ox2 - ox;
+                const oh = oy2 - oy;
+                if (ow <= 0 || oh <= 0) continue;
+
+                const pxMinX = Math.max(0, Math.floor((ox - lx) * scale));
+                const pxMinY = Math.max(0, Math.floor((oy - ly) * scale));
+                const pxMaxX = Math.min(srcCv.width, Math.ceil((ox2 - lx) * scale));
+                const pxMaxY = Math.min(srcCv.height, Math.ceil((oy2 - ly) * scale));
+                const pxW = pxMaxX - pxMinX;
+                const pxH = pxMaxY - pxMinY;
+                if (pxW <= 0 || pxH <= 0) continue;
+
+                targets.push({
+                    cx,
+                    cy,
+                    id: `${cx},${cy}`,
+                    chunk,
+                    srcCv,
+                    lx,
+                    ly,
+                    ox,
+                    oy,
+                    ow,
+                    oh,
+                    dirtyRectPx: { x: pxMinX, y: pxMinY, w: pxW, h: pxH }
+                });
+            }
+        }
+
+        if (targets.length === 0) return true;
+
+        if (!this.chunkFbo) {
+            this.chunkFbo = gl.createFramebuffer();
+            if (!this.chunkFbo) return false;
+        }
+
+        const singleSharedBake = !engine.isStatic && worldW <= maxDim && worldH <= maxDim;
+
+        const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+        const prevVp = gl.getParameter(gl.VIEWPORT);
+        const prevBlend = gl.isEnabled(gl.BLEND);
+        const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+        const prevDepth = gl.isEnabled(gl.DEPTH_TEST);
+
+        const renderMeshToBake = (pixW, pixH, rectX, rectY, rectW, rectH) => {
+            this._ensureDepthTarget('bake', pixW, pixH);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFbo);
+            gl.viewport(0, 0, pixW, pixH);
+            gl.disable(gl.SCISSOR_TEST);
+            gl.disable(gl.BLEND);
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthMask(true);
+            gl.depthFunc(gl.LEQUAL);
+            gl.clearDepth(1.0);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+            gl.useProgram(this.program);
+            gl.bindVertexArray(this.gridVao);
+            gl.uniform2f(this.locs.u_viewport, pixW, pixH);
+            gl.uniform2f(this.locs.u_viewCenter, pixW * 0.5, pixH * 0.5);
+            gl.uniform2f(this.locs.u_pan, 0, 0);
+            gl.uniform1f(this.locs.u_zoom, 1.0);
+            gl.uniform1f(this.locs.u_cosR, 1.0);
+            gl.uniform1f(this.locs.u_sinR, 0.0);
+            gl.uniform1f(this.locs.u_isMirrored, 0.0);
+
+            this._bindTransformOpUniforms(sel);
+
+            gl.uniform1i(this.locs.u_bakeMode, 1);
+            gl.uniform4f(this.locs.u_bakeRect, rectX, rectY, rectW, rectH);
+            gl.uniform1i(this.locs.u_tex, 0);
+            gl.uniform2f(this.locs.u_texRes, this.cachedTexW || srcCanvas.width, this.cachedTexH || srcCanvas.height);
+            gl.uniform1f(this.locs.u_opacity, opacity);
+            gl.uniform1i(this.locs.u_clipToBoard, 0);
+            gl.uniform2f(this.locs.u_boardHalfSize, engine.staticWidth * 0.5, engine.staticHeight * 0.5);
+            gl.uniform1i(this.locs.u_unpremulOutput, 0);
+
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+            gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
+        };
+
+        if (singleSharedBake) {
+            renderMeshToBake(worldW, worldH, worldX, worldY, worldW, worldH);
+        }
+
+        for (let i = 0; i < targets.length; i++) {
+            const t = targets[i];
+            const { cx, cy, id, chunk, srcCv, lx, ly, ox, oy, ow, oh, dirtyRectPx } = t;
+
+            engine.flushPendingGpuCommitsForChunk?.(cx, cy, layer);
+
+            if (applyHistory && !applyHistory.has(id)) {
+                applyHistory.set(id, captureLayerSnapshot(engine, chunk, layer));
+            }
+
+            if (!chunk.gpuTextures) {
+                chunk.gpuTextures = new Array(LAYERS_COUNT).fill(null);
+            }
+            if (!chunk.gpuDirty) {
+                chunk.gpuDirty = new Array(LAYERS_COUNT).fill(true);
+            }
+
+            let tex = chunk.gpuTextures[layer];
+            const isEmpty = !!(chunk.isEmpty && chunk.isEmpty[layer]);
+            if (!tex) {
+                if (isEmpty) {
+                    tex = gl.createTexture();
+                    gl.bindTexture(gl.TEXTURE_2D, tex);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, srcCv.width, srcCv.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                    tex._texW = srcCv.width;
+                    tex._texH = srcCv.height;
+                    chunk.gpuTextures[layer] = tex;
+                    gl.bindFramebuffer(gl.FRAMEBUFFER, this.chunkFbo);
+                    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+                    gl.disable(gl.SCISSOR_TEST);
+                    gl.clearColor(0, 0, 0, 0);
+                    gl.clear(gl.COLOR_BUFFER_BIT);
+                } else {
+                    tex = this.gpu._createOrUpdateTexture(null, srcCv, true);
+                    chunk.gpuTextures[layer] = tex;
+                }
+            } else if (chunk.gpuDirty[layer]) {
+                if (isEmpty) {
+                    gl.bindFramebuffer(gl.FRAMEBUFFER, this.chunkFbo);
+                    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+                    gl.disable(gl.SCISSOR_TEST);
+                    gl.clearColor(0, 0, 0, 0);
+                    gl.clear(gl.COLOR_BUFFER_BIT);
+                } else {
+                    tex = this.gpu._createOrUpdateTexture(tex, srcCv, true);
+                    chunk.gpuTextures[layer] = tex;
+                }
+            }
+
+            if (!singleSharedBake) {
+                renderMeshToBake(srcCv.width, srcCv.height, lx, ly, chunk.width, chunk.height);
+            }
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.chunkFbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            gl.viewport(0, 0, srcCv.width, srcCv.height);
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(dirtyRectPx.x, dirtyRectPx.y, dirtyRectPx.w, dirtyRectPx.h);
+            gl.disable(gl.DEPTH_TEST);
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+            gl.useProgram(this.rectBlitProgram);
+            gl.bindVertexArray(this.gpu.vao);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.bakeTex);
+            gl.uniform1i(this.rectBlitLocs.u_tex, 0);
+            gl.uniform1f(this.rectBlitLocs.u_opacity, 1.0);
+
+            if (singleSharedBake) {
+                gl.uniform4f(this.rectBlitLocs.u_srcRect, ox, oy, ow, oh);
+                gl.uniform4f(this.rectBlitLocs.u_dstRect, lx, ly, chunk.width, chunk.height);
+                gl.uniform4f(
+                    this.rectBlitLocs.u_uvSubRect,
+                    (ox - worldX) / worldW,
+                    (oy - worldY) / worldH,
+                    ow / worldW,
+                    oh / worldH
+                );
+            } else {
+                gl.uniform4f(this.rectBlitLocs.u_srcRect, ox, oy, ow, oh);
+                gl.uniform4f(this.rectBlitLocs.u_dstRect, lx, ly, chunk.width, chunk.height);
+                gl.uniform4f(
+                    this.rectBlitLocs.u_uvSubRect,
+                    (ox - lx) / chunk.width,
+                    (oy - ly) / chunk.height,
+                    ow / chunk.width,
+                    oh / chunk.height
+                );
+            }
+
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            chunk.gpuDirty[layer] = false;
+            if (chunk.gpuDirtyRects) chunk.gpuDirtyRects[layer] = null;
+            engine._markDirty(id, layer, false, false, false, true, dirtyRectPx);
+            queue.enqueueChunkTexSync(engine, chunk, id, layer, dirtyRectPx, { owner: this });
+        }
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.chunkFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+        if (prevVp) gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+        if (prevDepth) gl.enable(gl.DEPTH_TEST);
+        else gl.disable(gl.DEPTH_TEST);
+        if (prevBlend) gl.enable(gl.BLEND);
+        else gl.disable(gl.BLEND);
+        if (prevScissor) gl.enable(gl.SCISSOR_TEST);
+        else gl.disable(gl.SCISSOR_TEST);
+        gl.useProgram(this.gpu.quadProgram);
+        gl.bindVertexArray(this.gpu.vao);
+        this.gpu.requestRender();
+        return true;
+    }
+
     onContextLost() {
+        this.gpu?.commitQueue?.discardByOwner?.(this);
         this.program = null;
         this.locs = null;
         this.blitProgram = null;
         this.blitLocs = null;
+        this.rectBlitProgram = null;
+        this.rectBlitLocs = null;
+        this.chunkFbo = null;
         this.gridVao = null;
         this.gridVbo = null;
         this.srcTex = null;
@@ -682,13 +968,17 @@ export class SelectionGpuRenderer {
         this.previewDepthRb = null;
         this.previewTexW = 0;
         this.previewTexH = 0;
+        this._worldReadBuf = null;
     }
 
     dispose() {
+        this.gpu?.commitQueue?.discardByOwner?.(this);
         const gl = this.gpu && this.gpu.gl;
         if (gl && !gl.isContextLost()) {
             if (this.program) gl.deleteProgram(this.program);
             if (this.blitProgram) gl.deleteProgram(this.blitProgram);
+            if (this.rectBlitProgram) gl.deleteProgram(this.rectBlitProgram);
+            if (this.chunkFbo) gl.deleteFramebuffer(this.chunkFbo);
             if (this.gridVao) gl.deleteVertexArray(this.gridVao);
             if (this.gridVbo) gl.deleteBuffer(this.gridVbo);
             if (this.srcTex) gl.deleteTexture(this.srcTex);

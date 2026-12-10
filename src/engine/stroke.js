@@ -2094,6 +2094,9 @@ export function _cancelStroke() {
           const chunk = this.chunks.get(id);
           if (chunk) {
               if ((data.canvas || data.wasEmpty || data.isPatchList) && chunk.ctxs && chunk.ctxs[data.layer]) {
+                  if (typeof this.flushPendingGpuCommitsForChunk === 'function') {
+                      this.flushPendingGpuCommitsForChunk(chunk.cx, chunk.cy, data.layer);
+                  }
                   restoreBackupToLayer(this, chunk, id, data, { fromSumi: cancelFromSumi, fromOil: cancelFromOil });
                   if (this.gpuRenderer) {
                       this.gpuRenderer.markChunkLayerDirty(chunk, data.layer);
