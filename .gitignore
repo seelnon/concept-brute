@@ -10,3 +10,4 @@ tsconfig.json
 vite.config.ts
 package-lock.json
 ref
+public
