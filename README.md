@@ -52,18 +52,28 @@ If you are looking for a way to paint and have fun while doing it. That's the ap
 
 - Smart palette extraction from an image. Colors have epic battle royale behind the scenes and give you the most important and unique 12 colors from a picture.
 
-- There is no way to paste your image into the painting layer... paint it by hand. There is no way to hide image layer from the recording as well, so you can't just trace stuff with no evidence. [you can be smart and just manually snap frames after hinding the image layer, but that's a masive 'tism' levels, so you earn it at this point]
+![img](./imgs/color_extraction.jpg)
 
-- Speed sliders, lazy mouse (also transforms into line tool), fast liquify, patterns, stencils, 4 different erasers (sub tools have their own erasers), selections, infinite canvas, other stuff that I forgot. 
+- 3D mesh deformation
+
+![img](./imgs/mesh_deformation.jpg)
+
+- Speed sliders, lazy mouse (also transforms into a line tool), fast liquify, patterns, stencils, 4 different erasers (sub tools have their own erasers), selections, infinite canvas, touch panel, other stuff that I forgot. 
+
+![img](./imgs/digital_stuff.jpg)
+
+- There is no way to paste your image into a painting layer (and only 3 painting layers, because... that's all you need, trust)... paint it by hand. There is no way to hide image layer from the recording as well, so you can't just trace stuff with no evidence. [you can be smart and just manually snap frames after hinding the image layer, but that's a masive 'tism' levels, so you earn it at this point]
 
 - All hotkeys are my hotkeys I use, so... yeah...
 
 
 ## BEWARE
 
-Some features might be completely bugged, because I don't use them, so they never get tested. Features such as: Mobile, touch displays, layer interactions, lasso, stencils, undo / redo (in some cases).
+Some features might be completely bugged, because I don't use them, so they never get tested. Features such as: Mobile, touch displays, layer interactions, lasso / selections, stencils, undo / redo (in some cases).
 
-I tried to figure out more optimisations, but things might be cooked anyway. Mainly it is me offloading 12 years of struggling with painting apps to showcase features I like. If you are like 'Omg that's so peak, but I need it in actual feature complete package like photoshop / moko / csp... all code is open, ideas are here, formulas are here.
+I tried to figure out more optimisations, but things might be cooked anyway. Mainly it is me offloading 12 years of struggling with painting apps to showcase features I like. If you are like 'Omg that's so peak, but I need it in an actual feature complete package like photoshop / moko / csp'... all code is open, ideas are here, formulas for shaders are here.
+
+As of now it is feature complete (the whole vision is here).
 
 ## Run ONLINE
 
@@ -80,7 +90,7 @@ npm install
 npm run dev
 ```
 
-Open the local URL printed by Vite. To create a production build, run `npm run build`.
+You should be able to run it without .vite or any dependencies by just setting up a python server... The whole thing should be std clean. You just need a working browser to be your 'engine'.
 
 ## Inspiration
 
