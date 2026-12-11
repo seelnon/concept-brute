@@ -1641,9 +1641,6 @@ export class GpuAsyncCommitQueue {
     }
 
     const cxCyKey = `${cx},${cy}`;
-    let didWork = false;
-
-    // 1. If any in-flight PBO touches this chunk, finish & drain in-flight jobs in FIFO order
     let hasInFlightMatch = false;
     for (let i = 0; i < this._inFlight.length; i++) {
       if (this._jobMatchesChunk(this._inFlight[i].job, cxCyKey, layer, pid)) {
@@ -1651,35 +1648,85 @@ export class GpuAsyncCommitQueue {
         break;
       }
     }
-    if (hasInFlightMatch) {
-      gl.finish();
-      while (this._inFlight.length > 0) {
-        const entry = this._inFlight.shift();
-        this._completeInFlightEntry(gl, targetEngine, entry);
-        didWork = true;
-      }
-    }
-
-    // 2. Drain ONLY matching pending jobs in FIFO order, leaving other chunks queued asynchronously
-    if (this._pending.length > 0 && this.hasPendingForChunk(cx, cy, layer, pid)) {
-      const kept = [];
-      let ranRender = false;
+    let hasPendingMatch = false;
+    if (this._pending.length > 0) {
       for (let i = 0; i < this._pending.length; i++) {
-        const job = this._pending[i];
-        if (this._jobMatchesChunk(job, cxCyKey, layer, pid)) {
-          this._removePendingMeta(job);
-          this._removeChunkIndex(job);
-          this._executeJobSync(targetEngine, job);
-          ranRender = true;
-          didWork = true;
-        } else {
-          kept.push(job);
+        if (this._jobMatchesChunk(this._pending[i], cxCyKey, layer, pid)) {
+          hasPendingMatch = true;
+          break;
         }
       }
-      this._pending = kept;
-      if (ranRender) {
-        this._restoreGlStateAfterRender(gl);
+    }
+    if (!hasInFlightMatch && !hasPendingMatch) return false;
+
+    // Save caller GL state so callers invoking flushForChunk mid-shader-loop never get viewport/FBO/program clobbered
+    const prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
+    const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+    const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    const prevActiveTex = gl.getParameter(gl.ACTIVE_TEXTURE);
+    gl.activeTexture(gl.TEXTURE0);
+    const prevTex0 = gl.getParameter(gl.TEXTURE_BINDING_2D);
+    const prevViewport = gl.getParameter(gl.VIEWPORT);
+    const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+    const prevScissorBox = prevScissor ? gl.getParameter(gl.SCISSOR_BOX) : null;
+    const prevBlend = gl.isEnabled(gl.BLEND);
+    const prevPbo = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+    const prevPackAlign = gl.getParameter(gl.PACK_ALIGNMENT);
+    const prevClearColor = gl.getParameter(gl.COLOR_CLEAR_VALUE);
+
+    let didWork = false;
+    try {
+      // 1. If any in-flight PBO touches this chunk, finish & drain in-flight jobs in FIFO order
+      if (hasInFlightMatch) {
+        gl.finish();
+        while (this._inFlight.length > 0) {
+          const entry = this._inFlight.shift();
+          this._completeInFlightEntry(gl, targetEngine, entry);
+          didWork = true;
+        }
       }
+
+      // 2. Drain ONLY matching pending jobs in FIFO order, leaving other chunks queued asynchronously
+      if (hasPendingMatch && this._pending.length > 0 && this.hasPendingForChunk(cx, cy, layer, pid)) {
+        const kept = [];
+        for (let i = 0; i < this._pending.length; i++) {
+          const job = this._pending[i];
+          if (this._jobMatchesChunk(job, cxCyKey, layer, pid)) {
+            this._removePendingMeta(job);
+            this._removeChunkIndex(job);
+            this._executeJobSync(targetEngine, job);
+            didWork = true;
+          } else {
+            kept.push(job);
+          }
+        }
+        this._pending = kept;
+      }
+    } finally {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPbo || null);
+      gl.pixelStorei(gl.PACK_ALIGNMENT, prevPackAlign || 4);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, prevTex0 || null);
+      gl.activeTexture(prevActiveTex);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo || null);
+      if (prevViewport && prevViewport.length === 4) {
+        gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+      }
+      if (prevScissor) {
+        gl.enable(gl.SCISSOR_TEST);
+        if (prevScissorBox && prevScissorBox.length === 4) {
+          gl.scissor(prevScissorBox[0], prevScissorBox[1], prevScissorBox[2], prevScissorBox[3]);
+        }
+      } else {
+        gl.disable(gl.SCISSOR_TEST);
+      }
+      if (prevBlend) gl.enable(gl.BLEND);
+      else gl.disable(gl.BLEND);
+      if (prevClearColor && prevClearColor.length === 4) {
+        gl.clearColor(prevClearColor[0], prevClearColor[1], prevClearColor[2], prevClearColor[3]);
+      }
+      gl.useProgram(prevProg || null);
+      gl.bindVertexArray(prevVao || null);
     }
 
     if (!this.hasPending()) {

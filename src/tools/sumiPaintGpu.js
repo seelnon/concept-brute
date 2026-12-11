@@ -9206,6 +9206,7 @@ export class GpuSumiSolver {
       if (entry.baseBgBytes) {
         gl.bindTexture(gl.TEXTURE_2D, upBaseObj.tex);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pRes, pRes, gl.RGBA, gl.UNSIGNED_BYTE, entry.baseBgBytes);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
         gl.bindFramebuffer(gl.FRAMEBUFFER, dstBaseObj.fbo);
         gl.useProgram(this.progRectMap);
         gl.uniform4f(this.locRectMap.u_srcRect, 0, 0, TILE_SIZE, TILE_SIZE);
@@ -9216,11 +9217,14 @@ export class GpuSumiSolver {
         gl.uniform1i(this.locRectMap.u_tex, 0);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       } else {
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
         gl.bindFramebuffer(gl.FRAMEBUFFER, dstBaseObj.fbo);
         gl.clear(gl.COLOR_BUFFER_BIT);
       }
       return true;
     }
+
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
 
     // Reconcile against external layer edits before using stale passive entry
     const wx = entry.tx * TILE_SIZE;
@@ -9232,13 +9236,23 @@ export class GpuSumiSolver {
 
     const queue = this.gpuRenderer?.commitQueue;
     if (queue && queue.hasPending && queue.hasPending()) {
+      let flushedAny = false;
       for (let cx = sCX; cx <= eCX; cx++) {
         for (let cy = sCY; cy <= eCY; cy++) {
           const chunk = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(`${cx},${cy}`);
           if (chunk && (!chunk.gpuTextures || !chunk.gpuTextures[layer] || !chunk.gpuDirty || chunk.gpuDirty[layer])) {
-            this._flushPendingCommitForChunk(engine, chunk, layer);
+            if (this._flushPendingCommitForChunk(engine, chunk, layer)) {
+              flushedAny = true;
+            }
           }
         }
+      }
+      if (flushedAny) {
+        gl.disable(gl.BLEND);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.bindVertexArray(this.gpuRenderer.vao);
+        gl.viewport(0, 0, tr, tr);
+        gl.clearColor(0, 0, 0, 0);
       }
     }
 
