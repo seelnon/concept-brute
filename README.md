@@ -1,77 +1,87 @@
+# Concept Brute
+
 Fast, dirty, artistic.
 
-Procedural Color Palette derived from initial 6
-OKLCH OKLAB CMYK RYB RGB color spaces
-Pigment (Blue + Yellow = Green)
-Editing of colors are also supports those color spaces allowing better manipulation of channels
-Color wheel harmonies that could be explored in the 'Lab' (also color icon on the top right of the Color Palette)
 
-Hue/Value sliders based on speed of a stroke making it possible to extract more color / lightness from one brushstroke, fully controlled by speed of your hand (or anything you use to paint)
+Made for my own personal use. I have over 12 years of painting experience and I like painting mostly on 1 layer without use of digital things that make painting feel like 'editing'.
 
-Infinite canvas with procedurally generated surfaces and grid patterns.
+If you are looking for '[insert painting software] killer' that's not it. 
+If you are looking for a way to paint and have fun while doing it. That's the app.
 
-On the spot brush tips edit, generation. Snapping part of the canvas to immediately use it as a stamp
-Procedural brushes (WIP - procedural settings for brushes, so you can pick fun ones out of nowhere)
+## Features
 
-Wireframe brush (2) - encloses points to have hatching-like gradient procedurally, creating automatic shading similar to Ambient Occlusion.
+- WebGL2 shaders. Brushes for oil / sumi-e / dry media / watercolors / wireframe / default (stamp based) ++
 
-Selection (3) - it has interesting pin like deformation with a mesh, but I don't use much selection, just to move a chunk or mirror it.
-Selection opacity changer (hold T and drag)... kind of cool, didn't use much tho.
+![img](./imgs/brushes.jpg)
 
-Fast smudge (4) with ability to ignore alpha, so it is possible to generate full value/color strokes out of low opacity: can lead to fun results
+- Smudges: default, dry smudge, water, knife, navier stokes ++
 
-Liquify (6, G) - very fast, acts as a brush, non destructive.
+![img](./imgs/smudges.jpg)
 
-Per Stroke Recording (Waits for 'N'-amount of strokes to record 1 frame, so timelapces are always well paced. It ignores undo, so it waits until a pool of 'n'-strokes is fulfilled before recording a frame)
+- Pigment mixing (Y+B=G) and artist friendly color spaces: OKLCH, OKLAB, RYB
 
-Inactive canvas saving (if you are in the zone, it doesn't run autosave and waits for you to be chill of n-amount seconds)
+![img](./imgs/OKLCH_spaces.jpg)
 
-IndexDB (local saving into your browser database)
+- Procedural Color Palette. Global Illumination calculation based on an image data. [similar to a skybox affecting environment. RTX on/off]
 
----
+![img](./imgs/RTX_ON_OFF.jpg)
 
-Navier Stokes fluid simulations and shaders:
+- Procedural Canvas generation with Height Map, Pores, Fibers.
 
-Fluid Paint (F, 7) - somewhat derived from 'Fluid Paint by david li' - has oil feel with impasto that is 'arcad-y' in feel. It doesn't have physical simulations.
+![img](./imgs/surface_creator_1.jpg)
 
-Air / Watercolor brush (A, 8) - crude implementation of watercolors that are fast and 'arcad-y' in feel. Could be used to blur things in a fun way.
+- 'n-stroke' Timelapse. Meaning timelapse is not based on time spend, but on amount of strokes that has been done (with undo calcualtions). You can watch the timelapse as it happening. You can export in GIF and it auto trims it to 30 sec max with 10 FPS with under 2MB so it is easy to share online. OR you can just fully export full length .h264 .mp4 in any framerate you want.
 
-Sumi-E Ink (9, Q, Shift + [1,2,3,4,5] ) - full simulation of ink, bristles, wetness, absorption into pores, fiber resistance, ink depletion, granulation, ink specks.
-Subtools support ink - water - blow - dry - erase
+![img](./imgs/timelapse_recorder.jpg)
 
-Ability to create a canvas from an image. (includes auto generation of heightmap - albedo - pores)
-Physical tools (7 8 9) support interaction with height maps, grain channeling, grip/slip of a surface.
-Sumi supports 'pores' of surfaces, so it is simulated on multiple layers.
+- Perspective helpers, that are not 'amount of vanishing points' but actual camera lens and its settings
 
----
+![img](./imgs/Camera.jpg)
 
-Tools work in tandem and fill specific roles. During painting the only tool that I don't really use is actually eraser / selections. It is much more fun to stack brushstrokes on top of each other.
-There is no height map layer for 'impasto' so actual shine you get from brushes is possible to just erase or 'color pick'
+- It is a meme... but you can program your brushes to do conditional crazy things... It is 'scratch'-like node based programming.
 
-Limitations that I consider good:
+![img](./imgs/Programmable_brushes.jpg)
 
-3 layers only... because yes... it is just 'yes'... builds character, trust.
-no multiply/overlay/add/screen... because do it yourself *I added robust color correction per layer, should be fine... even though I didn't want, but having it in OKLCH space was a treat*
-limited 'undo' history... because yes... own your mistakes... builds character, trust.
-no ability to upload image as layer, because... it's not photoshop... paint...
-recording checks your image ref, so no cheating for tracing. *tracing is not a big deal, saves time when you want to practice painting and just need a 'volume' or you have to have 1 to 1 proportions*
-no much crazy brush tunning / settings. No cloud brushes - paint it by hand. Or draw your own cloud first, stamp it from canvas... No brush import either, make your own tool - makes your work be unique
+- Projects are stored as IndexDB, so locally in your browser. I have almost 3 GB of data. With projects being relatively low in size and fast to load.
 
----
+![img](./imgs/settings.jpg)
 
-Overall every tool can be used as main one. And all tools could be used well in tandem with one another.
+- Layer version control. Even though I'm one layer andy, I still like to make backups. So layers 'checkpoint' system and branches.
 
----
+![img](./imgs/layer_control.jpg)
 
-Future (WIP)
+- Smart palette extraction from an image. Colors have epic battle royale behind the scenes and give you the most important and unique 12 colors from a picture.
 
-- [ ] Sumi needs optimisations... overall optimisations... [working on]
-- [-] More work on Fluid Paint, needs much more tuning.  [working on, kind of good]
-- [-] No more big feature / tools. Idea is that you should be able to take one of the tool and do weird stuff with it by playing with sliders.  [stencils came in, I won't be testing them much.]
-- [ ] Better exports (right now just .png and no settings for it) 
-- [ ] Better renderer for .MP4 (takes a while sometimes)
+- There is no way to paste your image into the painting layer... paint it by hand. There is no way to hide image layer from the recording as well, so you can't just trace stuff with no evidence. [you can be smart and just manually snap frames after hinding the image layer, but that's a masive 'tism' levels, so you earn it at this point]
 
-- [ ] Procedural brushes giving fun generations for settings, so you can get wild brushes out of nowhere. [need to figure out]
-- [-] Better procedural surfaces tunings / settings.
-- [ ] UI adjustments for important sliders to be 'closer' and advanced to be for smaller tunings.
-- [-] Magic Wand selector + Key selector (selects a color completely)
+- Speed sliders, lazy mouse (also transforms into line tool), fast liquify, patterns, stencils, 4 different erasers (sub tools have their own erasers), selections, infinite canvas, other stuff that I forgot. 
+
+- All hotkeys are my hotkeys I use, so... yeah...
+
+
+## BEWARE
+
+Some features might be completely bugged, because I don't use them, so they never get tested. Features such as: Mobile, touch displays, layer interactions, lasso, stencils, undo / redo (in some cases).
+
+I tried to figure out more optimisations, but things might be cooked anyway. Mainly it is me offloading 12 years of struggling with painting apps to showcase features I like. If you are like 'Omg that's so peak, but I need it in actual feature complete package like photoshop / moko / csp... all code is open, ideas are here, formulas are here.
+
+## Run ONLINE
+
+Link: https://seelnon.github.io/concept-brute/
+
+That's how I painted all of my things. From this link.
+
+## Run locally
+
+```bash
+git clone https://github.com/seelnon/concept-brute.git
+cd concept-brute
+npm install
+npm run dev
+```
+
+Open the local URL printed by Vite. To create a production build, run `npm run build`.
+
+## Inspiration
+
+- [Fluid Paint by David Li](https://david.li/paint/) — inspiration for the fluid-paint interaction (ctrl+1 brush).
