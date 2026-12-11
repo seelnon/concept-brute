@@ -3661,11 +3661,16 @@ export class Engine {
   }
 
   _handleHoverPointerMove(e) {
-    this._scheduleHoverUpdate(e);
+    if (e && e.clientX !== undefined && e.clientY !== undefined) {
+        this.lastMousePos = { x: e.clientX, y: e.clientY };
+    }
+    this._updateBrushCursor(e);
+    if ((e && e.altKey) || this._pickerIndicatorHidden === false) {
+        this._scheduleHoverUpdate(e);
+    }
   }
 
   _scheduleHoverUpdate(e) {
-    if (!e) return;
     if (e && e.clientX !== undefined && e.clientY !== undefined) {
         this.lastMousePos = { x: e.clientX, y: e.clientY };
     }
@@ -3686,10 +3691,7 @@ export class Engine {
             const snap = this._pendingHoverEvt;
             this._pendingHoverEvt = null;
             if (!snap || this.isDrawing || this.isPanning || this.isZooming) return;
-            this._updateBrushCursor(snap);
-            if (snap.altKey || this._pickerIndicatorHidden === false) {
-                this._handlePickerMove(snap);
-            }
+            this._handlePickerMove(snap);
         });
     }
   }
@@ -6322,3 +6324,4 @@ Engine.prototype._updateMobileGridPosition = _updateMobileGridPosition;
 Engine.prototype.setupBoard = setupBoard;
 Engine.prototype.refreshGrid = refreshGrid;
 Engine.prototype._generateGridTexture = _generateGridTexture;
+
