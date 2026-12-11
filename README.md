@@ -14,9 +14,9 @@ If you are looking for a way to paint and have fun while doing it. That's the ap
 
 ![img](./imgs/brushes.jpg)
 
-- Smudges: default, dry smudge, water, knife, navier stokes ++
+- Smudges: default, dry smudge, water, knife, navier stokes, sponge ++ (why so many smudges?... believe it or not, but smudges are as important as brushes.)
 
-![img](./imgs/smudges.jpg)
+![img](./imgs/smudges1.jpg)
 
 - Pigment mixing (Y+B=G) and artist friendly color spaces: OKLCH, OKLAB, RYB
 
@@ -58,14 +58,19 @@ If you are looking for a way to paint and have fun while doing it. That's the ap
 
 ![img](./imgs/mesh_deformation.jpg)
 
-- Speed sliders, lazy mouse (also transforms into a line tool), fast liquify, patterns, stencils, 4 different erasers (sub tools have their own erasers), selections, infinite canvas, touch panel, other stuff that I forgot. 
+- Speed sliders, lazy mouse (also transforms into a line tool), fast liquify, patterns, stencils, 4 different erasers (sub tools have their own erasers), selections, infinite canvas, touch panel, other stuff that I forgot. ++
 
 ![img](./imgs/digital_stuff.jpg)
 
-- There is no way to paste your image into a painting layer (and only 3 painting layers, because... that's all you need, trust)... paint it by hand. There is no way to hide image layer from the recording as well, so you can't just trace stuff with no evidence. [you can be smart and just manually snap frames after hinding the image layer, but that's a masive 'tism' levels, so you earn it at this point]
+- What ++ even means? Means: things have settings that can change behaviour a lot to unrecognizeable state or perform completely differently... this picture above - it is just the default main brush with different settings... and other brushes are EXTREMELY different how they interact from the point of physics. (ex. sumi can be adjusted to be fully dry when water set to 0 and used like a pencil with 'sumi-e' physics. Dry media can go form coal to graphite to wax. And all of that supports automaiton and programmable brushes... so... yeah... In contrast Photoshop has 1 brush type - .png stamp - and it is more bugged and laggy than my whole app.)
+
+### Note
+
+- There is no way to paste your image into a painting layer (and only 3 painting layers, because... that's all you need, trust)... There is no way to hide image layer from the recording as well, so you can't just trace stuff with no evidence. [you can be smart and just manually snap frames after hinding the image layer, but that's a masive 'tism' levels, so you earn it at this point]
+
+- There is no multiply / screen / color dodge... I don't like them, so they are not here.
 
 - All hotkeys are my hotkeys I use, so... yeah...
-
 
 ## BEWARE
 
