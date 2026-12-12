@@ -392,9 +392,12 @@ uniform sampler2D u_surf;
 uniform sampler2D u_surfPig;
 uniform sampler2D u_vel;
 uniform sampler2D u_sub;
+uniform sampler2D u_baseBg;
 
 uniform float u_surfSlip;
 uniform int u_mode;         // 0=draw, 1=water, 2=blow, 3=dry/blot, 4=eraser
+uniform int u_useHeightmap;
+uniform int u_heightSource;
 uniform vec2 u_brushVel;
 uniform float u_inkConcentration;
 uniform float u_inkAffection;
@@ -440,6 +443,14 @@ void main() {
   }
 
   float fiberH = texture(u_sub, v_uv).r;
+  if (u_useHeightmap == 1 && (u_heightSource == 1 || u_heightSource == 2)) {
+    vec4 baseBg = texture(u_baseBg, v_uv);
+    vec3 straightBg = baseBg.a > 0.002 ? clamp(baseBg.rgb / baseBg.a, 0.0, 1.0) : vec3(0.0);
+    float lumBg = dot(straightBg, vec3(0.299, 0.587, 0.114));
+    float layerH = clamp(baseBg.a * (0.35 + 0.65 * lumBg), 0.0, 1.0);
+    float layerCov = smoothstep(0.02, 0.35, baseBg.a);
+    fiberH = mix(u_heightSource == 1 ? 0.55 : fiberH, layerH, layerCov);
+  }
   float maxCap = clamp(u_maxWater, 0.15, 2.90);
   float brushHoldCap = max(0.04, maxCap * clamp(u_brushWaterHold, 0.05, 1.0));
   float strokeCap = min(maxCap, max(surf.r, brushHoldCap));
@@ -612,9 +623,12 @@ void main() {
     float lU = bU.a * (0.35 + 0.65 * dot(bU.a > 0.002 ? (bU.rgb / bU.a) : vec3(0.0), vec3(0.299, 0.587, 0.114)));
     vec2 gradLayer = vec2(lR - lL, lU - lD) * ((1.8 + 1.4 * u_surfChannel) * u_gradScale);
     if (u_heightSource == 2 && u_hasSurface == 1) {
+      vec4 bC = texture(u_baseBg, v_uv);
+      float maxBaseA = max(bC.a, max(max(bL.a, bR.a), max(bD.a, bU.a)));
+      float layerCov = smoothstep(0.02, 0.35, maxBaseA);
       vec4 s = sampleSurfaceMapBiome(u_surfaceMap, worldPos, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
       vec2 gradSurf = (s.gb - 0.5) * 2.0 * (0.4 + 1.2 * u_surfChannel);
-      gradP = gradSurf * 0.65 + gradLayer * 0.85;
+      gradP = mix(gradSurf, gradLayer, layerCov);
     } else {
       gradP = gradLayer;
     }
@@ -1298,6 +1312,8 @@ uniform sampler2D u_sub;
 uniform float u_inkWarmth;
 uniform int u_alphaLock;
 uniform int u_unpremult;
+uniform int u_useHeightmap;
+uniform int u_heightSource;
 
 in vec2 v_uv;
 out vec4 outColor;
@@ -1365,8 +1381,15 @@ void main() {
   vec3 K_wet = (layerK(porePig, warmShift) * 2.15 + layerK(surfPig, warmShift) * 1.85) * inkDensity;
   vec3 K_total = K_dry + K_wet;
 
-  // Modulate effective K slightly by pre-baked Xuan fiber tooth for natural soot granulation
+  // Modulate effective K slightly by substrate tooth (or layer relief when heightmap queries Layer/Composite)
   float tooth = texture(u_sub, v_uv).a;
+  if (u_useHeightmap == 1 && (u_heightSource == 1 || u_heightSource == 2)) {
+    vec3 straightBase = base.a > 0.002 ? clamp(base.rgb / base.a, 0.0, 1.0) : vec3(0.0);
+    float lumBase = dot(straightBase, vec3(0.299, 0.587, 0.114));
+    float layerTooth = clamp(base.a * (0.35 + 0.65 * lumBase), 0.0, 1.0);
+    float layerCov = smoothstep(0.02, 0.35, base.a);
+    tooth = mix(u_heightSource == 1 ? 0.5 : tooth, layerTooth, layerCov);
+  }
   float toothKMod = 1.0 + (0.5 - tooth) * 0.16;
   vec3 K_eff = K_total * toothKMod;
 
@@ -2156,8 +2179,9 @@ export class GpuSumiSolver {
         label: 'Sumi:brushApply',
         tier: 'core',
         uniforms: [
-          'u_stamp', 'u_surf', 'u_surfPig', 'u_vel', 'u_sub',
-          'u_surfSlip', 'u_mode', 'u_brushVel', 'u_inkConcentration',
+          'u_stamp', 'u_surf', 'u_surfPig', 'u_vel', 'u_sub', 'u_baseBg',
+          'u_surfSlip', 'u_mode', 'u_useHeightmap', 'u_heightSource',
+          'u_brushVel', 'u_inkConcentration',
           'u_inkAffection', 'u_waterCharge', 'u_maxWater', 'u_brushWaterHold', 'u_glueVisc',
           'u_pigmentK', 'u_physicalMix',
           'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
@@ -2250,7 +2274,7 @@ export class GpuSumiSolver {
         tier: 'core',
         uniforms: [
           'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_dryPig', 'u_baseBg', 'u_sub',
-          'u_inkWarmth', 'u_alphaLock', 'u_unpremult'
+          'u_inkWarmth', 'u_alphaLock', 'u_unpremult', 'u_useHeightmap', 'u_heightSource'
         ]
       },
       { prop: 'progEdgeProbe', locsProp: 'locEdgeProbe', vs: QUAD_VS, fs: EDGE_PROBE_FRAG, label: 'Sumi:edgeProbe', tier: 'core', uniforms: ['u_surf', 'u_pore', 'u_innerUv', 'u_bandUv', 'u_probePhase'] },
@@ -2782,7 +2806,10 @@ export class GpuSumiSolver {
           bindTex(1, this.locApply.u_surf, this.ppSurf.a.tex);
           bindTex(2, this.locApply.u_surfPig, this.ppSurfPig.a.tex);
           bindTex(3, this.locApply.u_vel, this.ppVel.a.tex);
+          bindTex(4, this.locApply.u_baseBg, this.ppBaseBg.a.tex);
           bindTex(5, this.locApply.u_sub, this.texSub.tex);
+          gl.uniform1i(this.locApply.u_useHeightmap, 0);
+          gl.uniform1i(this.locApply.u_heightSource, 0);
           gl.uniform1f(this.locApply.u_maxWater, 1.45);
           gl.uniform1f(this.locApply.u_brushWaterHold, 1.0);
           this._bindSelectionMaskUniforms(this.locApply, engine, 0, 0, true);
@@ -2892,6 +2919,8 @@ export class GpuSumiSolver {
           bindTex(5, this.locComp.u_baseBg, this.ppBaseBg.a.tex);
           bindTex(6, this.locComp.u_sub, this.texSub.tex);
           gl.uniform1i(this.locComp.u_unpremult, 0);
+          gl.uniform1i(this.locComp.u_useHeightmap, 0);
+          gl.uniform1i(this.locComp.u_heightSource, 0);
         });
         break;
       case 15:
@@ -4452,6 +4481,8 @@ export class GpuSumiSolver {
     gl.uniform1f(this.locComp.u_inkWarmth, (passive.warmth ?? 12) / 100);
     gl.uniform1i(this.locComp.u_alphaLock, alphaLock);
     gl.uniform1i(this.locComp.u_unpremult, 0);
+    gl.uniform1i(this.locComp.u_useHeightmap, activeParams.useHeightmap ? 1 : 0);
+    gl.uniform1i(this.locComp.u_heightSource, activeParams.heightSource === 'composite' ? 2 : (activeParams.heightSource === 'layer' ? 1 : 0));
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     // 4. Reconcile curLayer vs savedComp into tile.baseBg + tile.dryPig (2 MRT)
@@ -5542,6 +5573,8 @@ export class GpuSumiSolver {
     gl.uniform1f(this.locComp.u_inkWarmth, (params?.warmth ?? 12) / 100);
     gl.uniform1i(this.locComp.u_alphaLock, alphaLock ? 1 : 0);
     gl.uniform1i(this.locComp.u_unpremult, 0);
+    gl.uniform1i(this.locComp.u_useHeightmap, params?.useHeightmap ? 1 : 0);
+    gl.uniform1i(this.locComp.u_heightSource, params?.heightSource === 'composite' ? 2 : (params?.heightSource === 'layer' ? 1 : 0));
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     if (_sPerf) {
@@ -5931,6 +5964,9 @@ export class GpuSumiSolver {
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.ppVel.read().tex);
     gl.uniform1i(this.locApply.u_vel, 3);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.ppBaseBg.read().tex);
+    gl.uniform1i(this.locApply.u_baseBg, 4);
     gl.activeTexture(gl.TEXTURE5);
     gl.bindTexture(gl.TEXTURE_2D, this.texSub.tex);
     gl.uniform1i(this.locApply.u_sub, 5);
@@ -8200,6 +8236,8 @@ export class GpuSumiSolver {
     gl.uniform1f(this.locComp.u_inkWarmth, (params?.warmth ?? 12) / 100);
     gl.uniform1i(this.locComp.u_alphaLock, alphaLock ? 1 : 0);
     gl.uniform1i(this.locComp.u_unpremult, 1);
+    gl.uniform1i(this.locComp.u_useHeightmap, params?.useHeightmap ? 1 : 0);
+    gl.uniform1i(this.locComp.u_heightSource, params?.heightSource === 'composite' ? 2 : (params?.heightSource === 'layer' ? 1 : 0));
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     const job = {
@@ -8706,6 +8744,8 @@ export class GpuSumiSolver {
       gl.uniform1f(this.locComp.u_inkWarmth, warmth);
       gl.uniform1i(this.locComp.u_alphaLock, alphaLock);
       gl.uniform1i(this.locComp.u_unpremult, 0);
+      gl.uniform1i(this.locComp.u_useHeightmap, activeParams?.useHeightmap ? 1 : 0);
+      gl.uniform1i(this.locComp.u_heightSource, activeParams?.heightSource === 'composite' ? 2 : (activeParams?.heightSource === 'layer' ? 1 : 0));
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       const sCX = engine.isStatic ? 0 : Math.floor(t.wx / engine.chunkSize);
@@ -9348,6 +9388,8 @@ export class GpuSumiSolver {
     gl.uniform1f(this.locComp.u_inkWarmth, (entry.warmth ?? 12) / 100);
     gl.uniform1i(this.locComp.u_alphaLock, alphaLock);
     gl.uniform1i(this.locComp.u_unpremult, 0);
+    gl.uniform1i(this.locComp.u_useHeightmap, activeParams.useHeightmap ? 1 : 0);
+    gl.uniform1i(this.locComp.u_heightSource, activeParams.heightSource === 'composite' ? 2 : (activeParams.heightSource === 'layer' ? 1 : 0));
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.mrtFbo);
@@ -10902,6 +10944,8 @@ export class GpuSumiSolver {
       gl.uniform1f(this.locComp.u_inkWarmth, (entry.warmth ?? 12) / 100);
       gl.uniform1i(this.locComp.u_alphaLock, alphaLock ? 1 : 0);
       gl.uniform1i(this.locComp.u_unpremult, 1);
+      gl.uniform1i(this.locComp.u_useHeightmap, activeParams.useHeightmap ? 1 : 0);
+      gl.uniform1i(this.locComp.u_heightSource, activeParams.heightSource === 'composite' ? 2 : (activeParams.heightSource === 'layer' ? 1 : 0));
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       gl.readPixels(0, 0, tr, tr, gl.RGBA, gl.UNSIGNED_BYTE, view);

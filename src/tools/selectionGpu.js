@@ -391,6 +391,32 @@ export class SelectionGpuRenderer {
         return true;
     }
 
+    _isPixelExactSel(sel) {
+        if (!sel) return false;
+        const ops = getSelectionOpList(sel);
+        for (let k = 0; k < ops.length; k++) {
+            const op = ops[k];
+            const scX = op.scaleX !== undefined ? op.scaleX : (op.scale || 1.0);
+            const scY = op.scaleY !== undefined ? op.scaleY : (op.scale || 1.0);
+            if (Math.abs(scX - 1.0) > 1e-4 || Math.abs(scY - 1.0) > 1e-4) return false;
+            if (Math.abs(op.rotation || 0) > 1e-5) return false;
+            if (Math.abs(op.skewX || 0) > 1e-5 || Math.abs(op.skewY || 0) > 1e-5) return false;
+            if (hasSelectionPerspective(op)) return false;
+            if (Array.isArray(op.pins) && op.pins.some(p => Math.hypot(p.x - p.ox, p.y - p.oy) > 0.01)) return false;
+        }
+        return true;
+    }
+
+    _bindSrcTexWithFilter(useNearest, useMipmapMin = false) {
+        const gl = this.gpu.gl;
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+        const minFilter = useNearest ? gl.NEAREST : (useMipmapMin ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+        const magFilter = useNearest ? gl.NEAREST : gl.LINEAR;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
+    }
+
     _bindTransformOpUniforms(sel) {
         const gl = this.gpu.gl;
         const srcCanvas = sel.originalCanvas || sel.canvas;
@@ -574,8 +600,11 @@ export class SelectionGpuRenderer {
         gl.uniform2f(this.locs.u_boardHalfSize, engine.staticWidth * 0.5, engine.staticHeight * 0.5);
         gl.uniform1i(this.locs.u_unpremulOutput, 0);
 
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+        const pixelExact = this._isPixelExactSel(sel);
+        const isOneToOneView = pixelExact &&
+            Math.abs((viewParams.zoom || 1) - 1.0) < 1e-4 &&
+            Math.abs(viewParams.sinR || 0) < 1e-4;
+        this._bindSrcTexWithFilter(isOneToOneView, (viewParams.zoom || 1) < 0.85);
 
         gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
 
@@ -664,8 +693,8 @@ export class SelectionGpuRenderer {
         gl.uniform2f(this.locs.u_boardHalfSize, engine.staticWidth * 0.5, engine.staticHeight * 0.5);
         gl.uniform1i(this.locs.u_unpremulOutput, 1);
 
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+        const pixelExact = this._isPixelExactSel(sel) && scaleDown === 1.0;
+        this._bindSrcTexWithFilter(pixelExact, scaleDown < 0.85);
         gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
 
         const neededBytes = pixW * pixH * 4;
@@ -816,8 +845,8 @@ export class SelectionGpuRenderer {
             gl.uniform2f(this.locs.u_boardHalfSize, engine.staticWidth * 0.5, engine.staticHeight * 0.5);
             gl.uniform1i(this.locs.u_unpremulOutput, 0);
 
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+            const pixelExactBake = this._isPixelExactSel(sel) && (!engine.isStatic || Math.abs((engine.dpiScale || 1) - 1) < 1e-4);
+            this._bindSrcTexWithFilter(pixelExactBake, false);
             gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
         };
 
@@ -895,6 +924,9 @@ export class SelectionGpuRenderer {
             gl.bindVertexArray(this.gpu.vao);
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, this.bakeTex);
+            const useNearestBlit = singleSharedBake && this._isPixelExactSel(sel);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, useNearestBlit ? gl.NEAREST : gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, useNearestBlit ? gl.NEAREST : gl.LINEAR);
             gl.uniform1i(this.rectBlitLocs.u_tex, 0);
             gl.uniform1f(this.rectBlitLocs.u_opacity, 1.0);
 

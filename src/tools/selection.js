@@ -27,6 +27,17 @@ export function hasActivePaintMask(engine) {
     return Boolean(engine && (engine.activeSelectionPath || engine.stencilManager?.isMaskActive?.()));
 }
 
+export function getTextureMaskParams(engine) {
+    const pat = engine?.texturePattern || 'dot';
+    let shapeIdx = 0;
+    if (pat === 'square') shapeIdx = 1;
+    else if (pat === 'line') shapeIdx = 2;
+    else if (pat === 'triangle') shapeIdx = 3;
+    const density = Math.max(0, Math.min(1, engine?.textureDensity ?? 0.5));
+    const gridSize = Math.max(2, engine?.textureGridSize ?? 16);
+    return { shapeIdx, density, gridSize };
+}
+
 export function getActivePaintMaskBounds(engine) {
     if (!engine) return null;
     const hasSel = !!engine.activeSelectionPath;
@@ -3643,26 +3654,47 @@ export function bakeFloatingSelectionToCanvas(engine, sel) {
     const selH = sel.height || srcC.height;
     const hasPersp = hasSelectionPerspective(sel);
     const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
+    const isPixelExact = !hasBaseOps && !hasPersp &&
+        !(sel.pins && sel.pins.some(p => Math.hypot(p.x - p.ox, p.y - p.oy) > 0.01)) &&
+        Math.abs(scX - 1) <= 1e-4 &&
+        Math.abs(scY - 1) <= 1e-4 &&
+        Math.abs(rot) <= 1e-5 &&
+        Math.abs(skewX) <= 1e-5 &&
+        Math.abs(skewY) <= 1e-5;
 
     ctx.save();
     ctx.globalAlpha = op;
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    if (hasBaseOps) {
-        ctx.translate(-worldX, -worldY);
-        _drawCanvasSelectionMesh(ctx, srcC, sel, 20);
-    } else if (hasPersp) {
-        ctx.translate(-worldX, -worldY);
-        _drawCanvasQuadPerspective(ctx, sel.canvas || srcC, sel, sel.x + selW * 0.5, sel.y + selH * 0.5);
-    } else {
-        const worldPivotX = sel.x + selW * 0.5;
-        const worldPivotY = sel.y + selH * 0.5;
-        ctx.translate(worldPivotX - worldX, worldPivotY - worldY);
-        if (rot) ctx.rotate(rot);
-        if (skewX || skewY) ctx.transform(1, skewY, skewX, 1, 0, 0);
-        ctx.scale(scX * (sel.mirrorX ? -1 : 1), scY * (sel.mirrorY ? -1 : 1));
+    if (isPixelExact) {
+        ctx.imageSmoothingEnabled = false;
         const drawC = sel.canvas || srcC;
-        ctx.drawImage(drawC, -drawC.width * 0.5, -drawC.height * 0.5);
+        const px = Math.round(sel.x) - worldX;
+        const py = Math.round(sel.y) - worldY;
+        if (sel.mirrorX || sel.mirrorY) {
+            ctx.translate(px + (sel.mirrorX ? drawC.width : 0), py + (sel.mirrorY ? drawC.height : 0));
+            ctx.scale(sel.mirrorX ? -1 : 1, sel.mirrorY ? -1 : 1);
+            ctx.drawImage(drawC, 0, 0);
+        } else {
+            ctx.drawImage(drawC, px, py);
+        }
+    } else {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        if (hasBaseOps) {
+            ctx.translate(-worldX, -worldY);
+            _drawCanvasSelectionMesh(ctx, srcC, sel, 20);
+        } else if (hasPersp) {
+            ctx.translate(-worldX, -worldY);
+            _drawCanvasQuadPerspective(ctx, sel.canvas || srcC, sel, sel.x + selW * 0.5, sel.y + selH * 0.5);
+        } else {
+            const worldPivotX = sel.x + selW * 0.5;
+            const worldPivotY = sel.y + selH * 0.5;
+            ctx.translate(worldPivotX - worldX, worldPivotY - worldY);
+            if (rot) ctx.rotate(rot);
+            if (skewX || skewY) ctx.transform(1, skewY, skewX, 1, 0, 0);
+            ctx.scale(scX * (sel.mirrorX ? -1 : 1), scY * (sel.mirrorY ? -1 : 1));
+            const drawC = sel.canvas || srcC;
+            ctx.drawImage(drawC, -drawC.width * 0.5, -drawC.height * 0.5);
+        }
     }
     ctx.restore();
 
@@ -3837,8 +3869,9 @@ export function applySelection(engine) {
                             applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
                         }
                         ctx.save();
-                        ctx.imageSmoothingEnabled = true;
-                        ctx.imageSmoothingQuality = 'high';
+                        const exactBaked = bakedCanvas.width === worldW && bakedCanvas.height === worldH;
+                        ctx.imageSmoothingEnabled = !exactBaked;
+                        if (!exactBaked) ctx.imageSmoothingQuality = 'high';
                         ctx.globalAlpha = 1.0; // opacity already baked cleanly in world FBO
                         ctx.drawImage(bakedCanvas, worldX - lx, worldY - ly, worldW, worldH);
                         ctx.restore();
@@ -3930,6 +3963,14 @@ export function applySelection(engine) {
         const endCX = engine.isStatic ? 0 : Math.floor((sel.x + selW / 2 + bbW / 2) / engine.chunkSize);
         const endCY = engine.isStatic ? 0 : Math.floor((sel.y + selH / 2 + bbH / 2) / engine.chunkSize);
 
+        const isPixelExact = Math.abs(scX - 1) <= 1e-4 &&
+            Math.abs(scY - 1) <= 1e-4 &&
+            Math.abs(rot) <= 1e-5 &&
+            Math.abs(skewX) <= 1e-5 &&
+            Math.abs(skewY) <= 1e-5;
+        const drawX = Math.round(sel.x);
+        const drawY = Math.round(sel.y);
+
         for (let cx = startCX; cx <= endCX; cx++) {
             for (let cy = startCY; cy <= endCY; cy++) {
                 const id = `${cx},${cy}`;
@@ -3943,14 +3984,29 @@ export function applySelection(engine) {
                 }
 
                 ctx.save();
-                const worldPivotX = sel.x + selW / 2;
-                const worldPivotY = sel.y + selH / 2;
-                ctx.translate(worldPivotX - lx, worldPivotY - ly);
-                if (rot) ctx.rotate(rot);
-                if (skewX || skewY) ctx.transform(1, skewY, skewX, 1, 0, 0);
-                ctx.scale(scX * (sel.mirrorX ? -1 : 1), scY * (sel.mirrorY ? -1 : 1));
                 ctx.globalAlpha = op;
-                ctx.drawImage(sel.canvas, -sel.canvas.width / 2, -sel.canvas.height / 2);
+                if (isPixelExact) {
+                    ctx.imageSmoothingEnabled = false;
+                    const ox = drawX - lx;
+                    const oy = drawY - ly;
+                    if (sel.mirrorX || sel.mirrorY) {
+                        ctx.translate(ox + (sel.mirrorX ? sel.canvas.width : 0), oy + (sel.mirrorY ? sel.canvas.height : 0));
+                        ctx.scale(sel.mirrorX ? -1 : 1, sel.mirrorY ? -1 : 1);
+                        ctx.drawImage(sel.canvas, 0, 0);
+                    } else {
+                        ctx.drawImage(sel.canvas, ox, oy);
+                    }
+                } else {
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'high';
+                    const worldPivotX = sel.x + selW / 2;
+                    const worldPivotY = sel.y + selH / 2;
+                    ctx.translate(worldPivotX - lx, worldPivotY - ly);
+                    if (rot) ctx.rotate(rot);
+                    if (skewX || skewY) ctx.transform(1, skewY, skewX, 1, 0, 0);
+                    ctx.scale(scX * (sel.mirrorX ? -1 : 1), scY * (sel.mirrorY ? -1 : 1));
+                    ctx.drawImage(sel.canvas, -sel.canvas.width / 2, -sel.canvas.height / 2);
+                }
                 ctx.restore();
 
                 engine._markDirty(id, engine.activeLayer);

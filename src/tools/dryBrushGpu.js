@@ -117,7 +117,8 @@ float sampleDryPaperHeight(
   grainH = clamp((grainH - 0.5) * 1.32 + 0.5, 0.0, 1.0);
 
   float h = grainH;
-  if (hasSurface == 1) {
+  bool querySurf = (hasSurface == 1) && (useHeightmap == 0 || heightSource != 1);
+  if (querySurf) {
     // Domain-warped & dual-angle aperiodic sampling breaks any repeating procedural paper tile grid
     vec2 warpMacro = vec2(
       dryNoise(dryRot2(worldPos * 0.013, 0.37) + vec2(3.1, 8.7)) - 0.5,
@@ -146,11 +147,14 @@ float sampleDryPaperHeight(
   }
   if (useHeightmap == 1 && (heightSource == 1 || heightSource == 2)) {
     vec4 orig = texture(origTex, workUv);
-    float paintH = clamp(orig.a * 0.75 + dot(orig.rgb, vec3(0.299, 0.587, 0.114)) * 0.25, 0.0, 1.0);
+    vec3 straightOrig = orig.a > 0.002 ? clamp(orig.rgb / orig.a, 0.0, 1.0) : vec3(0.0);
+    float lumOrig = dot(straightOrig, vec3(0.299, 0.587, 0.114));
+    float paintH = clamp(orig.a * (0.45 + 0.55 * lumOrig), 0.0, 1.0);
+    float layerCov = smoothstep(0.02, 0.35, orig.a);
     if (heightSource == 2) {
-      h = clamp(mix(h, max(h * 0.72, h * 0.5 + paintH * 0.5), 0.65), 0.0, 1.0);
+      h = mix(h, paintH, layerCov);
     } else {
-      h = clamp(mix(h, max(h * 0.65, paintH), 0.55), 0.0, 1.0);
+      h = mix(grainH, paintH, layerCov);
     }
   }
   return clamp(h, 0.0, 1.0);

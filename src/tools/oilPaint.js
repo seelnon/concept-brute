@@ -536,7 +536,6 @@ class OilBristleModel {
     let maxX = Math.max(fromX, toX) + radius * 1.15;
     let maxY = Math.max(fromY, toY) + radius * 1.15;
 
-    this.buf.fill(0);
     const count = this.clumps.length;
     for (let i = 0; i < count; i++) {
       const c = this.clumps[i];
@@ -571,7 +570,7 @@ class OilBristleModel {
       this.buf[r0 + 2] = nextX;
       this.buf[r0 + 3] = nextY;
 
-      const r1 = (MAX_CLUMPS + i) * 4;
+      const r1 = (count + i) * 4;
       this.buf[r1] = clumpR;
       this.buf[r1 + 1] = c.alphaWeight;
       this.buf[r1 + 2] = c.depleteSpeed ?? 1.0;
@@ -1298,11 +1297,10 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
       sweepR = Math.hypot(maxAbsLx, maxAbsLy) * radius + rimPad;
       coarseReachR = sweepR * 1.05;
       if (modeInt === 1) {
-        const probeRReach = radius * 0.58 + 6.0;
-        pickupMinX = Math.min(minX, stepInfo.minX, to.x - probeRReach);
-        pickupMinY = Math.min(minY, stepInfo.minY, to.y - probeRReach);
-        pickupMaxX = Math.max(maxX, stepInfo.maxX, to.x + probeRReach);
-        pickupMaxY = Math.max(maxY, stepInfo.maxY, to.y + probeRReach);
+        pickupMinX = Math.min(minX, stepInfo.minX);
+        pickupMinY = Math.min(minY, stepInfo.minY);
+        pickupMaxX = Math.max(maxX, stepInfo.maxX);
+        pickupMaxY = Math.max(maxY, stepInfo.maxY);
       }
     } else {
       const viscSpreadPad = ((1.0 - viscosity) * pressureCrush * Math.pow(effPressure, 1.1) * 0.36);
@@ -1380,7 +1378,6 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         hairContrast,
         strokeOpacity,
         paintSupply,
-        tipHardness,
         surfToothWeight: 0.72,
         stackHeight: activeStackHeight,
         isShading: activeShading,

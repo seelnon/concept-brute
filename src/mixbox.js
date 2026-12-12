@@ -310,6 +310,8 @@ vec3 mixboxLerp(vec3 colA, vec3 colB, float t) {
   float tc = clamp(t, 0.0, 1.0);
   if (tc <= 0.0001) return clamp(colA, 0.0, 1.0);
   if (tc >= 0.9999) return clamp(colB, 0.0, 1.0);
+  vec3 diffAB = colA - colB;
+  if (dot(diffAB, diffAB) <= 0.000004) return clamp(mix(colA, colB, tc), 0.0, 1.0);
   MixboxLatent a = mixboxToLatent(colA);
   MixboxLatent b = mixboxToLatent(colB);
   return mixboxLinToSrgb(mixboxEvalKMLin(mix(a.w, b.w, tc)) + mix(a.r, b.r, tc));

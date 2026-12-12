@@ -5,7 +5,12 @@ import {
   paintSmudgeOnChunks as paintBruteSmudgeChunks,
   startSmudgeStroke as startBruteSmudgeStroke
 } from './bruteSmudge.js';
-import { getCachedSelectionBounds, doesBoxIntersectSelection, fillSelectionMaskForRect } from './selection.js';
+import {
+  hasActivePaintMask,
+  getActivePaintMaskBounds,
+  doesBoxIntersectSelection,
+  fillSelectionMaskForRect
+} from './selection.js';
 
 const TILE_SIZE = 256;
 const SMUDGE_RES = 64;
@@ -647,9 +652,9 @@ export function paintSmudgeOnChunks(engine, stamps, affectedChunks, flow, opacit
     }
   }
 
-  const hasSel = !!(engine && engine.activeSelectionPath);
-  const selBounds = hasSel ? getCachedSelectionBounds(engine) : null;
-  if (hasSel && !selBounds) return;
+  const hasSel = hasActivePaintMask(engine);
+  const selBounds = hasSel ? getActivePaintMaskBounds(engine) : null;
+  if (hasSel && selBounds && selBounds.empty) return;
 
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const s of stamps) {
@@ -957,7 +962,7 @@ export function startSmudgeStroke(engine, worldPos) {
   const boxH = Math.ceil(worldPos.y + sR + 2) - boxY;
   if (boxW <= 0 || boxH <= 0) return;
 
-  const hasSel = !!(engine && engine.activeSelectionPath);
+  const hasSel = hasActivePaintMask(engine);
   if (hasSel && !doesBoxIntersectSelection(engine, boxX, boxY, boxX + boxW, boxY + boxH, 1)) return;
 
   ensureScratch(boxW, boxH);

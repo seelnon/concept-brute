@@ -2917,20 +2917,28 @@ export function setupUI(app) {
     const toggleTextureBtn = document.getElementById('btn-toggle-texture');
     const textureSettingsPanel = document.getElementById('texture-settings');
     
+    const bumpTextureMask = () => {
+        if (!app.engine) return;
+        app.engine._textureMaskVersion = (app.engine._textureMaskVersion || 0) + 1;
+        app.engine.gpuRenderer?.clearSelectionMaskCache?.();
+        app.engine.gpuRenderer?.requestRender?.();
+    };
+
     if (toggleTextureBtn && textureSettingsPanel) {
         toggleTextureBtn.onclick = () => {
             if (!app.engine) return;
             const isEnabled = !app.engine.textureModeEnabled;
             app.engine.textureModeEnabled = isEnabled;
+            bumpTextureMask();
             
             if (isEnabled) {
                 toggleTextureBtn.classList.add('active');
                 textureSettingsPanel.classList.remove('hidden');
-                app._status("TEXTURE MODE: ON");
+                app._status("TEXTURE MASK: ON");
             } else {
                 toggleTextureBtn.classList.remove('active');
                 textureSettingsPanel.classList.add('hidden');
-                app._status("TEXTURE MODE: OFF");
+                app._status("TEXTURE MASK: OFF");
             }
         };
     }
@@ -2948,6 +2956,7 @@ export function setupUI(app) {
             btn.onclick = () => {
                 if (!app.engine) return;
                 app.engine.texturePattern = patternType;
+                bumpTextureMask();
                 
                 // Toggle active visual states
                 Object.values(patternBtns).forEach(b => {
@@ -2969,6 +2978,7 @@ export function setupUI(app) {
             const valPercent = parseInt(e.target.value);
             app.engine.textureDensity = valPercent / 100.0;
             texDensityVal.innerText = `${valPercent}%`;
+            bumpTextureMask();
         };
     }
 
@@ -2981,6 +2991,7 @@ export function setupUI(app) {
             const valPx = parseInt(e.target.value);
             app.engine.textureGridSize = valPx;
             texSizeVal.innerText = `${valPx}px`;
+            bumpTextureMask();
         };
     }
 }

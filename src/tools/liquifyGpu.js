@@ -128,15 +128,25 @@ uniform vec4 u_srcWorldBounds; // [minX, minY, maxX, maxY]
 uniform vec2 u_dispOrigin;
 uniform float u_dispWorldSize;
 uniform vec4 u_dispClamp;
+uniform int u_hasSelMask;
+uniform sampler2D u_selMask;
+uniform vec4 u_selMaskRect;    // [rx, ry, rw, rh]
 
 out vec4 outColor;
+
+float evalLiquifySelAlpha(vec2 worldPos) {
+  if (u_hasSelMask == 0) return 1.0;
+  vec2 mUv = (worldPos - u_selMaskRect.xy) / max(u_selMaskRect.zw, vec2(1.0));
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
 `;
 
 const WARP_FAST_FS = `${WARP_HEADER_FS}
 void main() {
   vec2 worldPos = u_dstWorldRect.xy + v_uv * u_dstWorldRect.zw;
   vec2 dispUv = clamp((worldPos - u_dispOrigin) / u_dispWorldSize, u_dispClamp.xy, u_dispClamp.zw);
-  vec2 disp = texture(u_workDisp, dispUv).xy;
+  vec2 disp = texture(u_workDisp, dispUv).xy * evalLiquifySelAlpha(worldPos);
 
   vec2 srcPos = worldPos - disp;
   if (
@@ -157,7 +167,7 @@ const WARP_CRISP_FS = `${WARP_HEADER_FS}
 void main() {
   vec2 worldPos = u_dstWorldRect.xy + v_uv * u_dstWorldRect.zw;
   vec2 dispUv = clamp((worldPos - u_dispOrigin) / u_dispWorldSize, u_dispClamp.xy, u_dispClamp.zw);
-  vec2 disp = texture(u_workDisp, dispUv).xy;
+  vec2 disp = texture(u_workDisp, dispUv).xy * evalLiquifySelAlpha(worldPos);
 
   vec2 srcPos = worldPos - disp;
   if (
@@ -227,7 +237,7 @@ float lanczos3(float x) {
 void main() {
   vec2 worldPos = u_dstWorldRect.xy + v_uv * u_dstWorldRect.zw;
   vec2 dispUv = clamp((worldPos - u_dispOrigin) / u_dispWorldSize, u_dispClamp.xy, u_dispClamp.zw);
-  vec2 disp = texture(u_workDisp, dispUv).xy;
+  vec2 disp = texture(u_workDisp, dispUv).xy * evalLiquifySelAlpha(worldPos);
 
   vec2 srcPos = worldPos - disp;
   if (
@@ -340,7 +350,8 @@ export class GpuLiquifySolver {
     if (this._programSpecs) return this._programSpecs;
     const warpUniforms = [
       'u_srcOrig', 'u_workDisp', 'u_dstWorldRect', 'u_srcWorldBounds',
-      'u_dispOrigin', 'u_dispWorldSize', 'u_dispClamp'
+      'u_dispOrigin', 'u_dispWorldSize', 'u_dispClamp',
+      'u_hasSelMask', 'u_selMask', 'u_selMaskRect'
     ];
     this._programSpecs = [
       {
@@ -708,6 +719,11 @@ export class GpuLiquifySolver {
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.workDispB.tex);
         gl.uniform1i(locs.u_workDisp, 1);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, dummyOrigTex);
+        gl.uniform1i(locs.u_selMask, 2);
+        gl.uniform1i(locs.u_hasSelMask, 0);
+        gl.uniform4f(locs.u_selMaskRect, 0, 0, 1, 1);
         gl.uniform4f(locs.u_dstWorldRect, 0, 0, 4, 4);
         gl.uniform4f(locs.u_srcWorldBounds, 0, 0, 4, 4);
         gl.uniform2f(locs.u_dispOrigin, 0, 0);
@@ -1280,7 +1296,7 @@ export class GpuLiquifySolver {
         const sh = ey - sy;
         if (sw <= 0 || sh <= 0) continue;
 
-        dstTargets.push({ dcx, dcy, dChunk, dlx, dly, dcw, dch, texW, texH, sx, sy, ex, ey, sw, sh });
+        dstTargets.push({ dcx, dcy, dChunk, dlx, dly, dcw, dch, texW, texH, sx, sy, ex, ey, sw, sh, ox, oy, ox2, oy2, scaleX, scaleY });
       }
     }
 
@@ -1302,63 +1318,181 @@ export class GpuLiquifySolver {
       }
       if (!warpProg || !warpLocs) return;
 
-      gl.useProgram(warpProg);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.workDispB.tex);
-      gl.uniform1i(warpLocs.u_workDisp, 1);
-      gl.uniform1i(warpLocs.u_srcOrig, 0);
-      gl.uniform2f(warpLocs.u_dispOrigin, workX, workY);
-      gl.uniform1f(warpLocs.u_dispWorldSize, WORK_WORLD);
-      gl.uniform4f(warpLocs.u_dispClamp, dispClampX0, dispClampY0, dispClampX1, dispClampY1);
+      const hasMask = hasActivePaintMask(engine) && typeof this.gpuRenderer?.prepareWorkSelectionMask === 'function';
+      const dstW = Math.max(1, dstMaxX - dstMinX);
+      const dstH = Math.max(1, dstMaxY - dstMinY);
+      const canBatchMask = !hasMask || (dstW <= 1024 && dstH <= 1024);
 
-      for (let i = 0; i < dstTargets.length; i++) {
-        const dt = dstTargets[i];
-        const { dcx, dcy, dChunk, dlx, dly, dcw, dch, texW, texH, sx, sy, ex, ey, sw, sh } = dt;
+      if (canBatchMask) {
+        const selInfo = hasMask
+          ? this.gpuRenderer.prepareWorkSelectionMask(engine, dstMinX, dstMinY, dstW, dstH, 1024)
+          : null;
+        if (!selInfo || selInfo.mode !== 'allOutside') {
+          const useSelTex = !!(selInfo && selInfo.mode === 'tex' && selInfo.tex);
 
-        const id = `${dcx},${dcy}`;
-        let tRec = this.touchedDestChunks.get(id);
-        if (!tRec) {
-          tRec = {
-            cx: dcx,
-            cy: dcy,
-            chunk: dChunk,
-            minX: sx,
-            minY: sy,
-            maxX: ex,
-            maxY: ey,
-            wasEmpty: !!(dChunk.isEmpty && dChunk.isEmpty[layer])
-          };
-          this.touchedDestChunks.set(id, tRec);
-        } else {
-          if (sx < tRec.minX) tRec.minX = sx;
-          if (sy < tRec.minY) tRec.minY = sy;
-          if (ex > tRec.maxX) tRec.maxX = ex;
-          if (ey > tRec.maxY) tRec.maxY = ey;
+          gl.disable(gl.BLEND);
+          gl.bindVertexArray(this.gpuRenderer.vao);
+          gl.useProgram(warpProg);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, this.workDispB.tex);
+          gl.uniform1i(warpLocs.u_workDisp, 1);
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, useSelTex ? selInfo.tex : this.workDispB.tex);
+          gl.uniform1i(warpLocs.u_selMask, 2);
+          gl.uniform1i(warpLocs.u_hasSelMask, useSelTex ? 1 : 0);
+          if (useSelTex) {
+            gl.uniform4f(warpLocs.u_selMaskRect, selInfo.rect[0], selInfo.rect[1], selInfo.rect[2], selInfo.rect[3]);
+          } else {
+            gl.uniform4f(warpLocs.u_selMaskRect, 0, 0, 1, 1);
+          }
+          gl.uniform1i(warpLocs.u_srcOrig, 0);
+          gl.uniform2f(warpLocs.u_dispOrigin, workX, workY);
+          gl.uniform1f(warpLocs.u_dispWorldSize, WORK_WORLD);
+          gl.uniform4f(warpLocs.u_dispClamp, dispClampX0, dispClampY0, dispClampX1, dispClampY1);
+
+          for (let i = 0; i < dstTargets.length; i++) {
+            const dt = dstTargets[i];
+            const { dcx, dcy, dChunk, dlx, dly, dcw, dch, texW, texH, sx, sy, ex, ey, sw, sh } = dt;
+
+            const id = `${dcx},${dcy}`;
+            let tRec = this.touchedDestChunks.get(id);
+            if (!tRec) {
+              tRec = {
+                cx: dcx,
+                cy: dcy,
+                chunk: dChunk,
+                minX: sx,
+                minY: sy,
+                maxX: ex,
+                maxY: ey,
+                wasEmpty: !!(dChunk.isEmpty && dChunk.isEmpty[layer])
+              };
+              this.touchedDestChunks.set(id, tRec);
+            } else {
+              if (sx < tRec.minX) tRec.minX = sx;
+              if (sy < tRec.minY) tRec.minY = sy;
+              if (ex > tRec.maxX) tRec.maxX = ex;
+              if (ey > tRec.maxY) tRec.maxY = ey;
+            }
+            if (dChunk.isEmpty) dChunk.isEmpty[layer] = false;
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.chunkBlitFbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dChunk.gpuTextures[layer], 0);
+            gl.viewport(0, 0, texW, texH);
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(sx, sy, sw, sh);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+
+            gl.uniform4f(warpLocs.u_dstWorldRect, dlx, dly, dcw, dch);
+            gl.activeTexture(gl.TEXTURE0);
+
+            for (let s = 0; s < srcEntries.length; s++) {
+              const se = srcEntries[s];
+              gl.bindTexture(gl.TEXTURE_2D, se.origItem.tex);
+              gl.uniform4f(
+                warpLocs.u_srcWorldBounds,
+                se.lx,
+                se.ly,
+                se.lx + se.w,
+                se.ly + se.h
+              );
+              gl.drawArrays(gl.TRIANGLES, 0, 6);
+            }
+          }
         }
-        if (dChunk.isEmpty) dChunk.isEmpty[layer] = false;
+      } else {
+        const subStep = 1024;
+        for (let i = 0; i < dstTargets.length; i++) {
+          const dt = dstTargets[i];
+          const { dcx, dcy, dChunk, dlx, dly, dcw, dch, texW, texH, ox, oy, ox2, oy2, scaleX, scaleY } = dt;
+          for (let subY = oy; subY < oy2; subY += subStep) {
+            const subY2 = Math.min(oy2, subY + subStep);
+            const subSy = Math.max(0, Math.floor((subY - dly) * scaleY));
+            const subEy = Math.min(texH, Math.ceil((subY2 - dly) * scaleY));
+            const subSh = subEy - subSy;
+            if (subSh <= 0) continue;
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.chunkBlitFbo);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dChunk.gpuTextures[layer], 0);
-        gl.viewport(0, 0, texW, texH);
-        gl.enable(gl.SCISSOR_TEST);
-        gl.scissor(sx, sy, sw, sh);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
+            for (let subX = ox; subX < ox2; subX += subStep) {
+              const subX2 = Math.min(ox2, subX + subStep);
+              const subSx = Math.max(0, Math.floor((subX - dlx) * scaleX));
+              const subEx = Math.min(texW, Math.ceil((subX2 - dlx) * scaleX));
+              const subSw = subEx - subSx;
+              if (subSw <= 0) continue;
 
-        gl.uniform4f(warpLocs.u_dstWorldRect, dlx, dly, dcw, dch);
-        gl.activeTexture(gl.TEXTURE0);
+              const selInfo = this.gpuRenderer.prepareWorkSelectionMask(
+                engine, subX, subY, Math.max(1, subX2 - subX), Math.max(1, subY2 - subY), 1024
+              );
+              if (selInfo && selInfo.mode === 'allOutside') continue;
+              const useSelTex = !!(selInfo && selInfo.mode === 'tex' && selInfo.tex);
 
-        for (let s = 0; s < srcEntries.length; s++) {
-          const se = srcEntries[s];
-          gl.bindTexture(gl.TEXTURE_2D, se.origItem.tex);
-          gl.uniform4f(
-            warpLocs.u_srcWorldBounds,
-            se.lx,
-            se.ly,
-            se.lx + se.w,
-            se.ly + se.h
-          );
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
+              const id = `${dcx},${dcy}`;
+              let tRec = this.touchedDestChunks.get(id);
+              if (!tRec) {
+                tRec = {
+                  cx: dcx,
+                  cy: dcy,
+                  chunk: dChunk,
+                  minX: subSx,
+                  minY: subSy,
+                  maxX: subEx,
+                  maxY: subEy,
+                  wasEmpty: !!(dChunk.isEmpty && dChunk.isEmpty[layer])
+                };
+                this.touchedDestChunks.set(id, tRec);
+              } else {
+                if (subSx < tRec.minX) tRec.minX = subSx;
+                if (subSy < tRec.minY) tRec.minY = subSy;
+                if (subEx > tRec.maxX) tRec.maxX = subEx;
+                if (subEy > tRec.maxY) tRec.maxY = subEy;
+              }
+              if (dChunk.isEmpty) dChunk.isEmpty[layer] = false;
+
+              gl.disable(gl.BLEND);
+              gl.bindVertexArray(this.gpuRenderer.vao);
+              gl.useProgram(warpProg);
+              gl.activeTexture(gl.TEXTURE1);
+              gl.bindTexture(gl.TEXTURE_2D, this.workDispB.tex);
+              gl.uniform1i(warpLocs.u_workDisp, 1);
+              gl.activeTexture(gl.TEXTURE2);
+              gl.bindTexture(gl.TEXTURE_2D, useSelTex ? selInfo.tex : this.workDispB.tex);
+              gl.uniform1i(warpLocs.u_selMask, 2);
+              gl.uniform1i(warpLocs.u_hasSelMask, useSelTex ? 1 : 0);
+              if (useSelTex) {
+                gl.uniform4f(warpLocs.u_selMaskRect, selInfo.rect[0], selInfo.rect[1], selInfo.rect[2], selInfo.rect[3]);
+              } else {
+                gl.uniform4f(warpLocs.u_selMaskRect, 0, 0, 1, 1);
+              }
+              gl.uniform1i(warpLocs.u_srcOrig, 0);
+              gl.uniform2f(warpLocs.u_dispOrigin, workX, workY);
+              gl.uniform1f(warpLocs.u_dispWorldSize, WORK_WORLD);
+              gl.uniform4f(warpLocs.u_dispClamp, dispClampX0, dispClampY0, dispClampX1, dispClampY1);
+
+              gl.bindFramebuffer(gl.FRAMEBUFFER, this.chunkBlitFbo);
+              gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dChunk.gpuTextures[layer], 0);
+              gl.viewport(0, 0, texW, texH);
+              gl.enable(gl.SCISSOR_TEST);
+              gl.scissor(subSx, subSy, subSw, subSh);
+              gl.clearColor(0, 0, 0, 0);
+              gl.clear(gl.COLOR_BUFFER_BIT);
+
+              gl.uniform4f(warpLocs.u_dstWorldRect, dlx, dly, dcw, dch);
+              gl.activeTexture(gl.TEXTURE0);
+
+              for (let s = 0; s < srcEntries.length; s++) {
+                const se = srcEntries[s];
+                gl.bindTexture(gl.TEXTURE_2D, se.origItem.tex);
+                gl.uniform4f(
+                  warpLocs.u_srcWorldBounds,
+                  se.lx,
+                  se.ly,
+                  se.lx + se.w,
+                  se.ly + se.h
+                );
+                gl.drawArrays(gl.TRIANGLES, 0, 6);
+              }
+            }
+          }
         }
       }
     }

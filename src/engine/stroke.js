@@ -42,7 +42,8 @@ import {
   hasActivePaintMask,
   getActivePaintMaskBounds,
   doesBoxIntersectSelection,
-  applySelectionMaskToCtx
+  applySelectionMaskToCtx,
+  hasSelectionPerspective
 } from '../tools/selection.js';
 import {
   backupChunkRect,
@@ -975,8 +976,20 @@ export function _moveStroke(e) {
               const dy = e.clientY - this.lastMousePos.y;
               sel.opacity = Math.max(0, Math.min(1, (sel.opacity !== undefined ? sel.opacity : 1) - dy * 0.01));
           } else {
-              sel.x = drag.startSelX + (wx - drag.startWx);
-              sel.y = drag.startSelY + (wy - drag.startWy);
+              const nextX = drag.startSelX + (wx - drag.startWx);
+              const nextY = drag.startSelY + (wy - drag.startWy);
+              const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
+              const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
+              const isPureMove = Math.abs(scX - 1) <= 1e-4 &&
+                  Math.abs(scY - 1) <= 1e-4 &&
+                  Math.abs(sel.rotation || 0) <= 1e-5 &&
+                  Math.abs(sel.skewX || 0) <= 1e-5 &&
+                  Math.abs(sel.skewY || 0) <= 1e-5 &&
+                  !(sel.pins && sel.pins.length > 0) &&
+                  !(sel.baseOps && sel.baseOps.length > 0) &&
+                  !hasSelectionPerspective(sel);
+              sel.x = isPureMove ? Math.round(nextX) : nextX;
+              sel.y = isPureMove ? Math.round(nextY) : nextY;
           }
       }
 

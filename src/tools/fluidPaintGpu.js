@@ -2023,7 +2023,7 @@ export class GpuFluidSolver {
           const dirtyRectPx = { x: pxMinX, y: pxMinY, w: pxW, h: pxH };
           this._ensureBackedUp(engine, chunk, cx, cy, undefined, dirtyRectPx, false);
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          const keepGpuClean = !!(chunk.gpuTextures && chunk.gpuTextures[layer] && !engine.activeSelectionPath);
+          const keepGpuClean = !!(chunk.gpuTextures && chunk.gpuTextures[layer] && !hasActivePaintMask(engine));
           engine._markDirty(id, layer, false, false, false, keepGpuClean, dirtyRectPx);
 
           if (queue && keepGpuClean) {
@@ -2169,7 +2169,8 @@ export class GpuFluidSolver {
         },
         writeBytes: (eng, u8, w, h, _job, q) => {
           const canvas = q.putReadBytesToScratch(u8, w, h);
-          if (eng.activeSelectionPath) {
+          const hasMask = hasActivePaintMask(eng);
+          if (hasMask) {
             const hasInside = applySelectionMaskToCtx(eng, canvas.getContext('2d'), worldMinX, worldMinY, 0, 0, w, h, 1, 'destination-in');
             if (!hasInside) return;
           }
@@ -2183,7 +2184,7 @@ export class GpuFluidSolver {
             if (alphaLock) {
               ctx.globalCompositeOperation = 'source-atop';
             } else {
-              if (eng.activeSelectionPath) {
+              if (hasMask) {
                 applySelectionMaskToCtx(eng, ctx, s.lx + s.pxMinX / scale, s.ly + s.pxMinY / scale, s.pxMinX, s.pxMinY, s.pxW, s.pxH, scale, 'destination-out');
               } else {
                 ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);

@@ -35,7 +35,6 @@ export function buildSpongeZoneLayout({
   rotAngle,
   strokeSeed = 0.0
 }) {
-  buf.fill(0);
   const cosA = Math.cos(rotAngle);
   const sinA = Math.sin(rotAngle);
   const span = 1.68;
@@ -80,7 +79,7 @@ export function buildSpongeZoneLayout({
       buf[r0 + 2] = sx;
       buf[r0 + 3] = sy;
 
-      const r1 = (MAX_TEX_ZONES + idx) * 4;
+      const r1 = (SPONGE_ZONES + idx) * 4;
       buf[r1] = tipW;
       buf[r1 + 1] = probeR;
       buf[r1 + 2] = rDist;
@@ -210,9 +209,10 @@ void main() {
 
     float cColW = np.a * nw;
     if (u_physicalMix == 1) {
-      MixboxLatent lat = mixboxToLatent(np.rgb);
-      wickWAccum += lat.w * cColW;
-      wickRAccum += lat.r * cColW;
+      vec4 latW = texelFetch(u_reservoirPrev, ivec2(nIdx, 2), 0);
+      vec3 latR = texelFetch(u_reservoirPrev, ivec2(nIdx, 3), 0).rgb;
+      wickWAccum += latW * cColW;
+      wickRAccum += latR * cColW;
     } else {
       wickRAccum += np.rgb * cColW;
     }
@@ -359,10 +359,17 @@ void main() {
     }
   }
 
-  if (row == 1) {
+  if (row == 0) {
+    outRes = vec4(clamp(resCol, 0.0, 1.0), clamp(resVol, 0.0, 1.0));
+  } else if (row == 1) {
     outRes = vec4(clamp(resH, 0.0, ${MAX_HEIGHT.toFixed(1)}), clamp(resWet, 0.0, 1.0), zoneWeight, 1.0);
   } else {
-    outRes = vec4(clamp(resCol, 0.0, 1.0), clamp(resVol, 0.0, 1.0));
+    if (resVol > 0.002) {
+      MixboxLatent outLat = mixboxToLatent(clamp(resCol, 0.0, 1.0));
+      outRes = (row == 2) ? outLat.w : vec4(outLat.r, 0.0);
+    } else {
+      outRes = vec4(0.0);
+    }
   }
 }
 `;
@@ -381,6 +388,8 @@ uniform sampler2D u_tip;
 uniform sampler2D u_clumpTex;
 uniform sampler2D u_reservoir;
 uniform sampler2DArray u_surfaceMap;
+uniform sampler2D u_workSurf;
+uniform int u_useBakedSurf;
 uniform sampler2D u_selMask;
 
 uniform vec2 u_simOrigin;
@@ -433,6 +442,13 @@ uniform int u_nSteps;
 
 ${GLSL_RYB_MIX}
 ${GLSL_SURFACE_BIOME_SAMPLER}
+
+vec4 querySurfaceMap(vec2 wp) {
+  if (u_useBakedSurf == 1) {
+    return texelFetch(u_workSurf, ivec2(gl_FragCoord.xy), 0);
+  }
+  return sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
+}
 
 float selMaskAlpha(vec2 wp) {
   if (u_hasSelMask == 0) return 1.0;
@@ -614,9 +630,10 @@ void main() {
     if (br.a > 0.004) {
       float colW = cw * br.a;
       if (u_physicalMix == 1) {
-        MixboxLatent lat = mixboxToLatent(br.rgb);
-        localBellyWAccum += lat.w * colW;
-        localBellyRAccum += lat.r * colW;
+        vec4 latW = texelFetch(u_reservoir, ivec2(bIdx[b], 2), 0);
+        vec3 latR = texelFetch(u_reservoir, ivec2(bIdx[b], 3), 0).rgb;
+        localBellyWAccum += latW * colW;
+        localBellyRAccum += latR * colW;
       } else {
         localBellyRAccum += br.rgb * colW;
       }
@@ -796,7 +813,7 @@ void main() {
   float surfExpose = 1.0 - smoothstep(sealFloor, sealTop, existH) * shieldBias;
 
   vec4 surf = (u_hasSurface == 1)
-    ? sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix)
+    ? querySurfaceMap(wp)
     : vec4(0.5, 0.5, 0.5, 0.0);
   float sHeight = surf.r;
   float sCavity = surf.a;

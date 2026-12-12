@@ -5,7 +5,8 @@ import { SelectionGpuRenderer } from '../tools/selectionGpu.js';
 import {
   getCachedSelectionBounds,
   getCachedSelectionMaskTile,
-  getActivePaintMaskBounds
+  getActivePaintMaskBounds,
+  getTextureMaskParams
 } from '../tools/selection.js';
 
 const QUAD_VS = `#version 300 es
@@ -448,10 +449,13 @@ export class GPURenderer {
     this._selTileTexMap = new Map();
     this._selCacheVer = -1;
     this._selCachePathRef = null;
+    this._selCacheTexVer = -1;
     this._workSelMask = null;
     this._workSelMaskSize = 0;
     this._selMaskProg = null;
     this._selMaskLocs = null;
+    this._texMaskProg = null;
+    this._texMaskLocs = null;
     this.ccLutTex = null;
     this.ccPreviewEnabled = false;
     this.ccPreviewPaused = false;
@@ -589,10 +593,13 @@ export class GPURenderer {
     this._selTileTexMap = new Map();
     this._selCacheVer = -1;
     this._selCachePathRef = null;
+    this._selCacheTexVer = -1;
     this._workSelMask = null;
     this._workSelMaskSize = 0;
     this._selMaskProg = null;
     this._selMaskLocs = null;
+    this._texMaskProg = null;
+    this._texMaskLocs = null;
     this.ccPreviewEnabled = false;
     this.ccPreviewPaused = false;
     this.ccPreviewLayer = -1;
@@ -1193,6 +1200,7 @@ export class GPURenderer {
     }
     this._selCacheVer = -1;
     this._selCachePathRef = null;
+    this._selCacheTexVer = -1;
   }
 
   _ensureWorkSelectionMaskPipeline(workSize = 1024) {
@@ -1307,6 +1315,85 @@ export class GPURenderer {
         u_maskTex: gl.getUniformLocation(this._stencilMaskProg, 'u_maskTex')
       };
     }
+    if (!this._texMaskProg) {
+      const texVsSrc = `#version 300 es
+      precision highp float;
+      layout(location = 0) in vec2 a_unitPos;
+      out vec2 v_uv;
+      void main() {
+        v_uv = a_unitPos;
+        gl_Position = vec4(a_unitPos * 2.0 - 1.0, 0.0, 1.0);
+      }`;
+      const texFsSrc = `#version 300 es
+      precision highp float;
+      in vec2 v_uv;
+      uniform vec4 u_dstRect;
+      uniform vec3 u_texParams; // [shapeIdx, density, gridSize]
+      out vec4 outColor;
+
+      float evalTexturePattern(vec2 wp, int shape, float dens, float gs) {
+        if (dens <= 0.001) return 0.0;
+        if (dens >= 0.999) return 1.0;
+        float ux = (wp.x + wp.y) * 0.70710678118;
+        float uy = (-wp.x + wp.y) * 0.70710678118;
+        vec2 cell = mod(vec2(ux, uy), gs);
+        float halfGs = gs * 0.5;
+        vec2 center = vec2(halfGs);
+
+        if (shape == 0) {
+          if (dens <= 0.5) {
+            float r = gs * sqrt(max(0.0, dens) / 3.14159265);
+            return clamp(0.5 + r - length(cell - center), 0.0, 1.0);
+          } else {
+            float r = gs * sqrt(max(0.0, 1.0 - dens) / 3.14159265);
+            return clamp(0.5 + length(cell - center) - r, 0.0, 1.0);
+          }
+        } else if (shape == 1) {
+          if (dens <= 0.5) {
+            float hs = gs * sqrt(max(0.0, dens)) * 0.5;
+            vec2 d = abs(cell - center) - vec2(hs);
+            return clamp(0.5 - max(d.x, d.y), 0.0, 1.0);
+          } else {
+            float hs = gs * sqrt(max(0.0, 1.0 - dens)) * 0.5;
+            vec2 d = abs(cell - center) - vec2(hs);
+            return clamp(0.5 + max(d.x, d.y), 0.0, 1.0);
+          }
+        } else if (shape == 2) {
+          float ht = gs * dens * 0.5;
+          return clamp(0.5 + ht - abs(cell.y - halfGs), 0.0, 1.0);
+        } else {
+          float factor = 0.57735;
+          bool inv = dens > 0.5;
+          float dEff = inv ? (1.0 - dens) : dens;
+          float h = gs * sqrt(max(0.0, dEff) / factor);
+          float b = h * 1.1547;
+          float halfB = max(0.001, b * 0.5);
+          float yTop = inv ? (halfGs + h * 0.333333) : (halfGs - h * 0.666667);
+          float yBot = inv ? (halfGs - h * 0.666667) : (halfGs + h * 0.333333);
+          float ySpan = max(0.001, abs(yBot - yTop));
+          float ty = inv ? ((yTop - cell.y) / ySpan) : ((cell.y - yTop) / ySpan);
+          float halfWidthAtY = ty * halfB;
+          float distSide = abs(cell.x - halfGs) - halfWidthAtY;
+          float distBot = inv ? (yBot - cell.y) : (cell.y - yBot);
+          float distTop = inv ? (cell.y - yTop) : (yTop - cell.y);
+          float sd = max(max(distSide * 0.866025, distBot), distTop);
+          float cov = clamp(0.5 - sd, 0.0, 1.0);
+          return inv ? (1.0 - cov) : cov;
+        }
+      }
+
+      void main() {
+        vec2 worldPos = u_dstRect.xy + v_uv * u_dstRect.zw;
+        float a = evalTexturePattern(worldPos, int(u_texParams.x + 0.5), u_texParams.y, max(2.0, u_texParams.z));
+        outColor = vec4(1.0, 1.0, 1.0, a);
+      }`;
+      this._texMaskProg = this._createProgram(texVsSrc, texFsSrc);
+      if (!this._texMaskProg) return false;
+      this._texMaskLocs = {
+        u_dstRect: gl.getUniformLocation(this._texMaskProg, 'u_dstRect'),
+        u_texParams: gl.getUniformLocation(this._texMaskProg, 'u_texParams')
+      };
+    }
     return true;
   }
 
@@ -1314,8 +1401,14 @@ export class GPURenderer {
     const hasPath = !!(engine && engine.activeSelectionPath);
     const stMgr = engine?.stencilManager;
     const hasStencil = !!(stMgr && stMgr.isMaskActive && stMgr.isMaskActive());
-    if (!hasPath && !hasStencil) {
+    const hasTexMask = !!(engine && engine.textureModeEnabled);
+    if (!hasPath && !hasStencil && !hasTexMask) {
       return { mode: 'none', tex: null, rect: null };
+    }
+
+    const texP = hasTexMask ? getTextureMaskParams(engine) : null;
+    if (hasTexMask && texP.density <= 0.001) {
+      return { mode: 'allOutside', tex: null, rect: null };
     }
 
     const bounds = getActivePaintMaskBounds(engine);
@@ -1326,11 +1419,13 @@ export class GPURenderer {
     const ver = engine._selectionVersion || 0;
     const pathRef = engine.activeSelectionPath;
     const stVer = hasStencil ? stMgr.getStateVersion() : 'off';
-    if (ver !== this._selCacheVer || pathRef !== this._selCachePathRef || stVer !== this._selCacheStencilVer) {
+    const texVer = hasTexMask ? (engine._textureMaskVersion || 0) : -1;
+    if (ver !== this._selCacheVer || pathRef !== this._selCachePathRef || stVer !== this._selCacheStencilVer || texVer !== this._selCacheTexVer) {
       this.clearSelectionMaskCache();
       this._selCacheVer = ver;
       this._selCachePathRef = pathRef;
       this._selCacheStencilVer = stVer;
+      this._selCacheTexVer = texVer;
     }
 
     let anyInside = true;
@@ -1359,9 +1454,11 @@ export class GPURenderer {
       if (!anyInside) {
         return { mode: 'allOutside', tex: null, rect: null };
       }
-      if (allInside && !hasStencil) {
+      if (allInside && !hasStencil && (!hasTexMask || texP.density >= 0.999)) {
         return { mode: 'allInside', tex: null, rect: null };
       }
+    } else if (!hasStencil && hasTexMask && texP.density >= 0.999) {
+      return { mode: 'allInside', tex: null, rect: null };
     }
 
     const gl = this.gl;
@@ -1399,6 +1496,7 @@ export class GPURenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     gl.bindVertexArray(this.vao);
+    let wroteMask = false;
 
     if (hasPath && !allInside) {
       gl.useProgram(this._selMaskProg);
@@ -1421,6 +1519,7 @@ export class GPURenderer {
           gl.drawArrays(gl.TRIANGLES, 0, 6);
         }
       }
+      wroteMask = true;
     }
 
     if (hasStencil) {
@@ -1434,7 +1533,7 @@ export class GPURenderer {
         const cosNeg = Math.cos(-(st.rotation || 0));
         const sinNeg = Math.sin(-(st.rotation || 0));
 
-        if (hasPath && !allInside) {
+        if (wroteMask) {
           gl.enable(gl.BLEND);
           gl.blendEquation(gl.FUNC_ADD);
           gl.blendFuncSeparate(gl.ZERO, gl.SRC_ALPHA, gl.ZERO, gl.SRC_ALPHA);
@@ -1457,7 +1556,22 @@ export class GPURenderer {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, maskTex);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
+        wroteMask = true;
       }
+    }
+
+    if (hasTexMask && texP.density < 0.999) {
+      if (wroteMask) {
+        gl.enable(gl.BLEND);
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFuncSeparate(gl.ZERO, gl.SRC_ALPHA, gl.ZERO, gl.SRC_ALPHA);
+      } else {
+        gl.disable(gl.BLEND);
+      }
+      gl.useProgram(this._texMaskProg);
+      gl.uniform4f(this._texMaskLocs.u_dstRect, workX, workY, workSize, workSize);
+      gl.uniform3f(this._texMaskLocs.u_texParams, texP.shapeIdx, texP.density, texP.gridSize);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
 
     gl.disable(gl.SCISSOR_TEST);
@@ -1675,6 +1789,11 @@ export class GPURenderer {
       this.gl.deleteProgram(this._stencilMaskProg);
       this._stencilMaskProg = null;
       this._stencilMaskLocs = null;
+    }
+    if (this._texMaskProg) {
+      this.gl.deleteProgram(this._texMaskProg);
+      this._texMaskProg = null;
+      this._texMaskLocs = null;
     }
     if (this.selectionGpu) {
       this.selectionGpu.dispose();

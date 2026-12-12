@@ -79,7 +79,6 @@ uniform vec4 u_inst2;
 out vec2 v_uv;
 out vec2 v_worldPos;
 out float v_gain;
-out float v_halfSize;
 out vec4 v_color;
 
 void main() {
@@ -89,7 +88,6 @@ void main() {
 
   v_uv = a_unitPos;
   v_gain = inst1.z;
-  v_halfSize = inst1.w;
   v_color = inst2;
 
   vec2 local = (a_unitPos * 2.0 - 1.0) * inst0.zw;
@@ -110,74 +108,19 @@ precision highp float;
 in vec2 v_uv;
 in vec2 v_worldPos;
 in float v_gain;
-in float v_halfSize;
 in vec4 v_color;
 
 uniform sampler2D u_tip;
 uniform sampler2D u_shadowTex;
 uniform sampler2D u_highlightTex;
-uniform int u_mode;        // 0 = rect chisel, 1 = tip texture, 2 = world texture pattern circle, 3 = relief shadow/highlight
+uniform int u_mode;        // 0 = rect chisel, 1 = tip texture, 3 = relief shadow/highlight
 uniform int u_hasSelMask;
 uniform sampler2D u_selMask;
 uniform vec4 u_selMaskRect;
-uniform vec3 u_texParams;  // [shapeIdx (0=dot,1=square,2=line,3=triangle), density, gridSize]
 uniform float u_reliefWeight;
 uniform int u_reliefIsHighlight;
 
 out vec4 outColor;
-
-float evalTexturePattern(vec2 wp, int shape, float dens, float gs) {
-  float ux = (wp.x + wp.y) * 0.70710678118;
-  float uy = (-wp.x + wp.y) * 0.70710678118;
-  vec2 cell = mod(vec2(ux, uy), gs);
-  float halfGs = gs * 0.5;
-  vec2 center = vec2(halfGs);
-
-  if (shape == 0) {
-    // dot
-    if (dens <= 0.5) {
-      float r = gs * sqrt(max(0.0, dens) / 3.14159265);
-      return clamp(0.5 + r - length(cell - center), 0.0, 1.0);
-    } else {
-      float r = gs * sqrt(max(0.0, 1.0 - dens) / 3.14159265);
-      return clamp(0.5 + length(cell - center) - r, 0.0, 1.0);
-    }
-  } else if (shape == 1) {
-    // square
-    if (dens <= 0.5) {
-      float hs = gs * sqrt(max(0.0, dens)) * 0.5;
-      vec2 d = abs(cell - center) - vec2(hs);
-      return clamp(0.5 - max(d.x, d.y), 0.0, 1.0);
-    } else {
-      float hs = gs * sqrt(max(0.0, 1.0 - dens)) * 0.5;
-      vec2 d = abs(cell - center) - vec2(hs);
-      return clamp(0.5 + max(d.x, d.y), 0.0, 1.0);
-    }
-  } else if (shape == 2) {
-    // line
-    float ht = gs * dens * 0.5;
-    return clamp(0.5 + ht - abs(cell.y - halfGs), 0.0, 1.0);
-  } else {
-    // triangle (inverted fill when dens > 0.5 matching engine._getTexturePattern)
-    float factor = 0.57735;
-    bool inv = dens > 0.5;
-    float dEff = inv ? (1.0 - dens) : dens;
-    float h = gs * sqrt(max(0.0, dEff) / factor);
-    float b = h * 1.1547;
-    float halfB = max(0.001, b * 0.5);
-    float yTop = inv ? (halfGs + h * 0.333333) : (halfGs - h * 0.666667);
-    float yBot = inv ? (halfGs - h * 0.666667) : (halfGs + h * 0.333333);
-    float ySpan = max(0.001, abs(yBot - yTop));
-    float ty = inv ? ((yTop - cell.y) / ySpan) : ((cell.y - yTop) / ySpan);
-    float halfWidthAtY = ty * halfB;
-    float distSide = abs(cell.x - halfGs) - halfWidthAtY;
-    float distBot = inv ? (yBot - cell.y) : (cell.y - yBot);
-    float distTop = inv ? (cell.y - yTop) : (yTop - cell.y);
-    float sd = max(max(distSide * 0.866025, distBot), distTop);
-    float cov = clamp(0.5 - sd, 0.0, 1.0);
-    return inv ? (1.0 - cov) : cov;
-  }
-}
 
 void main() {
   float selA = 1.0;
@@ -202,18 +145,7 @@ void main() {
     return;
   }
 
-  float maskA = 1.0;
-  if (u_mode == 1) {
-    maskA = texture(u_tip, v_uv).a;
-  } else if (u_mode == 2) {
-    float rPx = length((v_uv * 2.0 - 1.0) * v_halfSize);
-    float edge = 0.5 + (v_halfSize - rPx);
-    if (edge <= 0.0) discard;
-    float circA = min(1.0, edge);
-    float patA = evalTexturePattern(v_worldPos, int(u_texParams.x + 0.5), u_texParams.y, max(2.0, u_texParams.z));
-    maskA = circA * patA;
-  }
-
+  float maskA = (u_mode == 1) ? texture(u_tip, v_uv).a : 1.0;
   float a = clamp(maskA * v_gain * selA, 0.0, 1.0);
   if (a <= 0.001) discard;
   outColor = vec4(v_color.rgb * a, a);
@@ -396,7 +328,7 @@ export class GpuMainBrushSolver {
           'u_dstRect', 'u_useUniformInst', 'u_inst0', 'u_inst1', 'u_inst2',
           'u_tip', 'u_shadowTex', 'u_highlightTex', 'u_mode',
           'u_hasSelMask', 'u_selMask', 'u_selMaskRect',
-          'u_texParams', 'u_reliefWeight', 'u_reliefIsHighlight'
+          'u_reliefWeight', 'u_reliefIsHighlight'
         ]
       },
       {
@@ -691,7 +623,6 @@ export class GpuMainBrushSolver {
       gl.uniform1i(this.stampLocs.u_highlightTex, 3);
       gl.uniform1i(this.stampLocs.u_hasSelMask, 0);
       gl.uniform4f(this.stampLocs.u_selMaskRect, 0, 0, 1, 1);
-      gl.uniform3f(this.stampLocs.u_texParams, 0, 0.5, 8);
       gl.uniform1f(this.stampLocs.u_reliefWeight, 1.0);
       gl.uniform1i(this.stampLocs.u_reliefIsHighlight, 0);
       gl.activeTexture(gl.TEXTURE0);
@@ -1197,7 +1128,7 @@ export class GpuMainBrushSolver {
     this._restoreDefaultGlState();
   }
 
-  _runBatch(engine, stamps, minX, minY, maxX, maxY, flow, brushOpacity, mode, texUniforms, reliefOpts) {
+  _runBatch(engine, stamps, minX, minY, maxX, maxY, flow, brushOpacity, mode, reliefOpts) {
     const workX = Math.floor(minX) - 2;
     const workY = Math.floor(minY) - 2;
     const boxW = Math.min(WORK_SIZE, Math.max(4, Math.ceil(maxX) + 2 - workX));
@@ -1220,7 +1151,7 @@ export class GpuMainBrushSolver {
       const g = Math.max(0.0, Math.min(1.0, (stamps[i].opacity !== undefined ? stamps[i].opacity : 1.0) * flow));
       if (g < minGain) minGain = g;
     }
-    const useNonStackingMask = (mode !== 2 && !hasRelief && minGain < 0.995);
+    const useNonStackingMask = (!hasRelief && minGain < 0.995);
 
     const data = this.instanceData;
     const aspectY = (mode === 0) ? 0.25 : 0.5;
@@ -1230,7 +1161,7 @@ export class GpuMainBrushSolver {
       const curSize = Math.max(1.0, s.size);
       const halfW = curSize * 0.5;
       const halfH = curSize * aspectY;
-      const angle = (mode === 2) ? 0.0 : (s.angle || 0.0);
+      const angle = s.angle || 0.0;
       const stampGain = useNonStackingMask
         ? 1.0
         : Math.max(0.0, Math.min(1.0, (s.opacity !== undefined ? s.opacity : 1.0) * flow));
@@ -1269,7 +1200,6 @@ export class GpuMainBrushSolver {
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
       gl.uniform1i(this.stampLocs.u_tip, 0);
       gl.uniform1i(this.stampLocs.u_mode, mode);
-      gl.uniform3f(this.stampLocs.u_texParams, texUniforms[0], texUniforms[1], texUniforms[2]);
       gl.uniform1f(this.stampLocs.u_reliefWeight, 1.0);
       gl.uniform1i(this.stampLocs.u_reliefIsHighlight, 0);
 
@@ -1460,8 +1390,7 @@ export class GpuMainBrushSolver {
     if (selBounds && selBounds.empty) return;
 
     this.lastBrushOpacity = Math.max(0.0, Math.min(1.0, brushOpacity));
-    const texMode = !!engine.textureModeEnabled;
-    const hasTip = !texMode && !!(tipCanvas && (tipCanvas.width || tipCanvas.naturalWidth || 0) > 0);
+    const hasTip = !!(tipCanvas && (tipCanvas.width || tipCanvas.naturalWidth || 0) > 0);
     if (hasTip) {
       this.uploadTipCanvas(tipCanvas, tipKey);
     }
@@ -1471,16 +1400,7 @@ export class GpuMainBrushSolver {
       useRelief = this.uploadReliefCanvases(reliefOpts.shadowCanvas, reliefOpts.highlightCanvas, reliefOpts.key);
     }
 
-    const mode = texMode ? 2 : (hasTip ? 1 : 0);
-    let shapeIdx = 0;
-    if (engine.texturePattern === 'square') shapeIdx = 1;
-    else if (engine.texturePattern === 'line') shapeIdx = 2;
-    else if (engine.texturePattern === 'triangle') shapeIdx = 3;
-    const texUniforms = [
-      shapeIdx,
-      engine.textureDensity !== undefined ? engine.textureDensity : 0.5,
-      engine.textureGridSize !== undefined ? engine.textureGridSize : 8
-    ];
+    const mode = hasTip ? 1 : 0;
 
     const reliefCfg = useRelief
       ? {
@@ -1537,7 +1457,7 @@ export class GpuMainBrushSolver {
     const totalH = Math.ceil(maxY) - Math.floor(minY) + 6;
 
     if (totalW <= WORK_SIZE && totalH <= WORK_SIZE) {
-      this._runBatch(engine, activeStamps, minX, minY, maxX, maxY, flow, this.lastBrushOpacity, mode, texUniforms, reliefCfg);
+      this._runBatch(engine, activeStamps, minX, minY, maxX, maxY, flow, this.lastBrushOpacity, mode, reliefCfg);
     } else {
       const xStart = Math.floor(minX);
       const yStart = Math.floor(minY);
@@ -1560,7 +1480,7 @@ export class GpuMainBrushSolver {
             }
           }
           if (sub.length > 0) {
-            this._runBatch(engine, sub, wx, wy, wx2, wy2, flow, this.lastBrushOpacity, mode, texUniforms, reliefCfg);
+            this._runBatch(engine, sub, wx, wy, wx2, wy2, flow, this.lastBrushOpacity, mode, reliefCfg);
           }
         }
       }
@@ -1997,7 +1917,7 @@ function buildReliefOpts(engine, _dist) {
   const b = engine.brush || {};
   const oil = b.oiliness || 0;
   const height = b.paintHeight || 0;
-  if (!b.tip || engine.textureModeEnabled || (oil <= 0.005 && height <= 0.005)) {
+  if (!b.tip || (oil <= 0.005 && height <= 0.005)) {
     return null;
   }
   const cacheSize = engine._getCacheSize(Math.max(1, Math.round(b.size || 20)));

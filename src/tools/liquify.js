@@ -1,6 +1,9 @@
 import { wasmCore } from '../wasm/wasmBridge.js';
 import { backupChunkRect, readBackupImageData } from '../engine/backupPool.js';
 import { GpuLiquifySolver } from './liquifyGpu.js';
+import { hasActivePaintMask, doesBoxIntersectSelection, fillSelectionMaskForRect } from './selection.js';
+
+let _cpuLiquifyMaskScratch = null;
 
 function getGpuLiquifySolver(engine, opts = {}) {
     const gr = engine && engine.gpuRenderer;
@@ -476,11 +479,43 @@ export function paintLiquifyStroke(engine, from, to, dynamicSize, pressure) {
             }
             const boxImageData = chunk._cachedBoxImageData;
 
+            const hasMask = hasActivePaintMask(engine);
+            if (hasMask && !doesBoxIntersectSelection(engine, iMinWorldX, iMinWorldY, iMaxWorldX + 1, iMaxWorldY + 1, 1)) {
+                continue;
+            }
+
             // Pure Rust bilinear warping of this sub-box directly from original stamped image
             const ok = wasmCore.liquifySessionWarpBox(sMinX, sMaxX, sMinY, sMaxY, boxImageData.data);
             if (ok) {
                 const localDstX = Math.round(iMinWorldX - clx);
                 const localDstY = Math.round(iMinWorldY - cly);
+                if (hasMask) {
+                    const needed = boxW * boxH;
+                    if (!_cpuLiquifyMaskScratch || _cpuLiquifyMaskScratch.length < needed) {
+                        _cpuLiquifyMaskScratch = new Float32Array(needed);
+                    }
+                    const anyInside = fillSelectionMaskForRect(engine, clx + localDstX, cly + localDstY, boxW, boxH, _cpuLiquifyMaskScratch);
+                    if (!anyInside) continue;
+                    const curImg = chunkCtx.getImageData(localDstX, localDstY, boxW, boxH);
+                    const dst = boxImageData.data;
+                    const cur = curImg.data;
+                    for (let p = 0; p < needed; p++) {
+                        const m = _cpuLiquifyMaskScratch[p];
+                        if (m >= 0.996) continue;
+                        const p4 = p * 4;
+                        if (m <= 0.004) {
+                            dst[p4] = cur[p4];
+                            dst[p4 + 1] = cur[p4 + 1];
+                            dst[p4 + 2] = cur[p4 + 2];
+                            dst[p4 + 3] = cur[p4 + 3];
+                        } else {
+                            dst[p4] = (cur[p4] + (dst[p4] - cur[p4]) * m + 0.5) | 0;
+                            dst[p4 + 1] = (cur[p4 + 1] + (dst[p4 + 1] - cur[p4 + 1]) * m + 0.5) | 0;
+                            dst[p4 + 2] = (cur[p4 + 2] + (dst[p4 + 2] - cur[p4 + 2]) * m + 0.5) | 0;
+                            dst[p4 + 3] = (cur[p4 + 3] + (dst[p4 + 3] - cur[p4 + 3]) * m + 0.5) | 0;
+                        }
+                    }
+                }
                 chunkCtx.putImageData(boxImageData, localDstX, localDstY);
 
                 if (engine.gpuRenderer && engine.gpuRenderer.supported) {

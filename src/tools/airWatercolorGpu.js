@@ -292,14 +292,17 @@ void main() {
       vec2 layerSlope = vec2(hR - hL, hB - hT) * 2.2;
       float ridgeH = clamp(wcPigHeight(pig), 0.0, 1.0);
       float layerCav = (1.0 - ridgeH) * pig.a * 0.45;
+      float maxNbA = max(pig.a, max(max(pL.a, pR.a), max(pT.a, pB.a)));
+      float slopeCov = smoothstep(0.02, 0.35, maxNbA);
+      float centerCov = smoothstep(0.02, 0.35, pig.a);
       if (u_heightSource == 2 && u_hasSurface == 1) {
-        surfSlope = surfSlope * 0.65 + layerSlope * 0.85;
-        tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.42), 0.0, 1.0);
-        surfCavity = clamp(max(surfCavity, layerCav), 0.0, 1.0);
+        surfSlope = mix(surfSlope, layerSlope, slopeCov);
+        tooth = mix(tooth, ridgeH, centerCov);
+        surfCavity = mix(surfCavity, layerCav, centerCov);
       } else {
         surfSlope = layerSlope;
-        tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.45), 0.0, 1.0);
-        surfCavity = clamp(max(surfCavity, layerCav), 0.0, 1.0);
+        tooth = mix(samplePaperTooth(worldPos), ridgeH, centerCov);
+        surfCavity = layerCav;
       }
     }
   }
@@ -887,14 +890,17 @@ void main() {
       vec2 layerSlope = vec2(hR - hL, hB - hT) * 2.2;
       float ridgeH = clamp(wcPigHeight(pigC), 0.0, 1.0);
       float layerCav = (1.0 - ridgeH) * pigC.a * 0.45;
+      float maxNbA = max(pigC.a, max(max(pL_s.a, pR_s.a), max(pT_s.a, pB_s.a)));
+      float slopeCov = smoothstep(0.02, 0.35, maxNbA);
+      float centerCov = smoothstep(0.02, 0.35, pigC.a);
       if (u_heightSource == 2 && u_hasSurface == 1) {
-        surfSlope = surfSlope * 0.65 + layerSlope * 0.85;
-        tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.42), 0.0, 1.0);
-        surfCavity = clamp(max(surfCavity, layerCav), 0.0, 1.0);
+        surfSlope = mix(surfSlope, layerSlope, slopeCov);
+        tooth = mix(tooth, ridgeH, centerCov);
+        surfCavity = mix(surfCavity, layerCav, centerCov);
       } else {
         surfSlope = layerSlope;
-        tooth = clamp(mix(tooth, 0.5 + (ridgeH - 0.5) * 0.6, 0.45), 0.0, 1.0);
-        surfCavity = clamp(max(surfCavity, layerCav), 0.0, 1.0);
+        tooth = mix(samplePaperTooth(worldPos), ridgeH, centerCov);
+        surfCavity = layerCav;
       }
     }
     if (dot(surfSlope, surfSlope) > 1e-6) {

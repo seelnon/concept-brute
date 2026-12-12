@@ -2994,13 +2994,69 @@ export class Engine {
       };
   }
 
+  _copyFloatingSelectionToClipboard(sel) {
+      if (!sel || !(sel.canvas || sel.originalCanvas)) return null;
+      const scX = sel.scaleX !== undefined ? sel.scaleX : (sel.scale || 1);
+      const scY = sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1);
+      const hasScale = Math.abs(scX - 1) > 1e-4 || Math.abs(scY - 1) > 1e-4;
+      const hasRot = Math.abs(sel.rotation || 0) > 1e-4;
+      const hasMirror = !!(sel.mirrorX || sel.mirrorY);
+      const hasWarp = !!(sel.pins && sel.pins.length > 0);
+      const hasSkew = Math.abs(sel.skewX || 0) > 1e-4 || Math.abs(sel.skewY || 0) > 1e-4;
+      const hasPersp = hasSelectionPerspective(sel);
+      const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
+      const needsBake = hasScale || hasRot || hasMirror || hasWarp || hasSkew || hasPersp || hasBaseOps;
+      const selGpu = this.gpuRenderer && this.gpuRenderer.selectionGpu;
+
+      let clip = null;
+      if (needsBake && selGpu) {
+          const baked = selGpu.bakeSelectionWorldCanvas(this, sel);
+          if (baked && baked.canvas) {
+              clip = baked.canvas;
+          }
+      }
+      if (!clip) {
+          const srcC = sel.canvas || sel.originalCanvas;
+          clip = document.createElement('canvas');
+          clip.width = srcC.width;
+          clip.height = srcC.height;
+          const clipCtx = clip.getContext('2d');
+          clipCtx.imageSmoothingEnabled = false;
+          if (sel.opacity !== undefined && sel.opacity < 1) {
+              clipCtx.globalAlpha = sel.opacity;
+          }
+          clipCtx.drawImage(srcC, 0, 0);
+      }
+
+      if (sel.sumiPoreData) {
+          const sumiSolver = this.gpuRenderer && this.gpuRenderer.sumiSolver;
+          if (needsBake && sumiSolver && typeof sumiSolver.bakeSelectionPores === 'function') {
+              clip._sumiPoreData = sumiSolver.bakeSelectionPores(this, sel);
+          } else {
+              clip._sumiPoreData = { ...sel.sumiPoreData };
+          }
+      }
+      return clip;
+  }
+
   copy() {
+      if (this.floatingSelection) {
+          const clip = this._copyFloatingSelectionToClipboard(this.floatingSelection);
+          if (clip) {
+              this.clipboard = clip;
+              this._status('COPIED');
+              return true;
+          }
+      }
+
       const data = this._getSelectionData(false);
       if (data) {
           const clip = document.createElement('canvas');
           clip.width = data.width;
           clip.height = data.height;
-          clip.getContext('2d').drawImage(data.canvas, 0, 0);
+          const clipCtx = clip.getContext('2d');
+          clipCtx.imageSmoothingEnabled = false;
+          clipCtx.drawImage(data.canvas, 0, 0);
           if (data.sumiPoreData) {
               clip._sumiPoreData = { ...data.sumiPoreData };
           }
@@ -3013,36 +3069,8 @@ export class Engine {
 
   cut() {
       if (this.floatingSelection) {
-          const sel = this.floatingSelection;
-          const hasWarp = !!(sel.pins && sel.pins.length > 0);
-          const hasSkew = Math.abs(sel.skewX || 0) > 1e-4 || Math.abs(sel.skewY || 0) > 1e-4;
-          const hasPersp = hasSelectionPerspective(sel);
-          const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
-          const selGpu = this.gpuRenderer && this.gpuRenderer.selectionGpu;
-
-          let clip;
-          if ((hasWarp || hasSkew || hasPersp || hasBaseOps) && selGpu) {
-              const baked = selGpu.bakeSelectionWorldCanvas(this, sel);
-              if (baked && baked.canvas) {
-                  clip = baked.canvas;
-              }
-          }
-          if (!clip) {
-              const srcC = sel.canvas || sel.originalCanvas;
-              clip = document.createElement('canvas');
-              clip.width = srcC.width;
-              clip.height = srcC.height;
-              clip.getContext('2d').drawImage(srcC, 0, 0);
-          }
-
-          if (sel.sumiPoreData) {
-              const sumiSolver = this.gpuRenderer && this.gpuRenderer.sumiSolver;
-              if ((hasWarp || hasSkew || hasPersp || hasBaseOps) && sumiSolver && typeof sumiSolver.bakeSelectionPores === 'function') {
-                  clip._sumiPoreData = sumiSolver.bakeSelectionPores(this, sel);
-              } else {
-                  clip._sumiPoreData = { ...sel.sumiPoreData };
-              }
-          }
+          const clip = this._copyFloatingSelectionToClipboard(this.floatingSelection);
+          if (!clip) return false;
           this.clipboard = clip;
           this.floatingSelection = null;
           this.refresh();
@@ -3092,8 +3120,8 @@ export class Engine {
       const center = this._getMousePos({ clientX: rect.left + rect.width/2, clientY: rect.top + rect.height/2 });
       
       const clip = this.clipboard;
-      const x0 = center.wx - clip.width / 2;
-      const y0 = center.wy - clip.height / 2;
+      const x0 = Math.round(center.wx - clip.width / 2);
+      const y0 = Math.round(center.wy - clip.height / 2);
       this.transformMode = 'move';
       this.transformHistory = [];
       this.transformRedoHistory = [];
