@@ -1717,7 +1717,7 @@ export class GpuLiquifySolver {
     }
     if (!anyPassive) {
       for (const v of this._sumiSessionOrigs.values()) {
-        if (v && v.dryPigBytes) {
+        if (v && (v.dryPigF16 || v.dryPigBytes)) {
           anyPassive = true;
           break;
         }

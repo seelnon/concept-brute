@@ -2632,14 +2632,6 @@ export function setupUI(app) {
         if (elB) elB.onchange = handler;
     };
 
-    bindSumiPairCheck('chk-sumi-zoom-project', 'adv-sumi-zoom-project', 'sumiZoomProject', (checked) => {
-        const solver = app.engine?.gpuRenderer?.sumiSolver;
-        if (solver && typeof solver.updateZoomProjection === 'function') {
-            solver.updateZoomProjection(app.engine, checked);
-        }
-        app._status(checked ? 'SUMI ZOOM PROJECTED RES: ON' : 'SUMI ZOOM PROJECTED RES: NATIVE');
-    });
-
     bindSumiPairCheck('chk-sumi-pause-paint', 'adv-sumi-pause-paint', 'sumiPauseWhilePainting', (checked) => {
         app._status(checked ? 'SUMI SOLVER: PAUSE WHILE PAINTING' : 'SUMI SOLVER: LIVE WHILE PAINTING');
     });

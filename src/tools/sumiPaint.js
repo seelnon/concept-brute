@@ -56,7 +56,6 @@ export const sumiSettings = {
   useHeightmap: false,
   heightSource: 'surface', // 'surface' | 'layer' | 'composite'
   solverQuality: 3,        // 1: fast 1/2, 2: crisp 3/4, 3: full 1:1
-  zoomProject: false,      // viewport zoom projected solver resolution
   pauseWhilePainting: false // pause fluid simulation until pointer lift
 };
 
@@ -205,7 +204,6 @@ export function syncSumiSettingsFromTip(tipSettings) {
   } else {
     sumiSettings.solverQuality = 3;
   }
-  sumiSettings.zoomProject = !!tipSettings.sumiZoomProject;
   sumiSettings.pauseWhilePainting = !!tipSettings.sumiPauseWhilePainting;
 }
 
@@ -965,9 +963,6 @@ function _applyPendingSumiState(engine, solver, skipPrewarm = false) {
   if (solver.setSolverQuality) {
     solver.setSolverQuality(sumiSettings.solverQuality ?? 3, engine, skipPrewarm);
   }
-  if (solver.updateZoomProjection) {
-    solver.updateZoomProjection(engine, !!sumiSettings.zoomProject);
-  }
 }
 
 export function warmSumiSolver(engine) {
@@ -1066,29 +1061,33 @@ function ensureLiveSimLoop(engine) {
 
     // Water propagates continuously in real time — throttle gently during late idle settling
     if (solver.simActiveFrames > 0) {
-      const heavyPausedSettle = !engine.isDrawing && sumiSettings.pauseWhilePainting && (solver._lastStepSimBoxes || 0) >= 3;
-      const isIdleDecay = !engine.isDrawing && (solver.simActiveFrames < 260 || heavyPausedSettle);
-      idleTick = (idleTick + 1) & 1;
-      if (!isIdleDecay || idleTick === 0) {
-        const stepped = solver.stepSimulation(engine, isIdleDecay ? 0.024 : 0.016, false, {}, true);
-        if (stepped !== false) {
-          solver.simActiveFrames--;
+      if (!isSaving) {
+        const heavyPausedSettle = !engine.isDrawing && sumiSettings.pauseWhilePainting && (solver._lastStepSimBoxes || 0) >= 3;
+        const isIdleDecay = !engine.isDrawing && (solver.simActiveFrames < 260 || heavyPausedSettle);
+        idleTick = (idleTick + 1) & 1;
+        if (!isIdleDecay || idleTick === 0) {
+          const stepped = solver.stepSimulation(engine, isIdleDecay ? 0.024 : 0.016, false, {}, true);
+          if (stepped !== false) {
+            solver.simActiveFrames--;
+          }
+          updateSumiActiveSolversUI(engine);
         }
-        updateSumiActiveSolversUI(engine);
-      }
-      if (!engine.isDrawing && !isSaving) {
-        dripCounter = (dripCounter + 1) & 7;
-        if (dripCounter === 0 && (!solver.getInFlightSyncCount || solver.getInFlightSyncCount() < 2) && solver.syncSettledTilesAsync) {
-          solver.syncSettledTilesAsync(engine, 2);
+        if (!engine.isDrawing) {
+          dripCounter = (dripCounter + 1) & 7;
+          if (dripCounter === 0 && (!solver.getInFlightSyncCount || solver.getInFlightSyncCount() < 2) && solver.syncSettledTilesAsync) {
+            solver.syncSettledTilesAsync(engine, 2);
+          }
         }
       }
     } else if (!engine.isDrawing) {
-      if (solver.hasActiveWetTiles && solver.hasActiveWetTiles()) {
-        solver.stepSimulation(engine, 0.024, true, {}, true);
-      }
-      updateSumiActiveSolversUI(engine);
-      if (!isSaving && solver.hasCpuDirtyTiles()) {
-        solver.syncTilesToCanvas2D(engine, undefined, null, true);
+      if (!isSaving) {
+        if (solver.hasActiveWetTiles && solver.hasActiveWetTiles()) {
+          solver.stepSimulation(engine, 0.024, true, {}, true);
+        }
+        updateSumiActiveSolversUI(engine);
+        if (solver.hasCpuDirtyTiles()) {
+          solver.syncTilesToCanvas2D(engine, undefined, null, true);
+        }
       }
       if (isSaving || (solver.hasActiveWetTiles && solver.hasActiveWetTiles()) || (solver.hasPendingSyncs && solver.hasPendingSyncs())) {
         _simRafId = requestAnimationFrame(stepTick);
@@ -1245,7 +1244,6 @@ export function startSumiPaintStroke(engine, worldPos, e = null) {
     if (engine.brush.sumiUseHeightmap !== undefined) sumiSettings.useHeightmap = !!engine.brush.sumiUseHeightmap;
     if (engine.brush.sumiHeightSource !== undefined) sumiSettings.heightSource = engine.brush.sumiHeightSource;
     if (engine.brush.sumiQuality !== undefined) sumiSettings.solverQuality = engine.brush.sumiQuality;
-    if (engine.brush.sumiZoomProject !== undefined) sumiSettings.zoomProject = !!engine.brush.sumiZoomProject;
     if (engine.brush.sumiPauseWhilePainting !== undefined) sumiSettings.pauseWhilePainting = !!engine.brush.sumiPauseWhilePainting;
   }
   const _sumiPerf = engine.perfMonitor ? engine.perfMonitor.sumiFrameStats : null;

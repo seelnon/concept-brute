@@ -1387,26 +1387,52 @@ export class GpuSmudgeSolver {
       if (maxX <= minX || maxY <= minY) return;
     }
 
+    const maxSpan = WORK_SIZE - 8;
     if ((Math.ceil(maxX) - Math.floor(minX) + 6) <= WORK_SIZE &&
         (Math.ceil(maxY) - Math.floor(minY) + 6) <= WORK_SIZE) {
       this._runBatch(engine, activeStamps, minX, minY, maxX, maxY, depositBase, pickupBase, effOpacity, pickupCarry);
     } else {
+      let subBatch = [];
+      let bMinX = Infinity, bMinY = Infinity, bMaxX = -Infinity, bMaxY = -Infinity;
       for (let i = 0; i < activeStamps.length; i++) {
         const s = activeStamps[i];
         const sR = Math.max(2.0, s.size * 0.5);
         const boundR = Math.ceil(sR * (s.angle ? 1.42 : 1.02)) + 4;
-        let bMinX = s.x - boundR;
-        let bMinY = s.y - boundR;
-        let bMaxX = s.x + boundR;
-        let bMaxY = s.y + boundR;
+        let sx0 = s.x - boundR;
+        let sy0 = s.y - boundR;
+        let sx1 = s.x + boundR;
+        let sy1 = s.y + boundR;
         if (selBounds) {
-          bMinX = Math.max(bMinX, Math.floor(selBounds.minX) - 2);
-          bMinY = Math.max(bMinY, Math.floor(selBounds.minY) - 2);
-          bMaxX = Math.min(bMaxX, Math.ceil(selBounds.maxX) + 2);
-          bMaxY = Math.min(bMaxY, Math.ceil(selBounds.maxY) + 2);
-          if (bMaxX <= bMinX || bMaxY <= bMinY) continue;
+          sx0 = Math.max(sx0, Math.floor(selBounds.minX) - 2);
+          sy0 = Math.max(sy0, Math.floor(selBounds.minY) - 2);
+          sx1 = Math.min(sx1, Math.ceil(selBounds.maxX) + 2);
+          sy1 = Math.min(sy1, Math.ceil(selBounds.maxY) + 2);
+          if (sx1 <= sx0 || sy1 <= sy0) continue;
         }
-        this._runBatch(engine, [s], bMinX, bMinY, bMaxX, bMaxY, depositBase, pickupBase, effOpacity, pickupCarry);
+        if (subBatch.length > 0) {
+          const nextMinX = Math.min(bMinX, sx0);
+          const nextMinY = Math.min(bMinY, sy0);
+          const nextMaxX = Math.max(bMaxX, sx1);
+          const nextMaxY = Math.max(bMaxY, sy1);
+          if ((Math.ceil(nextMaxX) - Math.floor(nextMinX)) > maxSpan ||
+              (Math.ceil(nextMaxY) - Math.floor(nextMinY)) > maxSpan) {
+            this._runBatch(engine, subBatch, bMinX, bMinY, bMaxX, bMaxY, depositBase, pickupBase, effOpacity, pickupCarry);
+            subBatch = [s];
+            bMinX = sx0;
+            bMinY = sy0;
+            bMaxX = sx1;
+            bMaxY = sy1;
+            continue;
+          }
+        }
+        subBatch.push(s);
+        if (sx0 < bMinX) bMinX = sx0;
+        if (sy0 < bMinY) bMinY = sy0;
+        if (sx1 > bMaxX) bMaxX = sx1;
+        if (sy1 > bMaxY) bMaxY = sy1;
+      }
+      if (subBatch.length > 0) {
+        this._runBatch(engine, subBatch, bMinX, bMinY, bMaxX, bMaxY, depositBase, pickupBase, effOpacity, pickupCarry);
       }
     }
 
@@ -1552,12 +1578,8 @@ export class GpuSmudgeSolver {
             ctx.beginPath();
             ctx.rect(0, 0, s.chunk.width, s.chunk.height);
             ctx.clip();
-            if (alphaLock) {
-              ctx.globalCompositeOperation = 'source-atop';
-            } else {
-              ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
-              ctx.globalCompositeOperation = 'source-over';
-            }
+            ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
+            ctx.globalCompositeOperation = 'source-over';
             ctx.globalAlpha = 1.0;
             ctx.drawImage(canvas, s.ox - worldMinX, s.oy - worldMinY, s.ow, s.oh, s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
             ctx.restore();

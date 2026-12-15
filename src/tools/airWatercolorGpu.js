@@ -236,7 +236,7 @@ void main() {
 
   vec2 worldPos = u_simOrigin + gl_FragCoord.xy;
   float selA = selMaskAlpha(worldPos);
-  if (selA <= 0.004) {
+  if (selA <= 0.004 || (u_alphaLock == 1 && pig.a <= 0.004)) {
     outPigment = pig;
     outVel = vTex;
     return;
@@ -417,12 +417,6 @@ void main() {
     float rewetRoom = 1.0 - 0.65 * smoothstep(0.10, 0.65, prevCov);
     float accumW = (water > 0.05) ? min(1.0, water + baseInjW * 0.24 * rewetRoom * u_wetness) : baseInjW;
     water = max(water, max(baseInjW, accumW));
-
-    if (u_alphaLock == 1 && pig.a <= 0.004) {
-      outPigment = pig;
-      outVel = vec4(encodeVel(vel, u_isFloat, u_maxVel), water, prevCov);
-      return;
-    }
 
     float rimMask = (u_hasTip == 1)
       ? smoothstep(0.18, 0.72, dNorm) * meniscus * (1.0 - 0.55 * maxTipBump * (1.0 - u_tipPour))
@@ -658,6 +652,10 @@ bool inSelWorld(vec2 wp) {
   return selMaskAlpha(wp) >= 0.004;
 }
 
+bool inMaskWorld(vec2 wp, vec2 uv) {
+  return inSelWorld(wp) && (u_alphaLock == 0 || texture(u_pigment, uv).a > 0.004);
+}
+
 void evalDripTier(
   vec2 wp,
   float gDrip,
@@ -790,7 +788,7 @@ void main() {
   vec2 worldPos = u_simOrigin + gl_FragCoord.xy;
   vec4 pigC = texture(u_pigment, v_uv);
   vec4 cV = texture(u_vel, v_uv);
-  if (!inSelWorld(worldPos)) {
+  if (!inMaskWorld(worldPos, v_uv)) {
     outPigment = pigC;
     outVel = cV;
     return;
@@ -805,10 +803,10 @@ void main() {
   vec2 uvT = vec2(v_uv.x, max(u_uvClamp.y, v_uv.y - u_texel.y));
   vec2 uvB = vec2(v_uv.x, min(u_uvClamp.w, v_uv.y + u_texel.y));
 
-  bool inL = inSelWorld(u_simOrigin + uvL * 1024.0);
-  bool inR = inSelWorld(u_simOrigin + uvR * 1024.0);
-  bool inT = inSelWorld(u_simOrigin + uvT * 1024.0);
-  bool inB = inSelWorld(u_simOrigin + uvB * 1024.0);
+  bool inL = inMaskWorld(u_simOrigin + uvL * 1024.0, uvL);
+  bool inR = inMaskWorld(u_simOrigin + uvR * 1024.0, uvR);
+  bool inT = inMaskWorld(u_simOrigin + uvT * 1024.0, uvT);
+  bool inB = inMaskWorld(u_simOrigin + uvB * 1024.0, uvB);
 
   float zeroPt = 127.0 / 255.0;
   float pC_raw = texture(u_press, v_uv).x;
@@ -828,7 +826,7 @@ void main() {
   float surfDampBias = (u_hasSurface == 1) ? ((u_surfSlip - 0.5) * 0.09 - u_surfAbsorb * 0.03) : 0.0;
   float damp = clamp(0.78 + 0.16 * u_wetness + surfDampBias, 0.62, 0.985);
   vec2 advVelUv = clamp(v_uv - vel * u_texel * 0.65 * u_dt, u_uvClamp.xy, u_uvClamp.zw);
-  bool inAdvVel = inSelWorld(u_simOrigin + advVelUv * 1024.0);
+  bool inAdvVel = inMaskWorld(u_simOrigin + advVelUv * 1024.0, advVelUv);
   vec2 velNext = (inAdvVel ? decodeVel(texture(u_vel, advVelUv), u_isFloat, u_maxVel) : vel) * damp;
 
   vec4 vL_tex = inL ? texture(u_vel, uvL) : vec4(0.0);
@@ -846,10 +844,10 @@ void main() {
   vec2 dripUvL3 = clamp(v_uv - vec2(u_texel.x * 3.0, 0.0), u_uvClamp.xy, u_uvClamp.zw);
   vec2 dripUvR3 = clamp(v_uv + vec2(u_texel.x * 3.0, 0.0), u_uvClamp.xy, u_uvClamp.zw);
   if (u_gravityDrip > 0.01) {
-    if (inSelWorld(u_simOrigin + dripUv1 * 1024.0)) maxCheckW = max(maxCheckW, texture(u_vel, dripUv1).z);
-    if (inSelWorld(u_simOrigin + dripUv2 * 1024.0)) maxCheckW = max(maxCheckW, texture(u_vel, dripUv2).z);
-    if (inSelWorld(u_simOrigin + dripUvL3 * 1024.0)) maxCheckW = max(maxCheckW, texture(u_vel, dripUvL3).z);
-    if (inSelWorld(u_simOrigin + dripUvR3 * 1024.0)) maxCheckW = max(maxCheckW, texture(u_vel, dripUvR3).z);
+    if (inMaskWorld(u_simOrigin + dripUv1 * 1024.0, dripUv1)) maxCheckW = max(maxCheckW, texture(u_vel, dripUv1).z);
+    if (inMaskWorld(u_simOrigin + dripUv2 * 1024.0, dripUv2)) maxCheckW = max(maxCheckW, texture(u_vel, dripUv2).z);
+    if (inMaskWorld(u_simOrigin + dripUvL3 * 1024.0, dripUvL3)) maxCheckW = max(maxCheckW, texture(u_vel, dripUvL3).z);
+    if (inMaskWorld(u_simOrigin + dripUvR3 * 1024.0, dripUvR3)) maxCheckW = max(maxCheckW, texture(u_vel, dripUvR3).z);
   }
 
   if (maxCheckW <= 0.015) {
@@ -933,8 +931,8 @@ void main() {
   float dryFlankBarrier = 0.0;
   vec2 dn3Uv = clamp(v_uv + vec2(0.0, u_texel.y * 3.0), u_uvClamp.xy, u_uvClamp.zw);
   vec2 dn6Uv = clamp(v_uv + vec2(0.0, u_texel.y * 6.0), u_uvClamp.xy, u_uvClamp.zw);
-  float wDn3 = inSelWorld(u_simOrigin + dn3Uv * 1024.0) ? texture(u_vel, dn3Uv).z : 0.0;
-  float wDn6 = inSelWorld(u_simOrigin + dn6Uv * 1024.0) ? texture(u_vel, dn6Uv).z : 0.0;
+  float wDn3 = inMaskWorld(u_simOrigin + dn3Uv * 1024.0, dn3Uv) ? texture(u_vel, dn3Uv).z : 0.0;
+  float wDn6 = inMaskWorld(u_simOrigin + dn6Uv * 1024.0, dn6Uv) ? texture(u_vel, dn6Uv).z : 0.0;
   float inWashFootprint = smoothstep(0.012, 0.07, strokeCov);
   float outsideWash = 1.0 - inWashFootprint;
   float dryBelow = smoothstep(0.14, 0.03, min(wB, min(wDn3, wDn6)));
@@ -974,22 +972,22 @@ void main() {
       vec2 nearChanL4Uv = clamp(nearChanUv - vec2(4.0, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
       vec2 nearChanR4Uv = clamp(nearChanUv + vec2(4.0, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
 
-      vec4 nearChanTex = inSelWorld(u_simOrigin + nearChanUv * 1024.0) ? texture(u_vel, nearChanUv) : vec4(0.0);
-      vec4 nearChanDnTex = inSelWorld(u_simOrigin + nearChanDnUv * 1024.0) ? texture(u_vel, nearChanDnUv) : vec4(0.0);
-      vec4 nearChanUp3Tex = inSelWorld(u_simOrigin + nearChanUp3Uv * 1024.0) ? texture(u_vel, nearChanUp3Uv) : vec4(0.0);
+      vec4 nearChanTex = inMaskWorld(u_simOrigin + nearChanUv * 1024.0, nearChanUv) ? texture(u_vel, nearChanUv) : vec4(0.0);
+      vec4 nearChanDnTex = inMaskWorld(u_simOrigin + nearChanDnUv * 1024.0, nearChanDnUv) ? texture(u_vel, nearChanDnUv) : vec4(0.0);
+      vec4 nearChanUp3Tex = inMaskWorld(u_simOrigin + nearChanUp3Uv * 1024.0, nearChanUp3Uv) ? texture(u_vel, nearChanUp3Uv) : vec4(0.0);
       nearChanW = nearChanTex.z;
       nearChanVelY = max(0.0, decodeVel(nearChanTex, u_isFloat, u_maxVel).y);
       nearChanDnW = nearChanDnTex.z;
       nearChanDnVelY = max(0.0, decodeVel(nearChanDnTex, u_isFloat, u_maxVel).y);
       nearChanUp3W = nearChanUp3Tex.z;
       nearChanUp3VelY = max(0.0, decodeVel(nearChanUp3Tex, u_isFloat, u_maxVel).y);
-      nearChanUp6W = inSelWorld(u_simOrigin + nearChanUp6Uv * 1024.0) ? texture(u_vel, nearChanUp6Uv).z : 0.0;
+      nearChanUp6W = inMaskWorld(u_simOrigin + nearChanUp6Uv * 1024.0, nearChanUp6Uv) ? texture(u_vel, nearChanUp6Uv).z : 0.0;
       vec2 nearChanUp14Uv = clamp(nearChanUv - vec2(nearChanSlopeX * 14.0, 14.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
       vec2 nearChanUp24Uv = clamp(nearChanUv - vec2(nearChanSlopeX * 24.0, 24.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-      float nearChanUp14W = inSelWorld(u_simOrigin + nearChanUp14Uv * 1024.0) ? texture(u_vel, nearChanUp14Uv).z : 0.0;
-      float nearChanUp24W = inSelWorld(u_simOrigin + nearChanUp24Uv * 1024.0) ? texture(u_vel, nearChanUp24Uv).z : 0.0;
-      float nearChanL4W = inSelWorld(u_simOrigin + nearChanL4Uv * 1024.0) ? texture(u_vel, nearChanL4Uv).z : nearChanW;
-      float nearChanR4W = inSelWorld(u_simOrigin + nearChanR4Uv * 1024.0) ? texture(u_vel, nearChanR4Uv).z : nearChanW;
+      float nearChanUp14W = inMaskWorld(u_simOrigin + nearChanUp14Uv * 1024.0, nearChanUp14Uv) ? texture(u_vel, nearChanUp14Uv).z : 0.0;
+      float nearChanUp24W = inMaskWorld(u_simOrigin + nearChanUp24Uv * 1024.0, nearChanUp24Uv) ? texture(u_vel, nearChanUp24Uv).z : 0.0;
+      float nearChanL4W = inMaskWorld(u_simOrigin + nearChanL4Uv * 1024.0, nearChanL4Uv) ? texture(u_vel, nearChanL4Uv).z : nearChanW;
+      float nearChanR4W = inMaskWorld(u_simOrigin + nearChanR4Uv * 1024.0, nearChanR4Uv) ? texture(u_vel, nearChanR4Uv).z : nearChanW;
       nearChanDomeW = (nearChanW + nearChanL4W + nearChanR4W) / 3.0;
 
       float chanColDepth = 0.25 * (
@@ -1013,7 +1011,7 @@ void main() {
       if (max(nearChanW, nearChanUp3W) > 0.04 && outsideWash > 0.06) {
         for (int dy = 1; dy <= 14; dy++) {
           vec2 dUv = clamp(nearChanUv + vec2(nearChanSlopeX * float(dy), float(dy)) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-          float dw = inSelWorld(u_simOrigin + dUv * 1024.0) ? texture(u_vel, dUv).z : 0.0;
+          float dw = inMaskWorld(u_simOrigin + dUv * 1024.0, dUv) ? texture(u_vel, dUv).z : 0.0;
           wetBelow += smoothstep(0.04, 0.16, dw);
         }
       } else {
@@ -1091,7 +1089,7 @@ void main() {
   float advScale = min(3.2, (0.35 + 0.95 * u_streamFlow) * mob * u_dt);
   vec2 advVel = (inDripLine > 0.15 || dryFlankBarrier > 0.15) ? vec2(vel.y * chSlopeX * inDripLine, vel.y) : vel;
   vec2 backUv = clamp(v_uv - advVel * u_texel * advScale, u_uvClamp.xy, u_uvClamp.zw);
-  bool inBack = inSelWorld(u_simOrigin + backUv * 1024.0);
+  bool inBack = inMaskWorld(u_simOrigin + backUv * 1024.0, backUv);
   vec4 pigAdv = inBack ? texture(u_pigment, backUv) : pigC;
   float waterAdv = inBack ? texture(u_vel, backUv).z : water;
 
@@ -1176,10 +1174,10 @@ void main() {
     vec2 brUvR = clamp(v_uv + brOffX, u_uvClamp.xy, u_uvClamp.zw);
     vec2 brUvT = clamp(v_uv - brOffY, u_uvClamp.xy, u_uvClamp.zw);
     vec2 brUvB = clamp(v_uv + brOffY, u_uvClamp.xy, u_uvClamp.zw);
-    float wL2 = inSelWorld(u_simOrigin + brUvL * 1024.0) ? texture(u_vel, brUvL).z : waterOut;
-    float wR2 = inSelWorld(u_simOrigin + brUvR * 1024.0) ? texture(u_vel, brUvR).z : waterOut;
-    float wT2 = inSelWorld(u_simOrigin + brUvT * 1024.0) ? texture(u_vel, brUvT).z : waterOut;
-    float wB2 = inSelWorld(u_simOrigin + brUvB * 1024.0) ? texture(u_vel, brUvB).z : waterOut;
+    float wL2 = inMaskWorld(u_simOrigin + brUvL * 1024.0, brUvL) ? texture(u_vel, brUvL).z : waterOut;
+    float wR2 = inMaskWorld(u_simOrigin + brUvR * 1024.0, brUvR) ? texture(u_vel, brUvR).z : waterOut;
+    float wT2 = inMaskWorld(u_simOrigin + brUvT * 1024.0, brUvT) ? texture(u_vel, brUvT).z : waterOut;
+    float wB2 = inMaskWorld(u_simOrigin + brUvB * 1024.0, brUvB) ? texture(u_vel, brUvB).z : waterOut;
     vec2 broadWGrad = vec2(wR2 - wL2, wB2 - wT2);
     float broadLen = length(broadWGrad);
 
@@ -1196,7 +1194,7 @@ void main() {
 
       float pullDist = (1.0 + 2.4 * u_backrun * cfLobe) * u_dt;
       vec2 backCfUv = clamp(v_uv - pushDir * u_texel * pullDist, u_uvClamp.xy, u_uvClamp.zw);
-      if (inSelWorld(u_simOrigin + backCfUv * 1024.0)) {
+      if (inMaskWorld(u_simOrigin + backCfUv * 1024.0, backCfUv)) {
         vec4 pigIn = texture(u_pigment, backCfUv);
         float waterIn = texture(u_vel, backCfUv).z;
         float pushStrength = smoothstep(0.02, 0.24, broadLen) * u_backrun * brMask * (0.25 + 0.75 * cfLobe) * wetMob;
@@ -1246,8 +1244,8 @@ void main() {
     vec2 chanStepUv = vec2(chSlopeX, 1.0) * u_texel;
     vec2 chUpUv1 = clamp(v_uv - chanStepUv * 1.6, u_uvClamp.xy, u_uvClamp.zw);
     vec2 chUpUv2 = clamp(v_uv - chanStepUv * 3.2, u_uvClamp.xy, u_uvClamp.zw);
-    bool inUp1 = inSelWorld(u_simOrigin + chUpUv1 * 1024.0);
-    bool inUp2 = inSelWorld(u_simOrigin + chUpUv2 * 1024.0);
+    bool inUp1 = inMaskWorld(u_simOrigin + chUpUv1 * 1024.0, chUpUv1);
+    bool inUp2 = inMaskWorld(u_simOrigin + chUpUv2 * 1024.0, chUpUv2);
     vec4 vUp1 = inUp1 ? texture(u_vel, chUpUv1) : vec4(0.0);
     vec4 vUp2 = inUp2 ? texture(u_vel, chUpUv2) : vec4(0.0);
     vec4 pUp1 = inUp1 ? texture(u_pigment, chUpUv1) : pigOut;
@@ -1273,8 +1271,8 @@ void main() {
       // Measure hydrostatic water column directly above this rim pixel
       vec2 wUp8Uv = clamp(v_uv - chanStepUv * 8.0, u_uvClamp.xy, u_uvClamp.zw);
       vec2 wUp18Uv = clamp(v_uv - chanStepUv * 18.0, u_uvClamp.xy, u_uvClamp.zw);
-      float wUp8 = inSelWorld(u_simOrigin + wUp8Uv * 1024.0) ? texture(u_vel, wUp8Uv).z : 0.0;
-      float wUp18 = inSelWorld(u_simOrigin + wUp18Uv * 1024.0) ? texture(u_vel, wUp18Uv).z : 0.0;
+      float wUp8 = inMaskWorld(u_simOrigin + wUp8Uv * 1024.0, wUp8Uv) ? texture(u_vel, wUp8Uv).z : 0.0;
+      float wUp18 = inMaskWorld(u_simOrigin + wUp18Uv * 1024.0, wUp18Uv) ? texture(u_vel, wUp18Uv).z : 0.0;
       float localColDepth = 0.25 * (
         smoothstep(0.18, 0.82, wT) +
         smoothstep(0.18, 0.82, vUp2.z) +
@@ -1343,8 +1341,8 @@ void main() {
       if (isBottomRim > 0.08 && effChannelMask > 0.25 && nearChanBroken > 0.05 && waterOut < 0.98 && (wL > 0.10 || wR > 0.10)) {
         vec2 bankL = clamp(v_uv - vec2(u_texel.x * 5.0, 0.0), u_uvClamp.xy, u_uvClamp.zw);
         vec2 bankR = clamp(v_uv + vec2(u_texel.x * 5.0, 0.0), u_uvClamp.xy, u_uvClamp.zw);
-        float wBankL = inSelWorld(u_simOrigin + bankL * 1024.0) ? texture(u_vel, bankL).z : 0.0;
-        float wBankR = inSelWorld(u_simOrigin + bankR * 1024.0) ? texture(u_vel, bankR).z : 0.0;
+        float wBankL = inMaskWorld(u_simOrigin + bankL * 1024.0, bankL) ? texture(u_vel, bankL).z : 0.0;
+        float wBankR = inMaskWorld(u_simOrigin + bankR * 1024.0, bankR) ? texture(u_vel, bankR).z : 0.0;
         if (strokeCov > 0.02 || (wBankL > 0.10 && wBankR > 0.10)) {
           float rimSupply = max(max(wL, wR), max(wBankL, wBankR));
           float feedCap = min(0.98, max(waterOut, rimSupply * 0.98));
@@ -1415,14 +1413,14 @@ void main() {
         float dropPullPx = (0.75 + 1.65 * u_gravityDrip) * wetMob * excessDrive * tensionSurge * u_dt;
         vec2 dropBackUv = clamp(v_uv - vec2(chSlopeX, 1.0) * dropPullPx * u_texel, u_uvClamp.xy, u_uvClamp.zw);
         vec2 chanBackUv = clamp(v_uv + vec2(nearChanX - worldPos.x - chSlopeX * dropPullPx, -dropPullPx) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-        if (inSelWorld(u_simOrigin + dropBackUv * 1024.0)) {
+        if (inMaskWorld(u_simOrigin + dropBackUv * 1024.0, dropBackUv)) {
           vec4 pigDrop = texture(u_pigment, dropBackUv);
           float wDrop = texture(u_vel, dropBackUv).z;
           if (wDrop < 0.05 && inT && wT > 0.05 && pT_c.a > 0.008) {
             pigDrop = pT_c;
             wDrop = wT;
           }
-          if (nearChanDist < 12.0 && inSelWorld(u_simOrigin + chanBackUv * 1024.0)) {
+          if (nearChanDist < 12.0 && inMaskWorld(u_simOrigin + chanBackUv * 1024.0, chanBackUv)) {
             vec4 pigChan = texture(u_pigment, chanBackUv);
             float wChan = texture(u_vel, chanBackUv).z;
             if (wChan > 0.05 && pigChan.a > 0.008) {
@@ -1453,7 +1451,7 @@ void main() {
       if (teardropZone > 0.04 && effChannelMask > 0.06 && max(waterOut, nearChanW) > 0.05) {
         if (pigOut.a <= 0.025 && nearChanDist < 12.0 && nearChanW > 0.06) {
           vec2 beadCenterUv = clamp(v_uv + vec2(nearChanX - worldPos.x, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-          if (inSelWorld(u_simOrigin + beadCenterUv * 1024.0)) {
+          if (inMaskWorld(u_simOrigin + beadCenterUv * 1024.0, beadCenterUv)) {
             vec4 pBeadCenter = texture(u_pigment, beadCenterUv);
             if (pBeadCenter.a > 0.012) {
               float swellMix = clamp(effChannelMask * max(isBeadZone, teardropZone * 0.75) * 0.82, 0.0, 0.96);
@@ -1476,9 +1474,9 @@ void main() {
             vec2 chanBaseUv = clamp(v_uv + vec2(nearChanX - worldPos.x, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
             vec2 stemUp16Uv = clamp(chanBaseUv - vec2(nearChanSlopeX * 16.0, 16.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
             vec2 stemUp8Uv = clamp(chanBaseUv - vec2(nearChanSlopeX * 8.0, 8.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-            vec4 pRef = inSelWorld(u_simOrigin + stemUp16Uv * 1024.0) ? texture(u_pigment, stemUp16Uv) : vec4(0.0);
-            if (pRef.a <= 0.04 && inSelWorld(u_simOrigin + stemUp8Uv * 1024.0)) pRef = texture(u_pigment, stemUp8Uv);
-            if (pRef.a <= 0.04 && inSelWorld(u_simOrigin + chanBaseUv * 1024.0)) pRef = texture(u_pigment, chanBaseUv);
+            vec4 pRef = inMaskWorld(u_simOrigin + stemUp16Uv * 1024.0, stemUp16Uv) ? texture(u_pigment, stemUp16Uv) : vec4(0.0);
+            if (pRef.a <= 0.04 && inMaskWorld(u_simOrigin + stemUp8Uv * 1024.0, stemUp8Uv)) pRef = texture(u_pigment, stemUp8Uv);
+            if (pRef.a <= 0.04 && inMaskWorld(u_simOrigin + chanBaseUv * 1024.0, chanBaseUv)) pRef = texture(u_pigment, chanBaseUv);
             vec3 nextCol = straight;
             if (pRef.a > 0.04) {
               vec3 refCol = clamp(pRef.rgb / pRef.a, 0.0, 1.0);
@@ -1503,7 +1501,7 @@ void main() {
           float nA = clamp(pigOut.a + dA, 0.0, 1.0);
           vec3 straight = clamp(pigOut.rgb / max(0.004, pigOut.a), 0.0, 1.0);
           vec2 chanCenterUv = clamp(v_uv + vec2(nearChanX - worldPos.x, 0.0) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-          vec4 pStemCenter = inSelWorld(u_simOrigin + chanCenterUv * 1024.0) ? texture(u_pigment, chanCenterUv) : vec4(0.0);
+          vec4 pStemCenter = inMaskWorld(u_simOrigin + chanCenterUv * 1024.0, chanCenterUv) ? texture(u_pigment, chanCenterUv) : vec4(0.0);
           vec3 nextCol = straight;
           if (pStemCenter.a > 0.04) {
             vec3 stemCol = clamp(pStemCenter.rgb / pStemCenter.a, 0.0, 1.0);
@@ -1889,8 +1887,9 @@ export class GpuWatercolorSolver {
     this.workVelA = testVel;
     this.workVelB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
     this.workVelTmp = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
-    this.workPigA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
-    this.workPigB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
+    this.workPigA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
+    this.workPigB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
+    this.workCommit = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, false);
     this.workDiv = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
     this.workPressA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
     this.workPressB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
@@ -1900,7 +1899,8 @@ export class GpuWatercolorSolver {
     this.chunkBlitFbo = gl.createFramebuffer();
 
     if (!this.workVelA || !this.workVelB || !this.workVelTmp || !this.workPigA || !this.workPigB ||
-        !this.workDiv || !this.workPressA || !this.workPressB || !this.workCurl || !this.probe1x1 || !this.chunkBlitFbo) {
+        !this.workCommit || !this.workDiv || !this.workPressA || !this.workPressB || !this.workCurl ||
+        !this.probe1x1 || !this.chunkBlitFbo) {
       this.dispose();
       return false;
     }
@@ -2287,8 +2287,8 @@ export class GpuWatercolorSolver {
   }
 
   _allocTileGpu() {
-    const pig = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, false);
-    const vel = this._makeTexFBO(TILE_SIZE, TILE_SIZE, this.isFloatVel, false);
+    const pig = this._makeTexFBO(TILE_SIZE, TILE_SIZE, this.isFloatVel, true);
+    const vel = this._makeTexFBO(TILE_SIZE, TILE_SIZE, this.isFloatVel, true);
     if (!pig || !vel) {
       const gl = this.gl;
       if (pig) { gl.deleteFramebuffer(pig.fbo); gl.deleteTexture(pig.tex); }
@@ -3197,8 +3197,6 @@ export class GpuWatercolorSolver {
     const gl = this.gl;
     const layer = engine.activeLayer;
     const projId = (engine && engine.currentProjectId) ? engine.currentProjectId : 'default';
-    const layerSet = engine.layerSettings ? engine.layerSettings[layer] : null;
-    const alphaLock = !!(layerSet && layerSet.alphaLock);
     const edgeVal = params ? params.edge : 0.30;
     const wetnessVal = params ? params.wetness : 1.0;
     const backrunVal = params ? (params.backrun || 0.0) : 0.0;
@@ -3392,7 +3390,7 @@ export class GpuWatercolorSolver {
           }
 
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          const keepGpuClean = !!(blittedGpuTex && !alphaLock && !engine.activeSelectionPath);
+          const keepGpuClean = !!blittedGpuTex;
           engine._markDirty(id, layer, false, false, false, keepGpuClean, dirtyRectPx);
 
           if (queue && keepGpuClean) {
@@ -3488,20 +3486,22 @@ export class GpuWatercolorSolver {
           glCtx.drawArrays(glCtx.TRIANGLES, 0, 6);
           glCtx.activeTexture(glCtx.TEXTURE0);
 
+          if (!this.workCommit) return null;
           glCtx.viewport(0, 0, WORK_SIZE, WORK_SIZE);
           glCtx.scissor(1, 1, rw, rh);
-          glCtx.bindFramebuffer(glCtx.FRAMEBUFFER, this.workPigA.fbo);
+          glCtx.bindFramebuffer(glCtx.FRAMEBUFFER, this.workCommit.fbo);
           glCtx.useProgram(this.progUnpremult);
           glCtx.activeTexture(glCtx.TEXTURE0);
           glCtx.bindTexture(glCtx.TEXTURE_2D, this.workPigB.tex);
           glCtx.uniform1i(this.unpremultLocs.u_tex, 0);
           glCtx.drawArrays(glCtx.TRIANGLES, 0, 6);
 
-          return { readX: 1, readY: 1, fbo: this.workPigA.fbo };
+          return { readX: 1, readY: 1, fbo: this.workCommit.fbo };
         },
         writeBytes: (eng, u8, w, h, _job, q) => {
           const canvas = q.putReadBytesToScratch(u8, w, h);
-          if (eng.activeSelectionPath) {
+          const hasMask = hasActivePaintMask(eng);
+          if (hasMask) {
             const hasInside = applySelectionMaskToCtx(eng, canvas.getContext('2d'), worldMinX, worldMinY, 0, 0, w, h, 1, 'destination-in');
             if (!hasInside) return;
           }
@@ -3512,16 +3512,12 @@ export class GpuWatercolorSolver {
             ctx.beginPath();
             ctx.rect(0, 0, s.chunk.width, s.chunk.height);
             ctx.clip();
-            if (alphaLock) {
-              ctx.globalCompositeOperation = 'source-atop';
+            if (hasMask) {
+              applySelectionMaskToCtx(eng, ctx, s.lx + s.pxMinX / scale, s.ly + s.pxMinY / scale, s.pxMinX, s.pxMinY, s.pxW, s.pxH, scale, 'destination-out');
             } else {
-              if (eng.activeSelectionPath) {
-                applySelectionMaskToCtx(eng, ctx, s.lx + s.pxMinX / scale, s.ly + s.pxMinY / scale, s.pxMinX, s.pxMinY, s.pxW, s.pxH, scale, 'destination-out');
-              } else {
-                ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
-              }
-              ctx.globalCompositeOperation = 'source-over';
+              ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
             }
+            ctx.globalCompositeOperation = 'source-over';
             ctx.globalAlpha = 1.0;
             ctx.drawImage(canvas, s.ox - worldMinX, s.oy - worldMinY, s.ow, s.oh, s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
             ctx.restore();
@@ -3660,9 +3656,10 @@ export class GpuWatercolorSolver {
       if (o.tex) gl.deleteTexture(o.tex);
     };
     [
-      this.workVelA, this.workVelB, this.workVelTmp, this.workPigA, this.workPigB,
+      this.workVelA, this.workVelB, this.workVelTmp, this.workPigA, this.workPigB, this.workCommit,
       this.workDiv, this.workPressA, this.workPressB, this.workCurl, this.probe1x1
     ].forEach(delTexFbo);
+    this.workCommit = null;
     this.probe1x1 = null;
     this._probeBuf = null;
     if (this.tipTex) {

@@ -10,7 +10,7 @@ const TIP_SETTING_KEYS = [
   'airPressureFlow', 'airUseHeightmap', 'airHeightSource',
   'speedHeight', 'speedWater', 'fluidHeightShield',
   'sumiUseHeightmap', 'sumiHeightSource', 'sumiMaxWater', 'sumiPressureGate',
-  'sumiQuality', 'sumiZoomProject', 'sumiPauseWhilePainting', 'presetOverrides'
+  'sumiQuality', 'sumiPauseWhilePainting', 'presetOverrides'
 ];
 
 const TIP_MAX_HISTORY = 40;
@@ -295,7 +295,6 @@ export class TipManager {
     t.sumiMaxWater = saved.sumiMaxWater ?? 100;
     t.sumiPressureGate = saved.sumiPressureGate ?? 20;
     t.sumiQuality = saved.sumiQuality ?? 2;
-    t.sumiZoomProject = !!saved.sumiZoomProject;
     t.sumiPauseWhilePainting = !!saved.sumiPauseWhilePainting;
     t.presetOverrides = (saved.presetOverrides && typeof saved.presetOverrides === 'object')
       ? { ...saved.presetOverrides }

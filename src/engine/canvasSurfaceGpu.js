@@ -429,6 +429,37 @@ function smoothstep(e0, e1, x) {
   return t * t * (3.0 - 2.0 * t);
 }
 
+const _f32HalfBuf = new Float32Array(1);
+const _u32HalfBuf = new Uint32Array(_f32HalfBuf.buffer);
+
+export function floatToHalfBits(val) {
+  _f32HalfBuf[0] = val;
+  const x = _u32HalfBuf[0];
+  const sign = (x >>> 16) & 0x8000;
+  let mantissa = x & 0x007fffff;
+  const exp = (x >>> 23) & 0xff;
+  if (exp === 0xff) {
+    return mantissa ? (sign | 0x7e00) : (sign | 0x7c00);
+  }
+  const newExp = exp - 112;
+  if (newExp >= 31) {
+    return sign | 0x7c00;
+  }
+  if (newExp <= 0) {
+    if (newExp < -10) return sign;
+    mantissa = (mantissa | 0x00800000) >>> (1 - newExp);
+    if (mantissa & 0x00001000) mantissa += 0x00002000;
+    return sign | (mantissa >>> 13);
+  }
+  if (mantissa & 0x00001000) {
+    mantissa += 0x00002000;
+    if (mantissa & 0x00800000) {
+      return sign | ((newExp + 1) << 10);
+    }
+  }
+  return sign | (newExp << 10) | (mantissa >>> 13);
+}
+
 // Fast 32-bit integer spatial hash [0..1) using native Math.imul
 function hash2i(ix, iy, seed) {
   let h = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041)) | 0;
@@ -609,6 +640,8 @@ function finalizeSurfaceMaps(res, heightBuf, crackBuf, speckR, speckG, speckB, s
   const mapRgba = new Uint8Array(len * 4);
   const colorRgba = new Uint8Array(len * 4);
   const poreRgba = new Uint8Array(len * 4);
+  const mapF16 = new Uint16Array(len * 4);
+  const poreF16 = new Uint16Array(len * 4);
   const invert = !!opts.invertHeight;
   const slopeGain = opts.slopeGain !== undefined ? opts.slopeGain : 2.6;
   const shadeStrength = opts.shadeStrength !== undefined ? opts.shadeStrength : 0.22;
@@ -700,18 +733,30 @@ function finalizeSurfaceMaps(res, heightBuf, crackBuf, speckR, speckG, speckB, s
 
       const cBase = crackBuf ? crackBuf[idx] : 0.0;
       const cavity = clamp01(Math.max(cBase, smoothstep(0.48, 0.08, h) * 0.82));
+      const gxNorm = clamp01(gx * 0.5 + 0.5);
+      const gyNorm = clamp01(gy * 0.5 + 0.5);
 
       mapRgba[idx4] = clampByte(h * 255.0);
-      mapRgba[idx4 + 1] = clampByte(clamp01(gx * 0.5 + 0.5) * 255.0);
-      mapRgba[idx4 + 2] = clampByte(clamp01(gy * 0.5 + 0.5) * 255.0);
+      mapRgba[idx4 + 1] = clampByte(gxNorm * 255.0);
+      mapRgba[idx4 + 2] = clampByte(gyNorm * 255.0);
       mapRgba[idx4 + 3] = clampByte(cavity * 255.0);
+      mapF16[idx4] = floatToHalfBits(h);
+      mapF16[idx4 + 1] = floatToHalfBits(gxNorm);
+      mapF16[idx4 + 2] = floatToHalfBits(gyNorm);
+      mapF16[idx4 + 3] = floatToHalfBits(cavity);
 
       const fib = fiberBuf ? clamp01(fiberBuf[idx]) : h;
       const openPore = poreBuf ? clamp01(poreBuf[idx]) : clamp01(Math.max(cBase, 1.0 - h * 0.72) * 0.78);
+      const pBlock = clamp01(fib * 0.72 + (1.0 - openPore) * 0.28);
+      const pDepth = clamp01(0.45 + (fib - 0.5) * 0.65 - cavity * 0.12);
       poreRgba[idx4] = clampByte(fib * 255.0);
       poreRgba[idx4 + 1] = clampByte(openPore * 255.0);
-      poreRgba[idx4 + 2] = clampByte(clamp01(fib * 0.72 + (1.0 - openPore) * 0.28) * 255.0);
-      poreRgba[idx4 + 3] = clampByte(clamp01(0.45 + (fib - 0.5) * 0.65 - cavity * 0.12) * 255.0);
+      poreRgba[idx4 + 2] = clampByte(pBlock * 255.0);
+      poreRgba[idx4 + 3] = clampByte(pDepth * 255.0);
+      poreF16[idx4] = floatToHalfBits(fib);
+      poreF16[idx4 + 1] = floatToHalfBits(openPore);
+      poreF16[idx4 + 2] = floatToHalfBits(pBlock);
+      poreF16[idx4 + 3] = floatToHalfBits(pDepth);
 
       const hDetail = h - macroHeight[idx];
       const hBalanced = 0.5 + hDetail * 0.90 + (macroHeight[idx] - 0.5) * 0.18;
@@ -752,7 +797,7 @@ function finalizeSurfaceMaps(res, heightBuf, crackBuf, speckR, speckG, speckB, s
     }
   }
 
-  return { mapRgba, colorRgba, poreRgba };
+  return { mapRgba, colorRgba, poreRgba, mapF16, poreF16 };
 }
 
 /**
@@ -1134,6 +1179,8 @@ export function generateProceduralSurface(type = 'paper', opts = {}) {
     colorRgba: packed.colorRgba,
     mapRgba: packed.mapRgba,
     poreRgba: packed.poreRgba,
+    mapF16: packed.mapF16,
+    poreF16: packed.poreF16,
     genMs: Math.round((tEnd - tStart) * 10) / 10,
     passDetailMs: {
       structureAndCracks: Math.round((p4Start - p1Start) * 10) / 10,
@@ -1188,6 +1235,8 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
   const colorRgba = new Uint8Array(len * 4);
   const mapRgba = new Uint8Array(len * 4);
   const poreRgba = new Uint8Array(len * 4);
+  const mapF16 = new Uint16Array(len * 4);
+  const poreF16 = new Uint16Array(len * 4);
 
   const anyEnabled = !!(dt.specks || dt.woodChips || dt.fibers || dt.cracks || dt.folds || dt.wear);
   if (patchMix > 0.01 && anyEnabled) {
@@ -1567,6 +1616,7 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     }
   }
 
+  const DEB_ZERO = 128.0 / 255.0;
   for (let i = 0; i < len; i++) {
     const i4 = i * 4;
     colorRgba[i4] = clampByte(preR[i] * 255.0);
@@ -1574,15 +1624,31 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     colorRgba[i4 + 2] = clampByte(preB[i] * 255.0);
     colorRgba[i4 + 3] = clampByte(colA[i] * 255.0);
 
-    mapRgba[i4] = clampByte(128.0 + dhBuf[i] * 255.0);
-    mapRgba[i4 + 1] = clampByte(128.0 + sxBuf[i] * 127.0);
-    mapRgba[i4 + 2] = clampByte(128.0 + syBuf[i] * 127.0);
-    mapRgba[i4 + 3] = clampByte(cavBuf[i] * 255.0);
+    const mR = clamp01(DEB_ZERO + dhBuf[i]);
+    const mG = clamp01(DEB_ZERO + sxBuf[i] * (127.0 / 255.0));
+    const mB = clamp01(DEB_ZERO + syBuf[i] * (127.0 / 255.0));
+    const mA = clamp01(cavBuf[i]);
+    mapRgba[i4] = clampByte(mR * 255.0);
+    mapRgba[i4 + 1] = clampByte(mG * 255.0);
+    mapRgba[i4 + 2] = clampByte(mB * 255.0);
+    mapRgba[i4 + 3] = clampByte(mA * 255.0);
+    mapF16[i4] = floatToHalfBits(mR);
+    mapF16[i4 + 1] = floatToHalfBits(mG);
+    mapF16[i4 + 2] = floatToHalfBits(mB);
+    mapF16[i4 + 3] = floatToHalfBits(mA);
 
-    poreRgba[i4] = clampByte(128.0 + fibBuf[i] * 127.0);
-    poreRgba[i4 + 1] = clampByte(porBuf[i] * 255.0);
-    poreRgba[i4 + 2] = clampByte(128.0 + fibBuf[i] * 76.0);
-    poreRgba[i4 + 3] = clampByte(toothBuf[i] * 255.0);
+    const pR = clamp01(DEB_ZERO + fibBuf[i] * (127.0 / 255.0));
+    const pG = clamp01(porBuf[i]);
+    const pB = clamp01(DEB_ZERO + fibBuf[i] * (76.0 / 255.0));
+    const pA = clamp01(toothBuf[i]);
+    poreRgba[i4] = clampByte(pR * 255.0);
+    poreRgba[i4 + 1] = clampByte(pG * 255.0);
+    poreRgba[i4 + 2] = clampByte(pB * 255.0);
+    poreRgba[i4 + 3] = clampByte(pA * 255.0);
+    poreF16[i4] = floatToHalfBits(pR);
+    poreF16[i4 + 1] = floatToHalfBits(pG);
+    poreF16[i4 + 2] = floatToHalfBits(pB);
+    poreF16[i4 + 3] = floatToHalfBits(pA);
   }
 
   const tEnd = performance.now();
@@ -1592,6 +1658,8 @@ export function generateDebrisLayer(res = SURFACE_TILE_RES, opts = {}) {
     colorRgba,
     mapRgba,
     poreRgba,
+    mapF16,
+    poreF16,
     genMs: Math.round((tEnd - tStart) * 10) / 10
   };
 }
@@ -1640,6 +1708,8 @@ export function generateProceduralSurfacePack(type = 'paper', opts = {}) {
   const colorLayers = [base.colorRgba, debris.colorRgba];
   const mapLayers = [base.mapRgba, debris.mapRgba];
   const poreLayers = [base.poreRgba, debris.poreRgba];
+  const mapF16Layers = (base.mapF16 && debris.mapF16) ? [base.mapF16, debris.mapF16] : null;
+  const poreF16Layers = (base.poreF16 && debris.poreF16) ? [base.poreF16, debris.poreF16] : null;
 
   const tEnd = performance.now();
   return {
@@ -1649,9 +1719,13 @@ export function generateProceduralSurfacePack(type = 'paper', opts = {}) {
     colorLayers,
     mapLayers,
     poreLayers,
+    mapF16Layers,
+    poreF16Layers,
     colorRgba: colorLayers[0],
     mapRgba: mapLayers[0],
     poreRgba: poreLayers[0],
+    mapF16: mapF16Layers ? mapF16Layers[0] : null,
+    poreF16: poreF16Layers ? poreF16Layers[0] : null,
     genMs: Math.round((tEnd - tStart) * 10) / 10
   };
 }
@@ -1787,6 +1861,8 @@ export function extractSurfaceFromRgba(srcRgba, width, height, opts = {}) {
     colorRgba: packed.colorRgba,
     mapRgba: packed.mapRgba,
     poreRgba: packed.poreRgba,
+    mapF16: packed.mapF16,
+    poreF16: packed.poreF16,
     heightBuf,
     genMs: Math.round((tEnd - tStart) * 10) / 10
   };
@@ -1814,6 +1890,8 @@ export function extractSurfacePackFromImage(imgOrCanvas, opts = {}) {
   const colorLayers = [base.colorRgba, debris.colorRgba];
   const mapLayers = [base.mapRgba, debris.mapRgba];
   const poreLayers = [base.poreRgba, debris.poreRgba];
+  const mapF16Layers = (base.mapF16 && debris.mapF16) ? [base.mapF16, debris.mapF16] : null;
+  const poreF16Layers = (base.poreF16 && debris.poreF16) ? [base.poreF16, debris.poreF16] : null;
 
   const tEnd = performance.now();
   return {
@@ -1823,9 +1901,13 @@ export function extractSurfacePackFromImage(imgOrCanvas, opts = {}) {
     colorLayers,
     mapLayers,
     poreLayers,
+    mapF16Layers,
+    poreF16Layers,
     colorRgba: colorLayers[0],
     mapRgba: mapLayers[0],
     poreRgba: poreLayers[0],
+    mapF16: mapF16Layers ? mapF16Layers[0] : null,
+    poreF16: poreF16Layers ? poreF16Layers[0] : null,
     genMs: Math.round((tEnd - tStart) * 10) / 10
   };
 }
@@ -1899,9 +1981,13 @@ export class CanvasSurfaceManager {
     this.colorLayers = null;
     this.mapLayers = null;
     this.poreLayers = null;
+    this.mapF16Layers = null;
+    this.poreF16Layers = null;
     this.colorRgba = null;
     this.mapRgba = null;
     this.poreRgba = null;
+    this.mapF16 = null;
+    this.poreF16 = null;
     this.lastGenMs = 0;
     this.version = 0;
     this.debrisVersion = 0;
@@ -1920,6 +2006,7 @@ export class CanvasSurfaceManager {
     this._glPoreTex = null;
     this._uploadedVersion = -1;
     this._uploadedDebrisVersion = -1;
+    this._uploadedIsF16 = false;
   }
 
   getActivePreset() {
@@ -1963,6 +2050,8 @@ export class CanvasSurfaceManager {
     this.colorLayers[1] = deb.colorRgba;
     this.mapLayers[1] = deb.mapRgba;
     this.poreLayers[1] = deb.poreRgba;
+    if (this.mapF16Layers && deb.mapF16) this.mapF16Layers[1] = deb.mapF16;
+    if (this.poreF16Layers && deb.poreF16) this.poreF16Layers[1] = deb.poreF16;
     this._bakedDebrisKey = key;
     this.debrisVersion++;
   }
@@ -2075,9 +2164,13 @@ export class CanvasSurfaceManager {
       this.colorLayers = null;
       this.mapLayers = null;
       this.poreLayers = null;
+      this.mapF16Layers = null;
+      this.poreF16Layers = null;
       this.colorRgba = null;
       this.mapRgba = null;
       this.poreRgba = null;
+      this.mapF16 = null;
+      this.poreF16 = null;
       this._colorCanvas = null;
       this._heightCanvas = null;
       this._poreCanvas = null;
@@ -2133,9 +2226,13 @@ export class CanvasSurfaceManager {
     this.colorLayers = result.colorLayers;
     this.mapLayers = result.mapLayers;
     this.poreLayers = result.poreLayers;
+    this.mapF16Layers = result.mapF16Layers || null;
+    this.poreF16Layers = result.poreF16Layers || null;
     this.colorRgba = result.colorRgba;
     this.mapRgba = result.mapRgba;
     this.poreRgba = result.poreRgba;
+    this.mapF16 = result.mapF16 || null;
+    this.poreF16 = result.poreF16 || null;
     this.lastGenMs = result.genMs;
     this._colorCanvas = null;
     this._heightCanvas = null;
@@ -2236,21 +2333,32 @@ export class CanvasSurfaceManager {
       this._glPoreTex = null;
       this._uploadedVersion = -1;
       this._uploadedDebrisVersion = -1;
+      this._uploadedIsF16 = false;
     }
     this._gl = gl;
 
-    if (!this._glColorTex || !this._glMapTex || !this._glPoreTex || this._uploadedVersion !== this.version) {
+    const hasF16 = !!(
+      this.mapF16Layers &&
+      this.poreF16Layers &&
+      this.mapF16Layers[0] &&
+      this.poreF16Layers[0] &&
+      (gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))
+    );
+
+    if (!this._glColorTex || !this._glMapTex || !this._glPoreTex || this._uploadedVersion !== this.version || this._uploadedIsF16 !== hasF16) {
       if (!this._glColorTex) this._glColorTex = gl.createTexture();
       if (!this._glMapTex) this._glMapTex = gl.createTexture();
       if (!this._glPoreTex) this._glPoreTex = gl.createTexture();
 
-      const layerBytes = this.width * this.height * 4;
+      const layerElems = this.width * this.height * 4;
       const nLayers = this.colorLayers.length;
-      const packed = new Uint8Array(layerBytes * nLayers);
+      const packedU8 = new Uint8Array(layerElems * nLayers);
+      const packedF16 = hasF16 ? new Uint16Array(layerElems * nLayers) : null;
 
-      const uploadArray = (tex, layers) => {
+      const uploadArray = (tex, layers, isF16) => {
+        const buf = isF16 ? packedF16 : packedU8;
         for (let l = 0; l < nLayers; l++) {
-          packed.set(layers[l], l * layerBytes);
+          buf.set(layers[l], l * layerElems);
         }
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
@@ -2262,29 +2370,30 @@ export class CanvasSurfaceManager {
         gl.texImage3D(
           gl.TEXTURE_2D_ARRAY,
           0,
-          gl.RGBA8,
+          isF16 ? gl.RGBA16F : gl.RGBA8,
           this.width,
           this.height,
           nLayers,
           0,
           gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          packed
+          isF16 ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
+          buf
         );
         gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
       };
 
       const prevFlipY = !!gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
-      uploadArray(this._glColorTex, this.colorLayers);
-      uploadArray(this._glMapTex, this.mapLayers);
-      uploadArray(this._glPoreTex, this.poreLayers || this.mapLayers);
+      uploadArray(this._glColorTex, this.colorLayers, false);
+      uploadArray(this._glMapTex, hasF16 ? this.mapF16Layers : this.mapLayers, hasF16);
+      uploadArray(this._glPoreTex, hasF16 ? this.poreF16Layers : (this.poreLayers || this.mapLayers), hasF16);
       if (prevFlipY) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       this._uploadedVersion = this.version;
       this._uploadedDebrisVersion = this.debrisVersion;
+      this._uploadedIsF16 = hasF16;
     } else if (this._uploadedDebrisVersion !== this.debrisVersion && this.colorLayers.length >= 2) {
-      const uploadDebrisSlice = (tex, bytes) => {
+      const uploadDebrisSlice = (tex, data, isF16) => {
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -2298,15 +2407,16 @@ export class CanvasSurfaceManager {
           this.height,
           1,
           gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          bytes
+          isF16 ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
+          data
         );
         gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
       };
       const prevFlipY = !!gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
-      uploadDebrisSlice(this._glColorTex, this.colorLayers[1]);
-      uploadDebrisSlice(this._glMapTex, this.mapLayers[1]);
-      uploadDebrisSlice(this._glPoreTex, this.poreLayers[1] || this.mapLayers[1]);
+      const useF16 = this._uploadedIsF16 && this.mapF16Layers && this.mapF16Layers[1] && this.poreF16Layers && this.poreF16Layers[1];
+      uploadDebrisSlice(this._glColorTex, this.colorLayers[1], false);
+      uploadDebrisSlice(this._glMapTex, useF16 ? this.mapF16Layers[1] : this.mapLayers[1], useF16);
+      uploadDebrisSlice(this._glPoreTex, useF16 ? this.poreF16Layers[1] : (this.poreLayers[1] || this.mapLayers[1]), useF16);
       if (prevFlipY) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);

@@ -577,7 +577,6 @@ export class GPURenderer {
       this._lazyVbo = null;
       this._lazyVersion = -1;
       this._lazyVertCount = 0;
-      this.sumiOverlay = null;
       this.canvas.style.display = 'none';
       if (this.engine) {
         if (typeof this.engine._resetInteractionState === 'function') {
@@ -654,7 +653,6 @@ export class GPURenderer {
     this.smudgeOverlay = null;
     this.liquifySolver = null;
     this.sumiSolver = null;
-    this.sumiOverlay = null;
     this.eraserSolver = null;
     this.mainBrushSolver = null;
     this.wireframeSolver = null;
@@ -769,8 +767,6 @@ export class GPURenderer {
       u_surfacePatchMix: gl.getUniformLocation(this.quadProgram, 'u_surfacePatchMix'),
       u_surfaceSeed: gl.getUniformLocation(this.quadProgram, 'u_surfaceSeed'),
       u_surfaceDebrisOffMask: gl.getUniformLocation(this.quadProgram, 'u_surfaceDebrisOffMask'),
-      u_surfaceDebrisInvScale: gl.getUniformLocation(this.quadProgram, 'u_surfaceDebrisInvScale'),
-      u_surfaceDebrisSpread: gl.getUniformLocation(this.quadProgram, 'u_surfaceDebrisSpread'),
       u_ccLut: gl.getUniformLocation(this.quadProgram, 'u_ccLut'),
       u_ccActive: gl.getUniformLocation(this.quadProgram, 'u_ccActive'),
       u_ccLutSize: gl.getUniformLocation(this.quadProgram, 'u_ccLutSize'),
@@ -1220,6 +1216,14 @@ export class GPURenderer {
     if (this._selTileTexMap) {
       this._selTileTexMap.clear();
     }
+    if (this._workSelMasks) {
+      this._workSelMasks.forEach((entry) => {
+        if (entry) {
+          entry.lastKey = null;
+          entry.lastPathRef = null;
+        }
+      });
+    }
     this._selCacheVer = -1;
     this._selCachePathRef = null;
     this._selCacheTexVer = -1;
@@ -1263,11 +1267,10 @@ export class GPURenderer {
         u_solid: gl.getUniformLocation(this._selMaskProg, 'u_solid')
       };
     }
-    if (!this._workSelMask || this._workSelMaskSize !== workSize) {
-      if (this._workSelMask) {
-        if (this._workSelMask.fbo) gl.deleteFramebuffer(this._workSelMask.fbo);
-        if (this._workSelMask.tex) gl.deleteTexture(this._workSelMask.tex);
-      }
+    if (!this._workSelMasks) {
+      this._workSelMasks = new Map();
+    }
+    if (!this._workSelMasks.has(workSize)) {
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1279,8 +1282,7 @@ export class GPURenderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      this._workSelMask = { tex, fbo };
-      this._workSelMaskSize = workSize;
+      this._workSelMasks.set(workSize, { tex, fbo, lastKey: null, lastPathRef: null });
     }
     if (!this._stencilMaskProg) {
       const stVsSrc = `#version 300 es
@@ -1487,6 +1489,15 @@ export class GPURenderer {
     if (!gl || gl.isContextLost() || !this.vao || !this._ensureWorkSelectionMaskPipeline(workSize)) {
       return { mode: 'none', tex: null, rect: null };
     }
+    const workEntry = this._workSelMasks.get(workSize);
+    if (!workEntry) {
+      return { mode: 'none', tex: null, rect: null };
+    }
+
+    const maskRenderKey = `${workX},${workY},${boxW},${boxH}|${ver}|${stVer}|${texVer}|${hasTexMask ? `${texP.shapeIdx},${texP.density},${texP.gridSize}` : ''}`;
+    if (workEntry.lastPathRef === pathRef && workEntry.lastKey === maskRenderKey) {
+      return { mode: 'mask', tex: workEntry.tex, rect: [workX, workY, workSize, workSize] };
+    }
 
     if (hasPath && !allInside) {
       // Lazily upload only touched boundary 256x256 tiles to GPU
@@ -1513,7 +1524,7 @@ export class GPURenderer {
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(0, 0, boxW, boxH);
     gl.viewport(0, 0, workSize, workSize);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._workSelMask.fbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, workEntry.fbo);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
@@ -1604,7 +1615,9 @@ export class GPURenderer {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.activeTexture(gl.TEXTURE0);
 
-    return { mode: 'mask', tex: this._workSelMask.tex, rect: [workX, workY, workSize, workSize] };
+    workEntry.lastKey = maskRenderKey;
+    workEntry.lastPathRef = pathRef;
+    return { mode: 'mask', tex: workEntry.tex, rect: [workX, workY, workSize, workSize] };
   }
 
   markChunkStrokeDirty(chunk, active = true, dirtyRect = null) {
@@ -1694,7 +1707,6 @@ export class GPURenderer {
     this.airOverlay = null;
     this.fluidOverlay = null;
     this.smudgeOverlay = null;
-    this.sumiOverlay = null;
     this._pendingSumiPores = null;
     if (this.airSolver?.resetProjectState) this.airSolver.resetProjectState(prevProjId);
     if (this.fluidSolver?.resetProjectState) this.fluidSolver.resetProjectState(prevProjId);
@@ -1726,11 +1738,12 @@ export class GPURenderer {
       gl.deleteTexture(this.selectionTexture);
       this.selectionTexture = null;
     }
-    if (aggressive && !this.engine?.activeSelectionPath && !this.engine?.stencilManager?.isMaskActive?.() && this._workSelMask) {
-      if (this._workSelMask.fbo) gl.deleteFramebuffer(this._workSelMask.fbo);
-      if (this._workSelMask.tex) gl.deleteTexture(this._workSelMask.tex);
-      this._workSelMask = null;
-      this._workSelMaskSize = 0;
+    if (aggressive && !this.engine?.activeSelectionPath && !this.engine?.stencilManager?.isMaskActive?.() && !this.engine?.textureModeEnabled && this._workSelMasks && this._workSelMasks.size > 0) {
+      this._workSelMasks.forEach((entry) => {
+        if (entry?.fbo) gl.deleteFramebuffer(entry.fbo);
+        if (entry?.tex) gl.deleteTexture(entry.tex);
+      });
+      this._workSelMasks.clear();
     }
     const opts = { aggressive };
     this.airSolver?.trimPooledResources?.(opts);
@@ -1796,11 +1809,12 @@ export class GPURenderer {
       this.selectionTexture = null;
     }
     this.clearSelectionMaskCache();
-    if (this._workSelMask) {
-      if (this._workSelMask.fbo) this.gl.deleteFramebuffer(this._workSelMask.fbo);
-      if (this._workSelMask.tex) this.gl.deleteTexture(this._workSelMask.tex);
-      this._workSelMask = null;
-      this._workSelMaskSize = 0;
+    if (this._workSelMasks && this._workSelMasks.size > 0) {
+      this._workSelMasks.forEach((entry) => {
+        if (entry?.fbo) this.gl.deleteFramebuffer(entry.fbo);
+        if (entry?.tex) this.gl.deleteTexture(entry.tex);
+      });
+      this._workSelMasks.clear();
     }
     if (this._selMaskProg) {
       this.gl.deleteProgram(this._selMaskProg);
@@ -1855,7 +1869,6 @@ export class GPURenderer {
       this.sumiSolver.dispose();
       this.sumiSolver = null;
     }
-    this.sumiOverlay = null;
     this._pendingSumiPores = null;
     if (this.eraserSolver) {
       this.eraserSolver.dispose();
@@ -2032,7 +2045,6 @@ export class GPURenderer {
     }
 
     const activePaintOverlay = !!(
-      (this.sumiOverlay && this.sumiOverlay.active && this.sumiOverlay.tex) ||
       (this.airOverlay && this.airOverlay.active && this.airOverlay.tex) ||
       (this.fluidOverlay && this.fluidOverlay.active && this.fluidOverlay.tex) ||
       (this.smudgeOverlay && this.smudgeOverlay.active && this.smudgeOverlay.tex) ||
@@ -2387,8 +2399,6 @@ export class GPURenderer {
     gl.uniform1f(this.quadLocs.u_surfacePatchMix, surfUniforms.patchMix ?? 0.58);
     gl.uniform1f(this.quadLocs.u_surfaceSeed, surfUniforms.seed ?? 1337);
     gl.uniform1f(this.quadLocs.u_surfaceDebrisOffMask, surfUniforms.debrisOffMask ?? 0.0);
-    gl.uniform1f(this.quadLocs.u_surfaceDebrisInvScale, surfUniforms.debrisInvScale ?? (1.0 / 380.0));
-    gl.uniform1f(this.quadLocs.u_surfaceDebrisSpread, surfUniforms.debrisSpread ?? 0.45);
 
     // 2. Static Mode: Drop Shadow, Brutalist Border, and Paper/Material Surface
     //    Infinite Mode: Full-viewport tiled material quad (if active & visible)
@@ -2586,10 +2596,9 @@ export class GPURenderer {
       gl.uniform1i(this.quadLocs.u_bw, layerBw ? 1 : 0);
 
       const activeOverlay = (layer === engine.activeLayer)
-        ? (this.sumiOverlay && this.sumiOverlay.active && this.sumiOverlay.tex ? this.sumiOverlay
-          : (this.airOverlay && this.airOverlay.active && this.airOverlay.tex ? this.airOverlay
-            : (this.fluidOverlay && this.fluidOverlay.active && this.fluidOverlay.tex ? this.fluidOverlay
-              : (this.smudgeOverlay && this.smudgeOverlay.active && this.smudgeOverlay.tex ? this.smudgeOverlay : null))))
+        ? (this.airOverlay && this.airOverlay.active && this.airOverlay.tex ? this.airOverlay
+          : (this.fluidOverlay && this.fluidOverlay.active && this.fluidOverlay.tex ? this.fluidOverlay
+            : (this.smudgeOverlay && this.smudgeOverlay.active && this.smudgeOverlay.tex ? this.smudgeOverlay : null)))
         : null;
       const exX = activeOverlay ? (activeOverlay.exX ?? activeOverlay.x) : 0;
       const exY = activeOverlay ? (activeOverlay.exY ?? activeOverlay.y) : 0;

@@ -503,7 +503,7 @@ void main() {
 
   vec2 wp = u_simOrigin + gl_FragCoord.xy;
   float selA = selMaskAlpha(wp);
-  if (selA <= 0.004) {
+  if (selA <= 0.004 || (u_alphaLock == 1 && srcP.a <= 0.004)) {
     outPaint = srcP;
     outState = srcS;
     return;

@@ -22,6 +22,37 @@ export function smoothstep(e0, e1, x) {
   return t * t * (3.0 - 2.0 * t);
 }
 
+const _f32HalfBuf = new Float32Array(1);
+const _u32HalfBuf = new Uint32Array(_f32HalfBuf.buffer);
+
+function floatToHalfBits(val) {
+  _f32HalfBuf[0] = val;
+  const x = _u32HalfBuf[0];
+  const sign = (x >>> 16) & 0x8000;
+  let mantissa = x & 0x007fffff;
+  const exp = (x >>> 23) & 0xff;
+  if (exp === 0xff) {
+    return mantissa ? (sign | 0x7e00) : (sign | 0x7c00);
+  }
+  const newExp = exp - 112;
+  if (newExp >= 31) {
+    return sign | 0x7c00;
+  }
+  if (newExp <= 0) {
+    if (newExp < -10) return sign;
+    mantissa = (mantissa | 0x00800000) >>> (1 - newExp);
+    if (mantissa & 0x00001000) mantissa += 0x00002000;
+    return sign | (mantissa >>> 13);
+  }
+  if (mantissa & 0x00001000) {
+    mantissa += 0x00002000;
+    if (mantissa & 0x00800000) {
+      return sign | ((newExp + 1) << 10);
+    }
+  }
+  return sign | (newExp << 10) | (mantissa >>> 13);
+}
+
 function hash2i(ix, iy, seed) {
   let h = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041)) | 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177);
@@ -2137,6 +2168,8 @@ export function synthesizeCreatorSurface(recipeInput, opts = {}) {
   const colorRgba = new Uint8Array(len * 4);
   const mapRgba = new Uint8Array(len * 4);
   const poreRgba = new Uint8Array(len * 4);
+  const mapF16 = new Uint16Array(len * 4);
+  const poreF16 = new Uint16Array(len * 4);
   const slopeGain = (2.4 * r.reliefGain) * (res < 512 ? 0.85 : 1.0);
   const shadeStrength = 0.22 * r.reliefGain;
 
@@ -2167,18 +2200,30 @@ export function synthesizeCreatorSurface(recipeInput, opts = {}) {
       const gy = ((bl + 2.0 * bc + br) - (tl + 2.0 * tc + trH)) * 0.25 * slopeGain;
 
       const cavity = clamp01(Math.max(crackBuf[idx], smoothstep(0.46, 0.06, h) * 0.80));
+      const gxNorm = clamp01(gx * 0.5 + 0.5);
+      const gyNorm = clamp01(gy * 0.5 + 0.5);
 
       mapRgba[idx4] = clampByte(h * 255.0);
-      mapRgba[idx4 + 1] = clampByte(clamp01(gx * 0.5 + 0.5) * 255.0);
-      mapRgba[idx4 + 2] = clampByte(clamp01(gy * 0.5 + 0.5) * 255.0);
+      mapRgba[idx4 + 1] = clampByte(gxNorm * 255.0);
+      mapRgba[idx4 + 2] = clampByte(gyNorm * 255.0);
       mapRgba[idx4 + 3] = clampByte(cavity * 255.0);
+      mapF16[idx4] = floatToHalfBits(h);
+      mapF16[idx4 + 1] = floatToHalfBits(gxNorm);
+      mapF16[idx4 + 2] = floatToHalfBits(gyNorm);
+      mapF16[idx4 + 3] = floatToHalfBits(cavity);
 
       const fib = clamp01(fiberBuf[idx]);
       const openPore = clamp01(poreBuf[idx]);
+      const pBlock = clamp01(fib * 0.72 + (1.0 - openPore) * 0.28);
+      const pDepth = clamp01(0.45 + (fib - 0.5) * 0.65 - cavity * 0.12);
       poreRgba[idx4] = clampByte(fib * 255.0);
       poreRgba[idx4 + 1] = clampByte(openPore * 255.0);
-      poreRgba[idx4 + 2] = clampByte(clamp01(fib * 0.72 + (1.0 - openPore) * 0.28) * 255.0);
-      poreRgba[idx4 + 3] = clampByte(clamp01(0.45 + (fib - 0.5) * 0.65 - cavity * 0.12) * 255.0);
+      poreRgba[idx4 + 2] = clampByte(pBlock * 255.0);
+      poreRgba[idx4 + 3] = clampByte(pDepth * 255.0);
+      poreF16[idx4] = floatToHalfBits(fib);
+      poreF16[idx4 + 1] = floatToHalfBits(openPore);
+      poreF16[idx4 + 2] = floatToHalfBits(pBlock);
+      poreF16[idx4 + 3] = floatToHalfBits(pDepth);
 
       const ndotl = -gx * 0.65 - gy * 0.76;
       const hDetail = h - macroHeight[idx];
@@ -2198,6 +2243,8 @@ export function synthesizeCreatorSurface(recipeInput, opts = {}) {
     colorRgba,
     mapRgba,
     poreRgba,
+    mapF16,
+    poreF16,
     genMs: Math.round((tEnd - tStart) * 10) / 10
   };
 }
@@ -2623,6 +2670,8 @@ function synthesizePaperSurface(r, opts = {}) {
   const colorRgba = new Uint8Array(len * 4);
   const mapRgba = new Uint8Array(len * 4);
   const poreRgba = new Uint8Array(len * 4);
+  const mapF16 = new Uint16Array(len * 4);
+  const poreF16 = new Uint16Array(len * 4);
   const pressSlopeScale = 1.0 - effectivePress * 0.42;
   const slopeGain = (2.3 * r.reliefGain * pressSlopeScale) * (res < 512 ? 0.85 : 1.0);
   const shadeStrength = 0.21 * r.reliefGain * pressSlopeScale;
@@ -2654,18 +2703,30 @@ function synthesizePaperSurface(r, opts = {}) {
       const gy = ((bl + 2.0 * bc + br) - (tl + 2.0 * tc + trH)) * 0.25 * slopeGain;
 
       const cavity = clamp01(Math.max(crackBuf[idx], smoothstep(0.42, 0.06, h) * 0.72));
+      const gxNorm = clamp01(gx * 0.5 + 0.5);
+      const gyNorm = clamp01(gy * 0.5 + 0.5);
 
       mapRgba[idx4] = clampByte(h * 255.0);
-      mapRgba[idx4 + 1] = clampByte(clamp01(gx * 0.5 + 0.5) * 255.0);
-      mapRgba[idx4 + 2] = clampByte(clamp01(gy * 0.5 + 0.5) * 255.0);
+      mapRgba[idx4 + 1] = clampByte(gxNorm * 255.0);
+      mapRgba[idx4 + 2] = clampByte(gyNorm * 255.0);
       mapRgba[idx4 + 3] = clampByte(cavity * 255.0);
+      mapF16[idx4] = floatToHalfBits(h);
+      mapF16[idx4 + 1] = floatToHalfBits(gxNorm);
+      mapF16[idx4 + 2] = floatToHalfBits(gyNorm);
+      mapF16[idx4 + 3] = floatToHalfBits(cavity);
 
       const fib = clamp01(fiberBuf[idx]);
       const openPore = clamp01(poreBuf[idx]);
+      const pBlock = clamp01(fib * 0.68 + (1.0 - openPore) * 0.32);
+      const pDepth = clamp01(0.45 + (fib - 0.5) * 0.60 - cavity * 0.10);
       poreRgba[idx4] = clampByte(fib * 255.0);
       poreRgba[idx4 + 1] = clampByte(openPore * 255.0);
-      poreRgba[idx4 + 2] = clampByte(clamp01(fib * 0.68 + (1.0 - openPore) * 0.32) * 255.0);
-      poreRgba[idx4 + 3] = clampByte(clamp01(0.45 + (fib - 0.5) * 0.60 - cavity * 0.10) * 255.0);
+      poreRgba[idx4 + 2] = clampByte(pBlock * 255.0);
+      poreRgba[idx4 + 3] = clampByte(pDepth * 255.0);
+      poreF16[idx4] = floatToHalfBits(fib);
+      poreF16[idx4 + 1] = floatToHalfBits(openPore);
+      poreF16[idx4 + 2] = floatToHalfBits(pBlock);
+      poreF16[idx4 + 3] = floatToHalfBits(pDepth);
 
       const ndotl = -gx * 0.65 - gy * 0.76;
       const hDetail = h - macroHeight[idx];
@@ -2685,6 +2746,8 @@ function synthesizePaperSurface(r, opts = {}) {
     colorRgba,
     mapRgba,
     poreRgba,
+    mapF16,
+    poreF16,
     genMs: Math.round((tEnd - tStart) * 10) / 10
   };
 }
@@ -3131,6 +3194,8 @@ function synthesizeOtherSurface(r, opts = {}) {
   const colorRgba = new Uint8Array(len * 4);
   const mapRgba = new Uint8Array(len * 4);
   const poreRgba = new Uint8Array(len * 4);
+  const mapF16 = new Uint16Array(len * 4);
+  const poreF16 = new Uint16Array(len * 4);
   const polishDamp = 1.0 - polishAmp * 0.65;
   const slopeGain = (2.35 * r.reliefGain * polishDamp) * (res < 512 ? 0.85 : 1.0);
   const shadeStrength = (0.20 * r.reliefGain) * (1.0 - polishAmp * 0.45);
@@ -3162,18 +3227,30 @@ function synthesizeOtherSurface(r, opts = {}) {
       const gy = ((bl + 2.0 * bc + br) - (tl + 2.0 * tc + trH)) * 0.25 * slopeGain;
 
       const cavity = clamp01(Math.max(crackBuf[idx], smoothstep(0.40, 0.06, h) * 0.68));
+      const gxNorm = clamp01(gx * 0.5 + 0.5);
+      const gyNorm = clamp01(gy * 0.5 + 0.5);
 
       mapRgba[idx4] = clampByte(h * 255.0);
-      mapRgba[idx4 + 1] = clampByte(clamp01(gx * 0.5 + 0.5) * 255.0);
-      mapRgba[idx4 + 2] = clampByte(clamp01(gy * 0.5 + 0.5) * 255.0);
+      mapRgba[idx4 + 1] = clampByte(gxNorm * 255.0);
+      mapRgba[idx4 + 2] = clampByte(gyNorm * 255.0);
       mapRgba[idx4 + 3] = clampByte(cavity * 255.0);
+      mapF16[idx4] = floatToHalfBits(h);
+      mapF16[idx4 + 1] = floatToHalfBits(gxNorm);
+      mapF16[idx4 + 2] = floatToHalfBits(gyNorm);
+      mapF16[idx4 + 3] = floatToHalfBits(cavity);
 
       const fib = clamp01(fiberBuf[idx]);
       const openPore = clamp01(poreBuf[idx]);
+      const pBlock = clamp01(fib * 0.65 + (1.0 - openPore) * 0.35);
+      const pDepth = clamp01(0.45 + (fib - 0.5) * 0.60 - cavity * 0.10);
       poreRgba[idx4] = clampByte(fib * 255.0);
       poreRgba[idx4 + 1] = clampByte(openPore * 255.0);
-      poreRgba[idx4 + 2] = clampByte(clamp01(fib * 0.65 + (1.0 - openPore) * 0.35) * 255.0);
-      poreRgba[idx4 + 3] = clampByte(clamp01(0.45 + (fib - 0.5) * 0.60 - cavity * 0.10) * 255.0);
+      poreRgba[idx4 + 2] = clampByte(pBlock * 255.0);
+      poreRgba[idx4 + 3] = clampByte(pDepth * 255.0);
+      poreF16[idx4] = floatToHalfBits(fib);
+      poreF16[idx4 + 1] = floatToHalfBits(openPore);
+      poreF16[idx4 + 2] = floatToHalfBits(pBlock);
+      poreF16[idx4 + 3] = floatToHalfBits(pDepth);
 
       const ndotl = -gx * 0.65 - gy * 0.76;
       const hDetail = h - macroHeight[idx];
@@ -3195,6 +3272,8 @@ function synthesizeOtherSurface(r, opts = {}) {
     colorRgba,
     mapRgba,
     poreRgba,
+    mapF16,
+    poreF16,
     genMs: Math.round((tEnd - tStart) * 10) / 10
   };
 }

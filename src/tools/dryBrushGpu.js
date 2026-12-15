@@ -491,15 +491,15 @@ ${DRY_HEIGHTFIELD_GLSL}
 
 out vec4 outSim;
 
-bool isWorldInSel(vec2 wp) {
-  if (u_hasSelMask == 0) return true;
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
   vec2 mUv = (wp - u_selMaskRect.xy) / max(u_selMaskRect.zw, vec2(1.0));
-  if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0) return false;
-  return texture(u_selMask, mUv).a >= 0.5;
+  if (mUv.x < 0.0 || mUv.y < 0.0 || mUv.x > 1.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
 }
 
 void dryAccumTap(vec2 wp, float weight, vec2 invWork, inout vec4 accum, inout float totalW) {
-  if (isWorldInSel(wp)) {
+  if (selMaskAlpha(wp) > 0.01) {
     vec2 uv = clamp((wp - u_workOrigin) * invWork, u_uvClamp.xy, u_uvClamp.zw);
     accum += texture(u_simPrev, uv) * weight;
     totalW += weight;
@@ -517,6 +517,7 @@ vec4 dryBlendSmudgeToAlpha(vec4 sim, vec3 sCol, float srcA, float outA, float sm
 
 void main() {
   vec4 sim = texture(u_simPrev, v_uv);
+  vec4 origSim = sim;
   vec4 st = texture(u_stamp, v_uv); // r=solidDeposit, g=contact, b=dustDeposit, a=shapeMask
 
   // Subtract previous batch's exact end-cap overlap so continuous strokes NEVER leave periodic join dots
@@ -533,7 +534,8 @@ void main() {
   }
 
   vec2 worldPos = u_workOrigin + gl_FragCoord.xy;
-  if (!isWorldInSel(worldPos)) {
+  float selA = selMaskAlpha(worldPos);
+  if (selA <= 0.004) {
     outSim = sim;
     return;
   }
@@ -551,7 +553,9 @@ void main() {
         sim = vec4(clamp(sim.rgb * (nextA / sim.a), 0.0, nextA), nextA);
       }
     }
-    outSim = clamp(sim, 0.0, 1.0);
+    sim = clamp(mix(origSim, sim, selA), 0.0, 1.0);
+    sim.rgb = min(sim.rgb, vec3(sim.a));
+    outSim = sim;
     return;
   }
 
@@ -704,7 +708,7 @@ void main() {
   }
 
   if (u_drySubMode == 1) {
-    sim = clamp(sim, 0.0, 1.0);
+    sim = clamp(mix(origSim, sim, selA), 0.0, 1.0);
     sim.rgb = min(sim.rgb, vec3(sim.a));
     outSim = sim;
     return;
@@ -764,7 +768,7 @@ void main() {
     }
   }
 
-  sim = clamp(sim, 0.0, 1.0);
+  sim = clamp(mix(origSim, sim, selA), 0.0, 1.0);
   sim.rgb = min(sim.rgb, vec3(sim.a));
   outSim = sim;
 }
@@ -975,6 +979,7 @@ export class GpuDryBrushSolver {
     this._pipelinesWarmed = false;
     this._pendingProgs = new Map();
     this._initPromise = null;
+    this.useFloat = false;
     this.active = false;
 
     this.activeTiles = new Map();
@@ -1079,7 +1084,7 @@ export class GpuDryBrushSolver {
     return this._programSpecs;
   }
 
-  _makeTexFBO(w, h, linear = true) {
+  _makeTexFBO(w, h, useFloat = false, linear = true) {
     const gl = this.gl;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -1088,7 +1093,11 @@ export class GpuDryBrushSolver {
     const filter = linear ? gl.LINEAR : gl.NEAREST;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    if (useFloat) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
 
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -1125,15 +1134,29 @@ export class GpuDryBrushSolver {
     const gl = this.gl;
     if (!gl || gl.isContextLost()) return false;
 
-    this.workOrig = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true);
-    this.workSimA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true);
-    this.workSimB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true);
-    this.workStamp = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false);
-    this.workJoinCap = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false);
-    this.workOut = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true);
-    this.stumpTexA = this._makeTexFBO(STUMP_SIZE, STUMP_SIZE, true);
-    this.stumpTexB = this._makeTexFBO(STUMP_SIZE, STUMP_SIZE, true);
-    this.tileCommitStraight = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false);
+    const hasColorFloat = !!gl.getExtension('EXT_color_buffer_float');
+    const hasHalfFloat = hasColorFloat || !!gl.getExtension('EXT_color_buffer_half_float');
+    gl.getExtension('EXT_float_blend');
+    let useFloat = false;
+    if (hasHalfFloat) {
+      const probe = this._makeTexFBO(4, 4, true, true);
+      if (probe) {
+        useFloat = true;
+        gl.deleteFramebuffer(probe.fbo);
+        gl.deleteTexture(probe.tex);
+      }
+    }
+    this.useFloat = useFloat;
+
+    this.workOrig = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
+    this.workSimA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
+    this.workSimB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
+    this.workStamp = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
+    this.workJoinCap = this._makeTexFBO(WORK_SIZE, WORK_SIZE, useFloat, true);
+    this.workOut = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
+    this.stumpTexA = this._makeTexFBO(STUMP_SIZE, STUMP_SIZE, useFloat, true);
+    this.stumpTexB = this._makeTexFBO(STUMP_SIZE, STUMP_SIZE, useFloat, true);
+    this.tileCommitStraight = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, false);
     this.chunkBlitFbo = gl.createFramebuffer();
     this.dummyTex = this._makeDummyTex();
 
@@ -1269,8 +1292,8 @@ export class GpuDryBrushSolver {
   }
 
   _allocTileGpu() {
-    const orig = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false);
-    const sim = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false);
+    const orig = this._makeTexFBO(TILE_SIZE, TILE_SIZE, this.useFloat, true);
+    const sim = this._makeTexFBO(TILE_SIZE, TILE_SIZE, this.useFloat, true);
     if (!orig || !sim) {
       const gl = this.gl;
       if (orig) { gl.deleteFramebuffer(orig.fbo); gl.deleteTexture(orig.tex); }

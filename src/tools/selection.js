@@ -1359,7 +1359,7 @@ export function getSelectionBounds(path) {
         if (sb.maxY > maxY) maxY = sb.maxY;
     }
     if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return null;
-    return { minX, minY, maxX, maxY };
+    return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
 }
 
 function _computePathTopoKey(norm) {

@@ -244,7 +244,7 @@ void main() {
 
   vec2 worldPos = u_simOrigin + gl_FragCoord.xy;
   float selA = selMaskAlpha(worldPos);
-  if (selA <= 0.004) {
+  if (selA <= 0.004 || (u_alphaLock == 1 && srcP.a <= 0.004)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -355,8 +355,8 @@ void main() {
   if (m > 0.005) {
     vec2 uv1 = clamp(v_uv - vel * w * u_texel, u_uvClamp.xy, u_uvClamp.zw);
     vec2 uv2 = clamp(v_uv - sDir * (u_lagDistBase * slipVelMult * w) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-    bool in1 = inSelWorld(u_simOrigin + uv1 * 1024.0);
-    bool in2 = inSelWorld(u_simOrigin + uv2 * 1024.0);
+    bool in1 = inSelWorld(u_simOrigin + uv1 * 1024.0) && (u_alphaLock == 0 || texture(u_paint, uv1).a > 0.004);
+    bool in2 = inSelWorld(u_simOrigin + uv2 * 1024.0) && (u_alphaLock == 0 || texture(u_paint, uv2).a > 0.004);
     vec4 advP1 = in1 ? texture(u_paint, uv1) : srcP;
     vec4 advP2 = in2 ? texture(u_paint, uv2) : srcP;
     float advH1 = in1 ? texture(u_state, uv1).r : srcS.r;
@@ -509,7 +509,7 @@ void main() {
   vec4 srcS = texture(u_state, v_uv);
   vec2 wp = u_simOrigin + gl_FragCoord.xy;
   float selA = selMaskAlpha(wp);
-  if (selA <= 0.004) {
+  if (selA <= 0.004 || (u_alphaLock == 1 && srcP.a <= 0.004)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -876,16 +876,17 @@ export class GpuFluidSolver {
 
     this.workStateA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
     this.workStateB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
-    this.workPaintA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
-    this.workPaintB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
-    this.workLit = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
+    this.workPaintA = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
+    this.workPaintB = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
+    this.workLit = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
+    this.workCommit = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, false);
 
     this.carriedA = this._makeTexFBO(1, 1, false, false);
     this.carriedB = this._makeTexFBO(1, 1, false, false);
     this.chunkBlitFbo = gl.createFramebuffer();
 
     if (!this.workStateA || !this.workStateB || !this.workPaintA || !this.workPaintB ||
-        !this.workLit || !this.carriedA || !this.carriedB || !this.chunkBlitFbo) {
+        !this.workLit || !this.workCommit || !this.carriedA || !this.carriedB || !this.chunkBlitFbo) {
       this.dispose();
       return false;
     }
@@ -1254,8 +1255,8 @@ export class GpuFluidSolver {
   }
 
   _allocTileGpu() {
-    const paint = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, false);
-    const state = this._makeTexFBO(TILE_SIZE, TILE_SIZE, true, false);
+    const paint = this._makeTexFBO(TILE_SIZE, TILE_SIZE, true, true);
+    const state = this._makeTexFBO(TILE_SIZE, TILE_SIZE, true, true);
     if (!paint || !state) {
       const gl = this.gl;
       if (paint) { gl.deleteFramebuffer(paint.fbo); gl.deleteTexture(paint.tex); }
@@ -1950,8 +1951,6 @@ export class GpuFluidSolver {
 
     const layer = engine.activeLayer;
     const projId = (engine && engine.currentProjectId) ? engine.currentProjectId : 'default';
-    const layerSet = engine.layerSettings ? engine.layerSettings[layer] : null;
-    const alphaLock = !!(layerSet && layerSet.alphaLock);
     const { isShading, depthRatio, glossRatio, heightShield = 0.65, speedHeightMod = 1.0 } = this.lastShadeParams;
     const doShade = (isShading && (depthRatio > 0.005 || glossRatio > 0.005)) ? 1 : 0;
     const texel = 1.0 / WORK_SIZE;
@@ -2023,7 +2022,7 @@ export class GpuFluidSolver {
           const dirtyRectPx = { x: pxMinX, y: pxMinY, w: pxW, h: pxH };
           this._ensureBackedUp(engine, chunk, cx, cy, undefined, dirtyRectPx, false);
           if (chunk.isEmpty) chunk.isEmpty[layer] = false;
-          const keepGpuClean = !!(chunk.gpuTextures && chunk.gpuTextures[layer] && !hasActivePaintMask(engine));
+          const keepGpuClean = !!(chunk.gpuTextures && chunk.gpuTextures[layer]);
           engine._markDirty(id, layer, false, false, false, keepGpuClean, dirtyRectPx);
 
           if (queue && keepGpuClean) {
@@ -2155,17 +2154,18 @@ export class GpuFluidSolver {
           gl.drawArrays(gl.TRIANGLES, 0, 6);
           gl.activeTexture(gl.TEXTURE0);
 
-          // Unpremultiply workLit 1:1 into workPaintA at [1, 1, rw, rh]
+          // Unpremultiply workLit 1:1 into RGBA8 workCommit at [1, 1, rw, rh]
+          if (!this.workCommit) return null;
           gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
           gl.scissor(1, 1, rw, rh);
-          gl.bindFramebuffer(gl.FRAMEBUFFER, this.workPaintA.fbo);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.workCommit.fbo);
           gl.useProgram(this.progUnpremult);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, this.workLit.tex);
           gl.uniform1i(this.unpremultLocs.u_tex, 0);
           gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-          return { readX: 1, readY: 1, fbo: this.workPaintA.fbo };
+          return { readX: 1, readY: 1, fbo: this.workCommit.fbo };
         },
         writeBytes: (eng, u8, w, h, _job, q) => {
           const canvas = q.putReadBytesToScratch(u8, w, h);
@@ -2181,16 +2181,12 @@ export class GpuFluidSolver {
             ctx.beginPath();
             ctx.rect(0, 0, s.chunk.width, s.chunk.height);
             ctx.clip();
-            if (alphaLock) {
-              ctx.globalCompositeOperation = 'source-atop';
+            if (hasMask) {
+              applySelectionMaskToCtx(eng, ctx, s.lx + s.pxMinX / scale, s.ly + s.pxMinY / scale, s.pxMinX, s.pxMinY, s.pxW, s.pxH, scale, 'destination-out');
             } else {
-              if (hasMask) {
-                applySelectionMaskToCtx(eng, ctx, s.lx + s.pxMinX / scale, s.ly + s.pxMinY / scale, s.pxMinX, s.pxMinY, s.pxW, s.pxH, scale, 'destination-out');
-              } else {
-                ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
-              }
-              ctx.globalCompositeOperation = 'source-over';
+              ctx.clearRect(s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
             }
+            ctx.globalCompositeOperation = 'source-over';
             ctx.globalAlpha = 1.0;
             ctx.drawImage(canvas, s.ox - worldMinX, s.oy - worldMinY, s.ow, s.oh, s.ox - s.lx, s.oy - s.ly, s.ow, s.oh);
             ctx.restore();
@@ -2303,8 +2299,9 @@ export class GpuFluidSolver {
     };
     [
       this.workStateA, this.workStateB, this.workPaintA, this.workPaintB,
-      this.workLit, this.carriedA, this.carriedB
+      this.workLit, this.workCommit, this.carriedA, this.carriedB
     ].forEach(delTexFbo);
+    this.workCommit = null;
     if (this.mrtWorkA) gl.deleteFramebuffer(this.mrtWorkA);
     if (this.mrtWorkB) gl.deleteFramebuffer(this.mrtWorkB);
     if (this.chunkBlitFbo) gl.deleteFramebuffer(this.chunkBlitFbo);

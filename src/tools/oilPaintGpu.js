@@ -992,7 +992,7 @@ void main() {
 
   vec2 wp = u_simOrigin + gl_FragCoord.xy;
   float selA = selMaskAlpha(wp);
-  if (selA <= 0.004) {
+  if (selA <= 0.004 || (u_alphaLock == 1 && srcP.a <= 0.004)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -1374,7 +1374,7 @@ void main() {
   float dryThresh = clamp(0.34 + 0.59 * dryStage - u_pressure * 0.08, 0.26, 0.94);
   float toothThresh = mix(wetThresh, dryThresh, pow(dryStage, 0.78));
 
-  float toothEdge = mix(0.09, 0.032, smoothstep(0.15, 0.75, dryStage));
+  float toothEdge = mix(0.098, 0.058, smoothstep(0.15, 0.75, dryStage));
   float crispTooth = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, gripRelief);
   float valleyKeepFloor = mix(0.28, 0.0, smoothstep(0.06, 0.38, dryStage));
   float softTooth = valleyKeepFloor + (1.0 - valleyKeepFloor) * crispTooth;
@@ -1657,7 +1657,7 @@ void main() {
 
   vec2 wp = u_simOrigin + gl_FragCoord.xy;
   float selA = selMaskAlpha(wp);
-  if (selA <= 0.004) {
+  if (selA <= 0.004 || (u_alphaLock == 1 && srcP.a <= 0.004)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -2047,7 +2047,7 @@ void main() {
 
   float dryEff = pow(dryProg, 0.85) * mix(0.68, 1.0, toothActive);
   float toothThresh = mix(-0.10, 0.93, dryEff);
-  float toothEdge = mix(0.08, 0.042, smoothstep(0.15, 0.75, dryProg));
+  float toothEdge = mix(0.088, 0.056, smoothstep(0.15, 0.75, dryProg));
   float contactMask = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, knifeRelief);
   float cutPaintEngage = smoothstep(0.02, 0.22, srcP.a) * clamp(max(hitTall, cutContact), 0.0, 1.0);
   contactMask = max(contactMask, cutPaintEngage);
@@ -2205,7 +2205,7 @@ void main() {
   vec4 srcP = texture(u_paint, v_uv);
   vec4 srcS = texture(u_state, v_uv);
 
-  if (srcP.a <= 0.002 && srcS.r <= 0.002) {
+  if (srcP.a <= 0.002 && (u_alphaLock == 1 || srcS.r <= 0.002)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -2875,7 +2875,7 @@ export class GpuOilSolver {
     this.workOrigLit = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
     this.workLit = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
     this.workUnpremult = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, false);
-    this.workSurf = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, false);
+    this.workSurf = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
     this.packScratch = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, false);
 
     this.resA = this._makeTexFBO(MAX_CLUMPS, 4, true, false);
@@ -5726,10 +5726,11 @@ export class GpuOilSolver {
   }
 
   _writeLitTileToCanvas2D(engine, job, scratchCanvas) {
-    const { worldMinX, worldMinY, rw, rh, layer, alphaLock } = job;
+    const { worldMinX, worldMinY, rw, rh, layer } = job;
     if (!scratchCanvas) return;
 
-    if (engine.activeSelectionPath) {
+    const hasMask = hasActivePaintMask(engine);
+    if (hasMask) {
       const scratchCtx = scratchCanvas.getContext('2d');
       if (scratchCtx) {
         scratchCtx.save();
@@ -5778,16 +5779,12 @@ export class GpuOilSolver {
         ctx.beginPath();
         ctx.rect(0, 0, chunk.width, chunk.height);
         ctx.clip();
-        if (alphaLock) {
-          ctx.globalCompositeOperation = 'source-atop';
+        if (hasMask) {
+          applySelectionMaskToCtx(engine, ctx, lx + pxMinX / scale, ly + pxMinY / scale, pxMinX, pxMinY, pxW, pxH, scale, 'destination-out');
         } else {
-          if (engine.activeSelectionPath) {
-            applySelectionMaskToCtx(engine, ctx, lx + pxMinX / scale, ly + pxMinY / scale, pxMinX, pxMinY, pxW, pxH, scale, 'destination-out');
-          } else {
-            ctx.clearRect(ox - lx, oy - ly, ow, oh);
-          }
-          ctx.globalCompositeOperation = 'source-over';
+          ctx.clearRect(ox - lx, oy - ly, ow, oh);
         }
+        ctx.globalCompositeOperation = 'source-over';
         ctx.drawImage(scratchCanvas, ox - worldMinX, oy - worldMinY, ow, oh, ox - lx, oy - ly, ow, oh);
         ctx.restore();
 

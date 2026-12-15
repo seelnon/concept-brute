@@ -345,7 +345,6 @@ function createScratchEngine(realEngine, app, scratchChunk, gpuProxy) {
       sumiUseHeightmap: false,
       sumiHeightSource: 'surface',
       sumiQuality: realBrush.sumiQuality ?? sumiSettings.solverQuality ?? 3,
-      sumiZoomProject: false,
       sumiPauseWhilePainting: false,
       wireDensity: realBrush.wireDensity ?? 24,
       wireRange: realBrush.wireRange ?? 4.0,
@@ -860,7 +859,6 @@ function cleanupScratchResources(realEngine, scratchEngine, scratchChunk, realGr
       realGr.fluidOverlay = null;
       realGr.airOverlay = null;
       realGr.smudgeOverlay = null;
-      realGr.sumiOverlay = null;
     }
 
     restoreDefaultGlState(gl);
