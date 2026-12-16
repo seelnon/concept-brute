@@ -41,7 +41,8 @@ export const oilSettings = {
   stackHeight: true,    // Stack cumulative 2.5D impasto height across strokes
   shading: true,        // Real-time 3D Sobel impasto lighting
   heightShield: 65,     // Thick impasto shields paper texture (0..100%)
-  spatulaHold: 0        // Spatula Knife Auto Clean (0) <-> Hold Paint (1..10x)
+  spatulaHold: 0,       // Spatula Knife Auto Clean (0) <-> Hold Paint (1..10x)
+  spatulaPush: 10       // Spatula Paint Push / Liquify Bulldozer (0..100%, 10% = 1x, 100% = 10x)
 };
 
 export function syncOilSettingsFromTip(tipSettings) {
@@ -53,6 +54,7 @@ export function syncOilSettingsFromTip(tipSettings) {
   oilSettings.clumpSize = Math.max(25, Math.min(250, tipSettings.oilClumpSize ?? 100));
   oilSettings.loadSpan = tipSettings.oilLoadSpan ?? 750;
   oilSettings.spatulaHold = Math.max(0, Math.min(10, Math.round(tipSettings.oilSpatulaHold ?? 0)));
+  oilSettings.spatulaPush = Math.max(0, Math.min(100, tipSettings.oilSpatulaPush ?? 10));
   oilSettings.autoReload = mode === 'spatula'
     ? (oilSettings.spatulaHold <= 0)
     : (tipSettings.oilAutoReload !== undefined ? !!tipSettings.oilAutoReload : true);
@@ -850,12 +852,19 @@ export function updateOilSubtoolUI(mode, engine = null) {
   setElDisp('fluid-tip-depth-control', showClassicTipSliders ? 'block' : 'none');
   setElDisp('group-fluid-pressure-height', showClassicTipSliders ? '' : 'none');
   setElDisp('oil-spatula-hold-control', (isFluidToolActive && isSpatula) ? 'block' : 'none');
+  setElDisp('oil-spatula-push-control', (isFluidToolActive && isSpatula) ? 'block' : 'none');
 
   const spatulaHoldSlider = document.getElementById('slider-oil-spatula-hold');
   const spatulaHoldValEl = document.getElementById('val-oil-spatula-hold');
   const holdVal = Math.max(0, Math.min(10, Math.round(oilSettings.spatulaHold ?? 0)));
   if (spatulaHoldSlider) spatulaHoldSlider.value = String(holdVal);
   if (spatulaHoldValEl) spatulaHoldValEl.innerText = holdVal <= 0 ? 'AUTO CLEAN' : `${holdVal}x`;
+
+  const spatulaPushSlider = document.getElementById('slider-oil-spatula-push');
+  const spatulaPushValEl = document.getElementById('val-oil-spatula-push');
+  const pushVal = Math.max(0, Math.min(100, Math.round(oilSettings.spatulaPush ?? 10)));
+  if (spatulaPushSlider) spatulaPushSlider.value = String(pushVal);
+  if (spatulaPushValEl) spatulaPushValEl.innerText = `${pushVal}%`;
 
   const rowDeplete = document.getElementById('oil-row-deplete');
   if (rowDeplete) rowDeplete.style.display = activeMode === 'oil' ? 'block' : 'none';
@@ -1120,6 +1129,9 @@ export function startOilPaintStroke(engine, worldPos) {
     prevStepColor: { r: baseColor.r / 255.0, g: baseColor.g / 255.0, b: baseColor.b / 255.0 },
     totalDist: 0.0,
     hasPainted: false,
+    knifeTouchDone: false,
+    smoothKnifeCrush: null,
+    smoothKnifePressure: null,
     lastOpacity: worldPos.opacity ?? 1.0,
     lastPressure: worldPos.pressure ?? 1.0,
     curPressure: worldPos.pressure ?? 1.0,
@@ -1202,14 +1214,31 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
     ? Math.max(0.0, Math.min(2.0, engine?.brush?.pressureOpacityInfluence ?? 1.0))
     : 0.0;
   let pressureCrush = baseCrush;
+  let stepPressure = effPressure;
   if (crushSens > 0.01) {
     if (modeInt === 1) {
-      const knifePressMod = Math.min(1.0, Math.pow(effPressure, 0.85 * Math.max(0.30, Math.min(1.4, crushSens))));
+      const knifePressMod = Math.min(1.0, Math.pow(effPressure, 1.45 * Math.max(0.30, Math.min(1.4, crushSens))));
       pressureCrush = Math.max(0.0, Math.min(1.0, baseCrush * knifePressMod));
     } else {
       const pressPow = Math.pow(effPressure, 1.35 * Math.max(0.35, Math.min(1.6, crushSens)));
       pressureCrush = Math.max(0.0, Math.min(1.0, baseCrush * pressPow * Math.min(1.35, 0.35 + 0.65 * crushSens)));
     }
+  }
+  if (modeInt === 1) {
+    if (!ob.knifeTouchDone || ob.smoothKnifeCrush === null || ob.smoothKnifeCrush === undefined) {
+      ob.smoothKnifeCrush = pressureCrush;
+      ob.smoothKnifePressure = effPressure;
+    } else if (!isDab && dist > 0.001) {
+      const dampLen = Math.max(12.0, radius * 0.55);
+      const alpha = 1.0 - Math.exp(-safeDist / dampLen);
+      const maxRate = Math.max(0.004, safeDist / Math.max(36.0, radius * 1.40));
+      const dCrush = Math.max(-maxRate, Math.min(maxRate, (pressureCrush - ob.smoothKnifeCrush) * alpha));
+      ob.smoothKnifeCrush = Math.max(0.0, Math.min(1.0, ob.smoothKnifeCrush + dCrush));
+      const dPress = Math.max(-maxRate, Math.min(maxRate, (effPressure - ob.smoothKnifePressure) * alpha));
+      ob.smoothKnifePressure = Math.max(0.04, Math.min(1.0, ob.smoothKnifePressure + dPress));
+    }
+    pressureCrush = ob.smoothKnifeCrush;
+    stepPressure = ob.smoothKnifePressure;
   }
   const gloss = Math.max(0.0, Math.min(1.0, (oilSettings.gloss ?? (isBlender ? 45 : 85)) / 100.0));
   const furrowDepth = Math.max(0.0, Math.min(1.0, (oilSettings.furrowDepth ?? (isBlender ? 55 : 42)) / 100.0));
@@ -1337,8 +1366,11 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
   const prevDistTotal = ob.totalDist;
   ob.totalDist += dist;
 
+  const spatulaPush = modeInt === 1
+    ? Math.max(0.0, Math.min(1.0, (oilSettings.spatulaPush ?? 10) / 100.0))
+    : 0.0;
   const extraPad = isRigidBlade
-    ? Math.ceil(Math.max(12, Math.min(20, radius * 0.08)))
+    ? Math.ceil(Math.max(12, Math.min(20, radius * 0.08)) + spatulaPush * 16.0)
     : Math.ceil(Math.max(12, radius * 0.22));
 
   const prevTube = ob.prevStepColor || { r: stepColor.r / 255.0, g: stepColor.g / 255.0, b: stepColor.b / 255.0 };
@@ -1354,6 +1386,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
     }
   }
 
+  const isInitTouch = (modeInt === 1 && !ob.knifeTouchDone);
   if (ob.useGpu) {
     const solver = getGpuOilSolver(engine);
     if (solver && solver.active) {
@@ -1378,6 +1411,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         prevDY: ob.prevDir.y,
         safeDist,
         prevDistTotal,
+        isInitTouch,
         radius,
         coarseReachR,
         cosR,
@@ -1396,7 +1430,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         shadeImpasto,
         viscosity,
         pickupRatio,
-        pressure: effPressure,
+        pressure: stepPressure,
         pressureCrush,
         furrowDepth,
         hairContrast,
@@ -1409,6 +1443,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         heightShield,
         loadSpan,
         spatulaHold: modeInt === 1 ? Math.max(0, Math.min(10, oilSettings.spatulaHold ?? 0)) : 0,
+        spatulaPush,
         depleteStep: stepInfo ? stepInfo.depleteStep : 0,
         depleteEnabled: isBlender ? true : !!oilSettings.depleteEnabled,
         paintR: (modeInt === 1 || modeInt === 2 || modeInt === 3) ? 0 : stepColor.r,
@@ -1418,6 +1453,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         prevPaintG01: prevTube.g,
         prevPaintB01: prevTube.b
       });
+      if (modeInt === 1) ob.knifeTouchDone = true;
       ob.prevDir = { x: dirX, y: dirY };
       ob.prevStepColor = nextTube;
       return;

@@ -3451,6 +3451,7 @@ export class Engine {
           selection: prevSelection
       });
 
+      this.gpuRenderer?.commitQueue?.flush?.(this);
       this.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(this);
       this.activeSelectionPath = null;
       bumpSelectionVersion(this);

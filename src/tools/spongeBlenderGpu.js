@@ -810,7 +810,10 @@ void main() {
   float shieldBias = smoothstep(0.0, 0.12, u_heightShield);
   float sealFloor = mix(0.28, 0.06, u_heightShield);
   float sealTop = mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief);
-  float surfExpose = 1.0 - smoothstep(sealFloor, sealTop, existH) * shieldBias;
+  float coverShieldScale = mix(0.30, 1.0, smoothstep(0.08, 0.55, u_heightShield));
+  float paintCoverSeal = smoothstep(0.12, 0.55, srcP.a) * coverShieldScale;
+  float surfSeal = clamp(max(smoothstep(sealFloor, sealTop, existH), paintCoverSeal) * shieldBias, 0.0, 1.0);
+  float surfExpose = 1.0 - surfSeal;
 
   vec4 surf = (u_hasSurface == 1)
     ? querySurfaceMap(wp)

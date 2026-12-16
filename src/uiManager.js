@@ -2791,6 +2791,7 @@ export function setupUI(app) {
     bindOilSlider('slider-oil-tip-hardness', 'val-oil-tip-hardness', 'oilTipHardness', '%', true);
     bindOilSlider('slider-oil-tip-angle', 'val-oil-tip-angle', 'oilTipAngle', '°', true);
     bindOilSlider('slider-oil-height-shield', 'val-oil-height-shield', 'fluidHeightShield', '%', false);
+    bindOilSlider('slider-oil-spatula-push', 'val-oil-spatula-push', 'oilSpatulaPush', '%', false);
 
     const spatulaHoldSlider = document.getElementById('slider-oil-spatula-hold');
     if (spatulaHoldSlider) {

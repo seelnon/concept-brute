@@ -3136,6 +3136,7 @@ export function commitSelectionPolygon(engine, points, e = null) {
         newPathList = [{ points: clonedPts, type: 'add' }];
     }
 
+    engine.gpuRenderer?.commitQueue?.flush?.(engine);
     engine.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(engine);
     engine.activeSelectionPath = newPathList;
     bumpSelectionVersion(engine);
@@ -3186,6 +3187,7 @@ function _commitSelectionMask(engine, maskSub, e = null) {
         newPathList = [entry];
     }
 
+    engine.gpuRenderer?.commitQueue?.flush?.(engine);
     engine.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(engine);
     engine.activeSelectionPath = newPathList;
     bumpSelectionVersion(engine);
@@ -3563,6 +3565,7 @@ export function invertSelection(engine) {
     if (engine.floatingSelection) {
         applySelection(engine);
     }
+    engine.gpuRenderer?.commitQueue?.flush?.(engine);
     engine.gpuRenderer?.sumiSolver?.onSelectionWillChange?.(engine);
 
     const prevPath = cloneSelectionPath(engine.activeSelectionPath);

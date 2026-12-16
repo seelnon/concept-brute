@@ -254,6 +254,7 @@ uniform float u_safeDist;
 uniform float u_prevDistTotal;
 uniform float u_stepJitter;
 uniform float u_spatulaHold;
+uniform int u_isInitTouch;
 
 ${GLSL_RYB_MIX}
 
@@ -268,14 +269,11 @@ bool inSelWorld(vec2 wp) {
   return selMaskAlpha(wp) >= 0.004;
 }
 
-float sampleBladeMaxZ(vec2 wp, float wakeSpan) {
+float sampleBladeMaxZ(vec2 wp) {
   if (!inSelWorld(wp)) return 0.0;
   if (u_stackHeight == 0) return 0.0;
   vec2 wUv = clamp((wp - u_workOrigin) / u_workSize, u_uvClamp.xy, u_uvClamp.zw);
   vec4 st = texture(u_state, wUv);
-  if (st.b >= 0.0 && st.a < -0.5) return 0.0; // knife-deposited carry on blank canvas never inflates localMaxZ
-  bool isMyWake = (u_prevDistTotal > 0.001) && (st.b >= 0.0) && (u_prevDistTotal >= st.b) && ((u_prevDistTotal - st.b) <= wakeSpan);
-  if (isMyWake && st.a > 0.0) return st.a;
   return max(0.0, st.r);
 }
 
@@ -315,7 +313,7 @@ void main() {
   vec4 c0 = texelFetch(u_clumpTex, ivec2(idx, 0), 0);
   vec4 c1 = texelFetch(u_clumpTex, ivec2(idx, 1), 0);
   vec2 sampleCenter = c0.zw;
-  float probeR = (u_mode == 1) ? clamp(u_radius * 0.18, 1.8, 8.0) : max(1.5, c1.x * 0.55);
+  float probeR = (u_mode == 1) ? clamp(u_radius * 0.10, 1.2, 4.5) : max(1.5, c1.x * 0.55);
 
   vec4 pickWAccum = vec4(0.0);
   vec3 pickRAccum = vec3(0.0);
@@ -332,22 +330,34 @@ void main() {
   float knifeWakeSpan = max(u_radius * 2.5, 32.0);
   float localMaxZ = 0.0;
   if (u_mode == 1 && u_stackHeight == 1) {
-    bool hasSweep = (u_safeDist > 1.5);
-    for (int j = 0; j < ${MAX_CLUMPS}; j++) {
-      if (j >= u_clumpCount) break;
-      vec4 cJ = texelFetch(u_clumpTex, ivec2(j, 0), 0);
-      localMaxZ = max(localMaxZ, sampleBladeMaxZ(cJ.zw, knifeWakeSpan));
-      if (hasSweep) {
-        localMaxZ = max(localMaxZ, sampleBladeMaxZ(mix(cJ.xy, cJ.zw, 0.5), knifeWakeSpan));
-        localMaxZ = max(localMaxZ, sampleBladeMaxZ(cJ.xy, knifeWakeSpan));
+    if (u_isInitTouch == 1) {
+      float bladeMaxZ = 0.0;
+      float bladeZSum = 0.0;
+      float bladeZCnt = 0.0;
+      bool hasSweep = (u_safeDist > 1.5);
+      for (int j = 0; j < ${MAX_CLUMPS}; j++) {
+        if (j >= u_clumpCount) break;
+        vec4 cJ = texelFetch(u_clumpTex, ivec2(j, 0), 0);
+        float zBeg = sampleBladeMaxZ(cJ.xy);
+        bladeMaxZ = max(bladeMaxZ, zBeg);
+        if (zBeg > 0.002) { bladeZSum += zBeg; bladeZCnt += 1.0; }
+        if (!hasSweep) {
+          float zEnd = sampleBladeMaxZ(cJ.zw);
+          bladeMaxZ = max(bladeMaxZ, zEnd);
+          if (zEnd > 0.002) { bladeZSum += zEnd; bladeZCnt += 1.0; }
+        }
       }
+      float bladeMeanZ = bladeZCnt > 0.5 ? (bladeZSum / bladeZCnt) : 0.0;
+      localMaxZ = (bladeMaxZ > 0.002) ? mix(bladeMeanZ, bladeMaxZ, 0.72) : 0.0;
+    } else {
+      localMaxZ = max(0.0, prevZState.a);
     }
   }
 
   float viscKnife = clamp(u_viscosity, 0.0, 1.0);
-  float digFrac = clamp(u_pressureCrush * clamp(1.28 - 0.40 * viscKnife, 0.88, 1.28), 0.0, 1.0);
-  float hoverMargin = 0.12;
-  float digCurve = pow(digFrac, 1.12);
+  float digFrac = clamp(u_pressureCrush, 0.0, 1.0);
+  float hoverMargin = 0.06;
+  float digCurve = pow(digFrac, 1.55);
   float targetZ = localMaxZ * max(0.0, 1.0 - digCurve);
   float engageW = smoothstep(0.0, 0.004, digFrac);
   float knifeZ = mix(localMaxZ + hoverMargin, targetZ, engageW);
@@ -376,11 +386,14 @@ void main() {
 
         if (u_mode == 1) {
           bool isMyWake = (u_prevDistTotal > 0.001) && (st.b >= 0.0) && (u_prevDistTotal >= st.b) && ((u_prevDistTotal - st.b) <= knifeWakeSpan);
-          bool isDepositedTrail = (st.b >= 0.0) && (st.a < -0.5);
-          // Any uncut Z-height STILL standing above knifeZ under the blade is actively sliced this step
-          bool hasHeightExcess = (u_stackHeight == 1) && (effH > knifeZ + 0.002) && !isDepositedTrail;
-          float flatScrape = (!isMyWake && !isDepositedTrail && (u_stackHeight == 0 || (effH <= knifeZ + 0.002 && digFrac >= 0.45)))
-            ? (0.28 * smoothstep(0.42, 0.95, digFrac))
+          bool isDepositedTrail = isMyWake && (st.a < -0.5);
+          // Any uncut Z-height STILL standing above knifeZ under the blade is actively sliced this step;
+          // inside the stroke's own flattened wake, ignore tiny carried-film thickness so 100% crush doesn't re-pick its own thin sheen
+          float excessSlack = isMyWake ? 0.045 : 0.002;
+          bool hasHeightExcess = (u_stackHeight == 1) && (effH > knifeZ + excessSlack) && !isDepositedTrail;
+          float hoverReach = 1.0 - smoothstep(0.30, 1.05, max(0.0, knifeZ - effH));
+          float flatScrape = (!isMyWake && !isDepositedTrail && (u_stackHeight == 0 || (effH <= knifeZ + 0.002 && digFrac >= 0.30)))
+            ? (0.28 * smoothstep(0.28, 0.92, digFrac) * (u_stackHeight == 0 ? 1.0 : hoverReach))
             : 0.0;
           if (p.a > 0.025) {
             pickA += p.a;
@@ -477,8 +490,8 @@ void main() {
     float nbrExSum = 0.0;
     float nbrWSum = 0.0;
 
-    float colKernSq = max(10.0, u_radius * u_radius * 0.055);
-    float volKernSq = max(24.0, u_radius * u_radius * 0.16);
+    float colKernSq = max(4.0, u_radius * u_radius * 0.012);
+    float volKernSq = max(6.0, u_radius * u_radius * 0.018);
 
     for (int j = 0; j < ${MAX_CLUMPS}; j++) {
       if (j >= u_clumpCount) break;
@@ -547,32 +560,31 @@ void main() {
     float prevSelfVol = resVol;
     bool hasSelfCol = (prevSelfVol > 0.005 && resAlpha > 0.002);
 
-    // Equalize volume locally across loaded steel regions ONLY when backed by real neighbor/self pigment!
-    if (hasSelfCol || hasNbrCol || hasWideCol) {
-      float volEq = clamp(0.32 + 0.28 * moveGate, 0.32, 0.60);
-      float targetVolRef = (eqWSum > 0.002 && resVol > 0.008) ? eqMeanVol : mix(resVol, nbrMeanVol, 0.55);
-      resVol = mix(resVol, targetVolRef, volEq);
-      resZ = mix(resZ, eqMeanZ, volEq);
-      if (!hasSelfCol) {
-        resCol = nbrMeanCol;
-        resAlpha = nbrMeanAlpha;
-        hasSelfCol = (resAlpha > 0.002);
-      } else if (hasNbrCol) {
-        // Gentle local seam soften only between immediate neighbor zones — never averages whole blade!
-        float nbrBlend = clamp(0.04 + 0.07 * moveGate, 0.04, 0.11);
+    // Equalize volume/color gently ONLY among slots that already hold real pigment — never bleed across clean blade regions!
+    if (hasSelfCol) {
+      float volEq = clamp(0.06 + 0.06 * moveGate, 0.06, 0.12);
+      if (eqWSum > 0.002) {
+        resVol = mix(resVol, eqMeanVol, volEq);
+        resZ = mix(resZ, eqMeanZ, volEq);
+      }
+      if (hasNbrCol) {
+        float nbrBlend = clamp(0.015 + 0.025 * moveGate, 0.015, 0.04);
         resCol = mixPaintCol(resCol, nbrMeanCol, nbrBlend, u_physicalMix);
         resAlpha = mix(resAlpha, nbrMeanAlpha, nbrBlend);
       }
     } else {
       resVol = 0.0;
       resZ = 0.0;
+      resCol = vec3(0.0);
+      resAlpha = 0.0;
     }
 
     // Reservoir target & pickup proportional to actual uncut Z-height sliced under the blade
+    float pickRatio = clamp(u_pickupRatio, 0.0, 1.0);
     float pickedAlpha = pickAlphaW > 0.002 ? clamp(pickRawAlpha / pickAlphaW, 0.0, 1.0) : clamp(meanA, 0.0, 1.0);
-    float liftEff = clamp((0.35 + 0.65 * max(u_pickupRatio, 0.25)) * (0.45 + 0.55 * max(u_pressure, digFrac)) * engageW, 0.05, 1.0);
-    float sliceCapBase = 0.95 * mix(0.42, 1.0, pickedAlpha);
-    float sliceCapRef = max(mix(0.32, 0.55, pickedAlpha), min(1.8, max(localMaxZ * 0.42, sliceCapBase)));
+    float liftEff = clamp(pickRatio * (0.45 + 0.55 * max(u_pressure, digFrac)) * engageW, 0.0, 1.0);
+    float sliceCapBase = 0.85 * mix(0.42, 1.0, pickedAlpha);
+    float sliceCapRef = max(mix(0.30, 0.50, pickedAlpha), min(1.5, max(localMaxZ * 0.28, sliceCapBase)));
     float maxLoadFromZ = (pickWet > 0.5 && meanCutH > 0.002)
       ? clamp(meanCutH / sliceCapRef, 0.06, 1.0)
       : 0.0;
@@ -584,8 +596,9 @@ void main() {
     float lifted = (pickW > 0.006 && maxLoadFromZ > resVol)
       ? min(maxLoadFromZ - resVol, maxLoadFromZ * cutFillRate)
       : 0.0;
-    float swapMass = (pickW > 0.006 && pickWet > 0.5 && meanA > 0.015)
-      ? (min(resVol, max(meanA, cutAreaFrac * 0.35)) * clamp(cutFillRate * (0.35 + 0.55 * u_pickupRatio), 0.0, 0.85))
+    float swapResist = mix(1.0, 0.28, clamp(resVol, 0.0, 1.0) * (0.45 + 0.55 * viscKnife));
+    float swapMass = (pickW > 0.006 && pickWet > 0.5 && meanA > 0.015 && pickRatio > 0.002)
+      ? (min(resVol, max(meanA, cutAreaFrac * 0.35)) * clamp(cutFillRate * (0.16 + 0.42 * pickRatio) * swapResist, 0.0, 0.52))
       : 0.0;
 
     if (pickW > 0.006 && (lifted + swapMass) > 0.0005) {
@@ -623,8 +636,8 @@ void main() {
     float viscHold = mix(1.18, 0.76, u_viscosity);
     float cutShield = 1.0 - smoothstep(0.02, 0.22, cutAreaFrac);
     float holdDiv = max(1.0, u_spatulaHold);
-    float releaseRate = clamp((0.085 + 0.115 * max(u_pressure, digFrac)) * viscHold * depositTravel * cutShield, 0.0, 0.48) / holdDiv;
-    float floorDrain = (resVol > 0.0 && pickWet < 0.5) ? ((0.014 * depositTravel * viscHold) / holdDiv) : 0.0;
+    float releaseRate = clamp((0.055 + 0.085 * max(u_pressure, digFrac)) * viscHold * depositTravel * cutShield, 0.0, 0.42) / holdDiv;
+    float floorDrain = (resVol > 0.0 && pickWet < 0.5) ? ((0.010 * depositTravel * viscHold) / holdDiv) : 0.0;
     float depleted = min(resVol, resVol * releaseRate + floorDrain);
     resVol = clamp(resVol + lifted - depleted, 0.0, 1.0);
     if (resVol <= 0.005 || !hasSelfCol || resAlpha <= 0.002) {
@@ -992,7 +1005,7 @@ void main() {
 
   vec2 wp = u_simOrigin + gl_FragCoord.xy;
   float selA = selMaskAlpha(wp);
-  if (selA <= 0.004) {
+  if (selA <= 0.004 || (u_alphaLock == 1 && srcP.a <= 0.004)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -1349,7 +1362,10 @@ void main() {
   float shieldBias = smoothstep(0.0, 0.12, u_heightShield);
   float sealFloor = mix(0.28, 0.06, u_heightShield);
   float sealTop = mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief);
-  float surfExpose = (1.0 - smoothstep(sealFloor, sealTop, projH) * shieldBias) * (1.0 - honeyCohes * 0.45 * (1.0 - dryStage));
+  float coverShieldScale = mix(0.30, 1.0, smoothstep(0.08, 0.55, u_heightShield));
+  float paintCoverSeal = smoothstep(0.12, 0.55, srcP.a) * coverShieldScale;
+  float surfSeal = clamp(max(smoothstep(sealFloor, sealTop, projH), paintCoverSeal) * shieldBias, 0.0, 1.0);
+  float surfExpose = (1.0 - surfSeal) * (1.0 - honeyCohes * 0.45 * (1.0 - dryStage));
 
   float fineGrain = sampleNoiseLut(wp * 0.55, 0);
   float broadGrain = sampleNoiseLut(wp * 0.085, 1);
@@ -1363,10 +1379,12 @@ void main() {
   float basePaperTooth = (u_hasSurface == 1)
     ? clamp(rawPaperH * 0.76 + fineGrain * 0.16 + broadGrain * 0.08, 0.0, 1.0)
     : rawPaperH;
+  float softPaintTooth = clamp(0.76 + 0.14 * dragFibers + 0.10 * broadGrain, 0.0, 1.0);
+  float cushionedPaperTooth = mix(softPaintTooth, basePaperTooth, surfExpose);
 
   float bristleNotch = (dryHairSharp - 0.46) * mix(0.06, 0.34, dryStage) + (dragFibers - 0.50) * 0.14 * dryStage;
   float edgeBreak = smoothstep(0.66, 1.0, absPerp) * (0.08 + 0.16 * dryStage);
-  float gripRelief = clamp(basePaperTooth + bristleNotch - edgeBreak, 0.0, 1.0);
+  float gripRelief = clamp(cushionedPaperTooth + bristleNotch - edgeBreak, 0.0, 1.0);
 
   float tailLoad = max(effLoad, maxClumpLoad * 0.65);
   float workEffort = clamp(u_pressure * 0.48 + crushCurve * 0.22 + u_paintSupply * 0.26 + srcP.a * 0.28, 0.0, 1.35);
@@ -1374,11 +1392,11 @@ void main() {
   float dryThresh = clamp(0.34 + 0.59 * dryStage - u_pressure * 0.08, 0.26, 0.94);
   float toothThresh = mix(wetThresh, dryThresh, pow(dryStage, 0.78));
 
-  float toothEdge = mix(0.09, 0.032, smoothstep(0.15, 0.75, dryStage));
+  float toothEdge = mix(0.098, 0.058, smoothstep(0.15, 0.75, dryStage));
   float crispTooth = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, gripRelief);
   float valleyKeepFloor = mix(0.28, 0.0, smoothstep(0.06, 0.38, dryStage));
   float softTooth = valleyKeepFloor + (1.0 - valleyKeepFloor) * crispTooth;
-  float dryGate = max(surfExpose, dryStage * 0.90);
+  float dryGate = max(surfExpose, dryStage * 0.90 * (1.0 - surfSeal * 0.85));
   float toothInfluence = (u_hasSurface == 1)
     ? clamp(mix(resistVal * max(0.55, u_surfToothWeight), max(resistVal, 0.85), dryStage) * dryGate, 0.0, 1.0)
     : clamp(mix(0.22, 0.96, dryStage) * dryGate, 0.0, 1.0);
@@ -1625,6 +1643,7 @@ uniform float u_strokeOpacity;
 uniform float u_paintSupply;
 uniform float u_surfToothWeight;
 uniform float u_heightShield;
+uniform float u_spatulaPush;
 uniform int u_stackHeight;
 uniform int u_alphaLock;
 uniform int u_physicalMix;
@@ -1657,7 +1676,7 @@ void main() {
 
   vec2 wp = u_simOrigin + gl_FragCoord.xy;
   float selA = selMaskAlpha(wp);
-  if (selA <= 0.004) {
+  if (selA <= 0.004 || (u_alphaLock == 1 && srcP.a <= 0.004)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -1754,11 +1773,16 @@ void main() {
   float localMaxZ = (u_stackHeight == 1) ? texelFetch(u_reservoir, ivec2(0, 1), 0).a : 0.0;
   float bladeCov = smoothstep(0.16, 0.48, maxTipA);
   float bladeMove = smoothstep(0.01, 0.14, u_safeDist);
-  float digFrac = clamp(u_pressureCrush * clamp(1.28 - 0.40 * visc, 0.88, 1.28), 0.0, 1.0);
+  float digFrac = clamp(u_pressureCrush, 0.0, 1.0);
   float curH = (u_stackHeight == 1) ? max(0.0, srcS.r) : 0.0;
+  float pushSetting = clamp(u_spatulaPush, 0.0, 1.0);
+  float pushMul = pushSetting * 10.0;
+  float pushZeroToTen = clamp(pushMul, 0.0, 1.0);
+  float pushOver = clamp((pushMul - 1.0) / 9.0, 0.0, 1.0);
+  float pushCurve = pow(pushOver, 0.78);
 
-  float hoverMargin = 0.12;
-  float digCurve = pow(digFrac, 1.12);
+  float hoverMargin = 0.06;
+  float digCurve = pow(digFrac, 1.55);
   float targetZ = localMaxZ * max(0.0, 1.0 - digCurve);
   float engageW = smoothstep(0.0, 0.004, digFrac);
   float knifeZ = mix(localMaxZ + hoverMargin, targetZ, engageW);
@@ -1785,7 +1809,7 @@ void main() {
   vec3 globalCol = kg1.rgb;
   float globalAlpha = kg1.a;
 
-  float localKernSq = max(12.0, u_radius * u_radius * 0.048);
+  float localKernSq = max(6.0, u_radius * u_radius * 0.016);
 
   // Lateral Excess Squeeze ONLY outside the active knife shape when plowing thick impasto or overfull crush
   if (bladeCov <= 0.005) {
@@ -1917,8 +1941,8 @@ void main() {
     return;
   }
 
-  // Clean blade gliding at/below knifeZ without cutting: exit BEFORE scanning slots
-  if ((globalColW <= 0.0001 || engageW <= 0.005) && curH <= knifeZ + 0.002 && (u_stackHeight == 1 || digFrac < 0.72)) {
+  // Clean blade gliding lightly at/below knifeZ without cutting or pressing to push paint: exit BEFORE scanning slots
+  if ((globalColW <= 0.0001 || engageW <= 0.005) && curH <= knifeZ + 0.002 && digFrac < 0.25 && (pushOver <= 0.01 || engageW <= 0.005)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -1963,12 +1987,10 @@ void main() {
     }
   }
 
-  float localMass = localWAccum > 0.01 ? clamp(localVolAccum / localWAccum, 0.0, 1.0) : globalMass;
-  float bladeMass = (localWAccum > 0.01 && localColW > 0.0001)
-    ? mix(localMass, globalMass, 0.14)
-    : ((globalColW > 0.0001) ? globalMass * 0.25 : 0.0);
+  float localMass = localWAccum > 0.01 ? clamp(localVolAccum / localWAccum, 0.0, 1.0) : 0.0;
+  float bladeMass = (localWAccum > 0.01 && localColW > 0.0001) ? localMass : 0.0;
 
-  if ((bladeMass <= 0.005 || engageW <= 0.005) && curH <= knifeZ + 0.002 && (u_stackHeight == 1 || digFrac < 0.72)) {
+  if ((bladeMass <= 0.005 || engageW <= 0.005) && curH <= knifeZ + 0.002 && digFrac < 0.25 && (pushOver <= 0.01 || engageW <= 0.005)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -1980,26 +2002,57 @@ void main() {
     float invLcw = 1.0 / localColW;
     bladeCol = (u_physicalMix == 1) ? mixboxFromAccum(localRgbWAccum, localRgbRAccum, invLcw) : clamp(localRgbRAccum * invLcw, 0.0, 1.0);
     bladeAlpha = clamp(localAlphaAccum * invLcw, 0.0, 1.0);
-  } else if (globalColW > 0.0001) {
-    bladeCol = globalCol;
-    bladeAlpha = globalAlpha;
   } else {
     bladeCol = vec3(0.0);
     bladeAlpha = 0.0;
   }
 
   float nearCanvas = 1.0 - smoothstep(0.08, 0.95, knifeZ);
-  float pressDown = smoothstep(0.55, 0.96, digFrac);
+  float pressEff = clamp(digFrac * (0.85 + 0.25 * u_pressure), 0.0, 1.0);
+  float pressDown = smoothstep(0.45, 0.95, pressEff);
   float scrapeCanvas = nearCanvas * pressDown;
 
   float cutContact = max(hitTall, scrapeCanvas * smoothstep(0.015, 0.12, srcP.a));
-  float forwardDrag = clamp(max(u_safeDist, 0.65) * (0.48 + 0.34 * digFrac) * mix(1.42, 0.68, visc), 0.0, 3.6) * bladeMove;
+  float baseDrag = max(u_safeDist, 1.05) * (0.62 + 0.52 * digFrac) * mix(0.85, 1.48, visc);
+  float dragCeil = mix(6.0, clamp(u_radius * 0.72, 12.0, 24.0), pushCurve);
+  float forwardDrag = clamp(baseDrag * pushMul, 0.0, dragCeil) * bladeMove;
   vec2 pullVec = sDir * forwardDrag;
   vec2 uvBack = clamp(v_uv - pullVec * u_texel, u_uvClamp.xy, u_uvClamp.zw);
   if (!inSelWorld(u_simOrigin + uvBack * 1024.0)) uvBack = v_uv;
 
   vec4 pBack = texture(u_paint, uvBack);
   float hBack = (u_stackHeight == 1) ? texture(u_state, uvBack).r : 0.0;
+  if (pushOver > 0.01 && forwardDrag > 3.2 && pBack.a < 0.14) {
+    vec2 uvM1 = clamp(v_uv - pullVec * 0.65 * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+    if (inSelWorld(u_simOrigin + uvM1 * 1024.0)) {
+      vec4 pM1 = texture(u_paint, uvM1);
+      float hM1 = (u_stackHeight == 1) ? texture(u_state, uvM1).r : 0.0;
+      if (pM1.a > pBack.a + 0.02) {
+        pBack = pM1;
+        hBack = hM1;
+      }
+    }
+    if (pBack.a < 0.14) {
+      vec2 uvM2 = clamp(v_uv - pullVec * 0.33 * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+      if (inSelWorld(u_simOrigin + uvM2 * 1024.0)) {
+        vec4 pM2 = texture(u_paint, uvM2);
+        float hM2 = (u_stackHeight == 1) ? texture(u_state, uvM2).r : 0.0;
+        if (pM2.a > pBack.a + 0.02) {
+          pBack = pM2;
+          hBack = hM2;
+        }
+      }
+    }
+  }
+  float nearBladeGap = (u_stackHeight == 1)
+    ? (1.0 - smoothstep(0.15, 1.05, max(0.0, knifeZ - max(curH, hBack))))
+    : 1.0;
+
+  if (bladeMass <= 0.005 && curH <= knifeZ + 0.002 && srcP.a <= 0.002 && pBack.a <= 0.002) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
 
   float fineGrain = sampleNoiseLut(wp * 0.55, 0);
   float broadGrain = sampleNoiseLut(wp * 0.085, 1);
@@ -2015,29 +2068,47 @@ void main() {
   }
 
   float rawPaperH = (u_hasSurface == 1)
-    ? clamp(sHeight * 0.80 + (1.0 - sCavity) * 0.20, 0.0, 1.0)
+    ? clamp(sHeight * 0.82 + (1.0 - sCavity) * 0.18, 0.0, 1.0)
     : clamp(0.28 + 0.44 * fineGrain + 0.28 * broadGrain, 0.0, 1.0);
-  float filmLevel = clamp(bladeMass * (0.82 + 0.18 * max(u_pressure, digFrac)), 0.0, 1.0);
-  float dryProg = clamp((0.72 - filmLevel) / 0.70, 0.0, 1.0);
+  float surfReliefScale = (u_hasSurface == 1) ? clamp(0.22 + 0.78 * u_surfRelief, 0.22, 1.0) : 0.75;
+  float shapedPaperH = clamp(0.5 + (rawPaperH - 0.5) * mix(0.35, 1.18, surfReliefScale), 0.0, 1.0);
+
+  // Light pressure + low paint catches hills; heavy pressure forces low paint into valleys;
+  // full paint covers everything, while thin/low paint lacks depth and needs near-full crush to push into pores
+  float paintLoadDepth = clamp(bladeMass * mix(0.35, 1.0, bladeAlpha), 0.0, 1.0);
+  float pressSlope = pow(pressEff, 2.35);
+  float fullCrushPush = pow(smoothstep(0.86, 1.0, pressEff), 1.6);
+  float filmReach = clamp(
+    paintLoadDepth * (0.95 + 0.55 * pressSlope)
+    + pressSlope * 0.16 * smoothstep(0.02, 0.25, paintLoadDepth)
+    + fullCrushPush * 0.42 * smoothstep(0.005, 0.12, paintLoadDepth),
+    0.0,
+    1.0
+  );
+  float dryProg = clamp((0.88 - filmReach) / 0.85, 0.0, 1.0);
 
   float knifeResist = (u_hasSurface == 1) ? clamp(0.32 + 0.68 * u_surfResist, 0.0, 1.0) : 1.0;
   float knifeShieldBias = smoothstep(0.0, 0.12, u_heightShield);
   float knifeSealFloor = mix(0.28, 0.06, u_heightShield);
   float knifeSealTop = mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief);
-  float knifeHShield = 1.0 - smoothstep(knifeSealFloor, knifeSealTop, curH) * knifeShieldBias;
-  float effCushion = (1.0 - knifeHShield) * (1.0 - scrapeCanvas);
+  float coverShieldScale = mix(0.30, 1.0, smoothstep(0.08, 0.55, u_heightShield));
+  float paintCoverSeal = smoothstep(0.12, 0.55, srcP.a) * coverShieldScale;
+  float heightSeal = smoothstep(knifeSealFloor, knifeSealTop, curH);
+  float compSeal = clamp(max(heightSeal, paintCoverSeal) * knifeShieldBias, 0.0, 1.0);
+  float knifeHShield = 1.0 - compSeal;
+  float effCushion = compSeal;
 
   float toothActive = (u_hasSurface == 1)
     ? clamp(mix(0.42 + 0.58 * knifeResist * max(0.55, u_surfToothWeight), 1.0, dryProg) * (1.0 - effCushion * 0.55), 0.30, 1.0)
     : clamp(1.0 - effCushion * 0.55, 0.35, 1.0);
 
   float edgeBand = 1.0 - smoothstep(0.36, 0.76, maxTipA);
-  float dragMix = clamp(max(smoothstep(0.18, 0.72, dryProg) * 0.34, edgeBand * 0.36), 0.0, 0.42);
+  float dragMix = clamp(max(smoothstep(0.30, 0.85, dryProg) * 0.14, edgeBand * 0.22), 0.0, 0.24);
   float basePaperRelief = (u_hasSurface == 1)
-    ? clamp(rawPaperH * 0.68 + fineGrain * 0.20 + broadGrain * 0.12, 0.0, 1.0)
+    ? clamp(shapedPaperH * 0.84 + fineGrain * 0.10 + broadGrain * 0.06, 0.0, 1.0)
     : rawPaperH;
-  float softCushionRelief = clamp(0.68 + 0.20 * dragFibers + 0.12 * broadGrain, 0.0, 1.0);
-  float cushionedPaperRelief = mix(softCushionRelief, basePaperRelief, clamp(knifeHShield + (1.0 - knifeHShield) * scrapeCanvas, 0.0, 1.0));
+  float softCushionRelief = clamp(0.76 + 0.14 * dragFibers + 0.10 * broadGrain, 0.0, 1.0);
+  float cushionedPaperRelief = mix(softCushionRelief, basePaperRelief, knifeHShield);
   float knifeRelief = clamp(mix(cushionedPaperRelief, dragFibers * 0.65 + fineGrain * 0.35, dragMix), 0.0, 1.0);
   knifeRelief = clamp(knifeRelief - smoothstep(0.76, 1.0, absPerp) * 0.15 * (1.0 - bladeMass * 0.60), 0.0, 1.0);
 
@@ -2045,38 +2116,81 @@ void main() {
   float bladeMask = smoothstep(0.22, 0.34, maxTipA + edgePerturb * edgeBand);
   bladeCov = max(smoothstep(0.46, 0.74, maxTipA), bladeMask * smoothstep(0.10, 0.22, maxTipA));
 
-  float dryEff = pow(dryProg, 0.85) * mix(0.68, 1.0, toothActive);
-  float toothThresh = mix(-0.10, 0.93, dryEff);
-  float toothEdge = mix(0.08, 0.042, smoothstep(0.15, 0.75, dryProg));
-  float contactMask = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, knifeRelief);
+  float dryEff = pow(dryProg, 0.88) * mix(0.76, 1.0, toothActive);
+  float toothThresh = mix(-0.14, 0.82, dryEff);
+  float toothEdge = mix(0.092, 0.058, smoothstep(0.15, 0.75, dryProg));
+  float paperContactMask = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, knifeRelief);
   float cutPaintEngage = smoothstep(0.02, 0.22, srcP.a) * clamp(max(hitTall, cutContact), 0.0, 1.0);
-  contactMask = max(contactMask, cutPaintEngage);
+  paperContactMask = max(paperContactMask, cutPaintEngage);
+
+  // Composite heightfield: where paint already seals the canvas, contact follows the paint surface height (curH vs knifeZ)
+  // rather than punching bare canvas-weave holes into mixed paint
+  float paintGap = (u_stackHeight == 1) ? max(0.0, knifeZ - curH) : 0.0;
+  float paintGapReach = clamp(0.12 + filmReach * 1.15 + pressSlope * 0.45, 0.12, 1.60);
+  float paintHeightEngage = (u_stackHeight == 1)
+    ? max(cutPaintEngage, 1.0 - smoothstep(paintGapReach * 0.35, paintGapReach, paintGap))
+    : 1.0;
+  float paintContactMask = clamp(paintHeightEngage * smoothstep(0.02, 0.16, srcP.a), 0.0, 1.0);
+  float contactMask = mix(paperContactMask, paintContactMask, compSeal);
 
   float valleyPack = (u_hasSurface == 1) ? clamp(0.24 + 0.76 * smoothstep(0.86, 0.22, rawPaperH), 0.24, 1.0) : 0.88;
 
   float backHasPaint = smoothstep(0.01, 0.12, max(pBack.a, hBack));
-  float shearDirMask = (srcP.a > 0.004) ? backHasPaint : 1.0;
-  float shearStepScale = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(1.8, u_radius * 0.22), 0.18, 0.78);
-  float localShearW = clamp(bladeCov * cutContact * (0.28 + 0.40 * digFrac) * (0.72 + 0.28 * u_pickupRatio) * shearStepScale * shearDirMask * selA, 0.0, 0.72);
+  float pushInAvail = smoothstep(0.008, 0.08, pBack.a);
+  float depLoadSmooth = smoothstep(0.005, 0.06, bladeMass) * (0.35 + 0.65 * smoothstep(0.01, 0.24, bladeMass));
+  float viscCohesion = 0.25 + 0.75 * visc;
+  float viscReach = 0.40 + 0.65 * visc + filmReach * 0.45 + pushCurve * 1.15;
+  float hBackTouch = (u_stackHeight == 1) ? smoothstep(knifeZ - viscReach, knifeZ + 0.12, hBack) : 1.0;
+  float moundPush = hBackTouch * pushInAvail * smoothstep(0.02, 0.22, pBack.a - srcP.a);
+  float edgeDeformGate = moundPush * bladeMove * engageW * viscCohesion * (0.38 + 0.62 * smoothstep(0.06, 0.60, pressEff)) * pushZeroToTen;
+  float bullContactH = (u_stackHeight == 1) ? smoothstep(knifeZ - viscReach, knifeZ + 0.08, max(hBack, curH)) : 1.0;
+  float bullStrength = pushCurve * engageW * bladeMove * bullContactH * pushInAvail * (0.45 + 0.55 * mix(0.45, 1.0, visc)) * (0.42 + 0.58 * smoothstep(0.04, 0.55, pressEff));
+  edgeDeformGate = clamp(max(edgeDeformGate * (1.0 + 1.5 * pushCurve), bullStrength), 0.0, 1.0);
+  float pushIntoGapGate = max(
+    contactMask * max(scrapeCanvas, smoothstep(0.18, 0.78, pressEff) * bladeMove * max(nearBladeGap, depLoadSmooth)),
+    edgeDeformGate
+  );
+  float effShearContact = (pBack.a > srcP.a)
+    ? max(cutContact, pushIntoGapGate * pushInAvail)
+    : max(cutContact, bullStrength);
+  float shearDirMask = (srcP.a > 0.004) ? backHasPaint : pushInAvail;
+  float frontWinBack = mix(-max(2.0, u_radius * 0.22), -max(3.0, u_radius * 0.62), pushCurve * bullStrength);
+  float frontPass = !isSameWake ? 1.0 : smoothstep(frontWinBack, max(1.0, u_safeDist * 0.5), proj);
+  float maxShearStep = mix(0.86, 0.96, pushCurve);
+  float shearStepScale = !isSameWake
+    ? maxShearStep
+    : mix(0.06, clamp(u_safeDist / max(1.5, u_radius * 0.14), mix(0.32, 0.68, pushCurve), maxShearStep), frontPass);
+  float shearCrushDrive = mix(0.32 + 0.52 * digFrac, 0.96, pushCurve * bullStrength);
+  float shearCap = mix(0.88, 0.96, pushCurve);
+  float shearDrive = (pushZeroToTen < 0.999)
+    ? mix(cutContact * (0.32 + 0.52 * digFrac), effShearContact * shearCrushDrive, pushZeroToTen)
+    : (effShearContact * shearCrushDrive);
+  float localShearW = clamp(bladeCov * shearDrive * shearStepScale * shearDirMask * selA, 0.0, shearCap);
 
-  vec4 smeared = (localShearW > 0.001 && (srcP.a > 0.002 || pBack.a > 0.002))
-    ? mixPremulPaint(srcP, pBack, localShearW, u_physicalMix)
-    : srcP;
-  float thickCoverageLock = smoothstep(0.10, 0.95, max(curH, srcP.a));
-  float valleyHold = (u_hasSurface == 1) ? mix(0.94, mix(0.32, 0.94, valleyPack), scrapeCanvas * knifeResist * knifeHShield) : 0.92;
-  float minWallA = srcP.a * mix(0.96, valleyHold, digFrac * cutContact);
-  if (srcP.a > 0.01 && smeared.a < minWallA && thickCoverageLock > 0.01) {
-    float holdA = mix(smeared.a, minWallA, thickCoverageLock * bladeCov);
-    vec3 blendCol = smeared.a > 0.002 ? clamp(smeared.rgb / smeared.a, 0.0, 1.0) : clamp(srcP.rgb / srcP.a, 0.0, 1.0);
-    smeared = vec4(blendCol * holdA, holdA);
+  vec4 smeared = srcP;
+  if (localShearW > 0.001 && (srcP.a > 0.002 || pBack.a > 0.002)) {
+    if (pBack.a >= srcP.a - 0.004) {
+      float fillScale = (srcP.a < pBack.a - 0.02) ? max(contactMask, edgeDeformGate) : 1.0;
+      smeared = mixPremulPaint(srcP, pBack, localShearW * fillScale, u_physicalMix);
+    } else {
+      // Upstream gap/thin edge never erodes downstream solid paint into white streaks; blend pigment conservatively
+      float cTrust = clamp(pBack.a / max(srcP.a, 0.005), 0.0, 1.0);
+      if (srcP.a > 0.002 && cTrust > 0.002) {
+        vec3 sc = clamp(srcP.rgb / srcP.a, 0.0, 1.0);
+        vec3 bc = pBack.a > 0.002 ? clamp(pBack.rgb / pBack.a, 0.0, 1.0) : sc;
+        vec3 mc = mixPaintCol(sc, bc, localShearW * cTrust * 0.65, u_physicalMix);
+        smeared = vec4(mc * srcP.a, srcP.a);
+      }
+    }
   }
 
   float knifeDry = 1.0 - smoothstep(0.04, 0.28, bladeMass);
-  float depActive = (bladeMass > 0.005 && bladeAlpha > 0.002) ? (smoothstep(0.005, 0.009, bladeMass) * bladeMove * engageW) : 0.0;
+  float depActive = (bladeMass > 0.005 && bladeAlpha > 0.002) ? (depLoadSmooth * bladeMove * engageW) : 0.0;
   float depAlpha = 0.0;
-  if (depActive > 0.002 && contactMask > 0.002 && bladeCov > 0.002 && bladeAlpha > 0.002) {
+  float depositContact = max(contactMask, edgeDeformGate * smoothstep(0.04, 0.30, smeared.a));
+  if (depActive > 0.002 && depositContact > 0.002 && bladeCov > 0.002 && bladeAlpha > 0.002) {
     float targetCoatA = clamp(
-      contactMask * bladeCov * u_paintSupply * u_strokeOpacity * depActive * bladeAlpha * selA,
+      depositContact * bladeCov * u_paintSupply * u_strokeOpacity * depActive * bladeAlpha * selA,
       0.0,
       1.0
     );
@@ -2091,10 +2205,12 @@ void main() {
         float desiredA = max(smeared.a, targetCoatA);
         float outA = clamp(mix(smeared.a, desiredA, settleRate), 0.0, 1.0);
         float alphaRatio = clamp(targetCoatA / max(0.001, outA), 0.0, 1.0);
-        float stepColorRate = !isSameWake
-          ? 0.90
-          : clamp(settleRate * mix(0.32, 0.85, alphaRatio), 0.22, 0.85);
-        float blendT = clamp(alphaRatio * stepColorRate, 0.0, 0.96);
+        float trailColorGuard = (isSameWake && smeared.a >= targetCoatA * 0.75) ? mix(0.05, 1.0, frontPass) : 1.0;
+        float stepColorRate = (!isSameWake
+          ? 0.92
+          : clamp(settleRate * mix(0.45, 0.90, alphaRatio), 0.28, 0.90)) * trailColorGuard;
+        float bullPreserveCol = mix(1.0, 0.35, pushCurve * bullStrength * smoothstep(0.05, 0.45, smeared.a) * smoothstep(0.04, 0.25, pBack.a));
+        float blendT = clamp(alphaRatio * stepColorRate * bullPreserveCol, 0.0, 0.96);
         vec3 rawSCol = clamp(smeared.rgb / smeared.a, 0.0, 1.0);
         vec3 sCol = mix(bladeCol, rawSCol, smoothstep(0.016, 0.055, smeared.a));
         vec3 outC = mixPaintCol(sCol, bladeCol, blendT, u_physicalMix);
@@ -2110,41 +2226,84 @@ void main() {
   }
 
   bool wasBlank = (srcP.a <= 0.02 && curH <= 0.002) || (srcS.b >= 0.0 && srcS.a < -0.5);
-  float clampedCurH = (curH > knifeZ) ? mix(curH, knifeZ, bladeCov) : curH;
-  float clampedBackH = (curH > knifeZ) ? min(hBack, knifeZ) : curH;
-  float shearedH = mix(clampedCurH, clampedBackH, clamp(localShearW * 0.70, 0.0, 0.80));
   float alphaThickness = clamp(0.18 + 0.82 * bladeAlpha, 0.0, 1.0);
   float knifeHeightVisc = clamp(0.28 + 1.03 * pow(visc, 1.02), 0.28, 1.32);
-  float carriedSpreadH = bladeMass * contactMask * bladeCov * u_impasto * (0.50 * (1.0 - digFrac * 0.42) + min(0.35, bladeZCarry * 0.09)) * depActive * alphaThickness * knifeHeightVisc * selA;
-  float fillRoom = max(0.0, knifeZ - shearedH);
-  float carriedFilmH = clamp(carriedSpreadH * 0.78, 0.0, 1.25);
-  float addedH = max(min(fillRoom, carriedSpreadH), carriedFilmH);
-  float targetKnifeH = clamp(shearedH + addedH, 0.0, ${MAX_HEIGHT.toFixed(1)});
+  float crushFilmScale = mix(1.0, 0.04, smoothstep(0.68, 1.0, digFrac));
+  float carriedCarryTerm = 0.50 * (1.0 - digFrac * 0.42) + min(0.85, bladeZCarry * 0.28);
+  float fullCarriedSpreadH = bladeMass * contactMask * u_impasto * carriedCarryTerm * depActive * alphaThickness * knifeHeightVisc * selA;
+  float fullCarriedFilmH = clamp(fullCarriedSpreadH * 0.85 * crushFilmScale, 0.0, 1.35);
+  float bullBowH = (u_stackHeight == 1)
+    ? clamp(pushCurve * bullStrength * u_impasto * (0.25 + 0.75 * visc) * (1.0 - 0.55 * digFrac) * mix(0.20, 0.95, frontPass) * clamp(max(hBack, curH) * 0.75, 0.25, 1.8) * bladeCov, 0.0, 1.8)
+    : 0.0;
+  float maxPlanarH = max(knifeZ, fullCarriedFilmH) + bullBowH;
+
+  float cutRate = isSameWake ? smoothstep(0.04, 0.38, bladeCov) : bladeCov;
+  float clampedCurH = (curH > maxPlanarH) ? mix(curH, maxPlanarH, cutRate) : curH;
+  float clampedBackH = (hBack > curH)
+    ? min(hBack, maxPlanarH)
+    : ((curH > maxPlanarH) ? maxPlanarH : curH);
+  float shearHBlend = clamp(localShearW * mix(0.70, 0.94, max(moundPush * viscCohesion, pushCurve * bullStrength)), 0.0, 0.94);
+  float shearedH = mix(clampedCurH, clampedBackH, shearHBlend);
+  if (bullBowH > 0.005) {
+    shearedH = min(maxPlanarH, shearedH + bullBowH * 0.45);
+  }
+
+  // Step-invariant deposit height target: continue the pushed paint bank out from knifeZ
+  // smoothly as bladeMass depletes rather than falling off a cliff at mound edges
+  float loadBankFrac = smoothstep(0.05, 0.55, bladeMass);
+  float pushBankH = knifeZ * loadBankFrac * crushFilmScale;
+  float carriedBankH = fullCarriedSpreadH * mix(1.95, 1.0, smoothstep(0.60, 1.0, digFrac)) * crushFilmScale;
+  float desiredDepositH = clamp(
+    max(carriedBankH, mix(carriedBankH, pushBankH, smoothstep(0.08, 0.48, bladeMass))),
+    0.0,
+    maxPlanarH
+  );
+  float targetFloorH = min(maxPlanarH, max(shearedH, desiredDepositH));
+  float fillSettle = !isSameWake
+    ? clamp(0.42 + 0.48 * bladeCov, 0.0, 1.0)
+    : clamp((u_safeDist / max(2.0, u_radius * 0.14)) * (0.45 + 0.55 * bladeCov), 0.25, 0.92);
+  float targetKnifeH = min(maxPlanarH, mix(shearedH, targetFloorH, fillSettle));
 
   float nextH;
-  if (isSameWake && (hitTall > 0.05 || scrapeCanvas > 0.05)) {
+  if (curH > maxPlanarH) {
+    nextH = clampedCurH;
+  } else if (isSameWake && scrapeCanvas > 0.05) {
     vec2 stepS1 = sDir * (1.25 * u_texel);
     float hL1 = texture(u_state, clamp(v_uv - stepS1, u_uvClamp.xy, u_uvClamp.zw)).r;
     float hR1 = texture(u_state, clamp(v_uv + stepS1, u_uvClamp.xy, u_uvClamp.zw)).r;
-    float capNbr = max(knifeZ, carriedSpreadH);
-    float smoothLongH = clampedCurH * 0.56 + (min(hL1, capNbr) + min(hR1, capNbr)) * 0.22;
+    float smoothLongH = clampedCurH * 0.56 + (min(hL1, maxPlanarH) + min(hR1, maxPlanarH)) * 0.22;
     nextH = mix(smoothLongH, targetKnifeH, bladeCov);
   } else {
     nextH = targetKnifeH;
   }
 
-  float maxPlanarH = max(knifeZ, carriedFilmH);
-  nextH = mix(nextH, min(nextH, maxPlanarH), bladeCov);
-  if (digFrac >= 0.995 && bladeMass <= 0.02) {
-    float valleyResidualH = (u_hasSurface == 1) ? (0.08 * valleyPack * clamp(smeared.a, 0.0, 1.0)) : 0.0;
-    nextH = mix(nextH, valleyResidualH, bladeCov);
+  // Longitudinal steel-blade wake damping along stroke direction: prevents step-seam height ridges at any pressure crush
+  if (isSameWake && bladeMove > 0.05 && bladeCov > 0.02) {
+    vec2 stepU1 = sDir * (1.35 * u_texel);
+    vec2 uvU1 = clamp(v_uv - stepU1, u_uvClamp.xy, u_uvClamp.zw);
+    vec4 stU1 = texture(u_state, uvU1);
+    vec4 pU1 = texture(u_paint, uvU1);
+    bool u1InWake = (u_prevDistTotal > 0.001) && (stU1.b >= 0.0) && ((u_prevDistTotal - stU1.b) <= wakeWindow) && (pU1.a > 0.015 || stU1.r > 0.005);
+    if (u1InWake) {
+      float hWakePrev = clamp(stU1.r, 0.0, maxPlanarH);
+      float dampW = clamp(0.24 + 0.16 * (1.0 - cutRate), 0.20, 0.40) * smoothstep(0.02, 0.35, bladeCov);
+      nextH = mix(nextH, hWakePrev, dampW);
+    }
+  }
+
+  nextH = mix(nextH, min(nextH, maxPlanarH), cutRate);
+  if (digFrac >= 0.995) {
+    float dryScrapeW = 1.0 - smoothstep(0.005, 0.06, bladeMass);
+    float valleyResidualH = (u_hasSurface == 1) ? (0.04 * valleyPack * clamp(smeared.a, 0.0, 1.0)) : 0.0;
+    nextH = mix(nextH, max(nextH, valleyResidualH), bladeCov * dryScrapeW);
   }
   if (u_stackHeight == 0 || smeared.a <= 0.002) nextH = 0.0;
 
-  bool didModify = (cutContact > 0.01) || (depAlpha > 0.002) || (curH > knifeZ);
+  bool pushedIntoGap = (smeared.a > srcP.a + 0.001);
+  bool didModify = (cutContact > 0.01) || (depAlpha > 0.002) || (curH > maxPlanarH) || pushedIntoGap || (localShearW > 0.01 && bullStrength > 0.01);
   float nextTagB = didModify ? u_prevDistTotal : srcS.b;
   float nextTagA = wasBlank
-    ? (depAlpha > 0.002 ? -1.0 : srcS.a)
+    ? ((depAlpha > 0.002 || pushedIntoGap) ? -1.0 : srcS.a)
     : (didModify ? max(srcS.b < -50000.0 ? curH : max(0.0, srcS.a), curH) : srcS.a);
   float knifeWet = bladeCov * contactMask * clamp(bladeMass * (1.0 - knifeDry * 0.75) + hitTall * 0.35, 0.0, 1.0) * smoothstep(0.01, 0.25, u_impasto);
   outPaint = smeared;
@@ -2205,7 +2364,7 @@ void main() {
   vec4 srcP = texture(u_paint, v_uv);
   vec4 srcS = texture(u_state, v_uv);
 
-  if (srcP.a <= 0.002 && srcS.r <= 0.002) {
+  if (srcP.a <= 0.002 && (u_alphaLock == 1 || srcS.r <= 0.002)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -2456,7 +2615,9 @@ void main() {
     float shieldBias = smoothstep(0.0, 0.12, u_heightShield);
     float sealFloor = mix(0.28, 0.06, u_heightShield);
     float sealTop = mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief);
-    float shieldFade = 1.0 - smoothstep(sealFloor, sealTop, h) * shieldBias;
+    float coverShieldScale = mix(0.22, 1.0, smoothstep(0.12, 0.60, u_heightShield));
+    float opaqueCoverSeal = smoothstep(0.22, 0.82, p.a) * smoothstep(0.04, 0.22, h) * coverShieldScale;
+    float shieldFade = 1.0 - clamp(max(smoothstep(sealFloor, sealTop, h), opaqueCoverSeal) * shieldBias, 0.0, 1.0);
     float bumpGate = smoothstep(0.002, 0.05, u_bumpScale);
     float paintVisGate = smoothstep(0.08, 0.55, p.a) * smoothstep(0.01, 0.28, maxLocalH);
     surfVis = clamp(u_surfRelief * shieldFade * bumpGate * paintVisGate, 0.0, 1.0);
@@ -2644,7 +2805,7 @@ export class GpuOilSolver {
           'u_workOrigin', 'u_workSize', 'u_uvClamp', 'u_clumpCount', 'u_mode',
           'u_pickupRatio', 'u_viscosity', 'u_pressure', 'u_pressureCrush', 'u_impasto', 'u_depleteStep', 'u_depleteEnabled',
           'u_physicalMix', 'u_stackHeight', 'u_hasSelMask', 'u_selMaskRect', 'u_tubeColor', 'u_prevTubeColor', 'u_to', 'u_radius', 'u_safeDist', 'u_prevDistTotal', 'u_stepJitter',
-          'u_spatulaHold'
+          'u_spatulaHold', 'u_isInitTouch'
         ]
       },
       {
@@ -2698,7 +2859,7 @@ export class GpuOilSolver {
           'u_safeDist', 'u_prevDistTotal', 'u_radius', 'u_coarseReachR', 'u_rotCos', 'u_rotSin',
           'u_clumpCount', 'u_impasto', 'u_viscosity', 'u_pickupRatio', 'u_pressure',
           'u_pressureCrush', 'u_strokeOpacity', 'u_paintSupply',
-          'u_surfToothWeight', 'u_heightShield', 'u_stackHeight', 'u_alphaLock', 'u_physicalMix',
+          'u_surfToothWeight', 'u_heightShield', 'u_spatulaPush', 'u_stackHeight', 'u_alphaLock', 'u_physicalMix',
           'u_hasSurface', 'u_useBakedSurf', 'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate',
           'u_surfaceScaleSpread', 'u_surfacePatchMix', 'u_surfaceSeed', 'u_surfaceDebrisOffMask',
           'u_surfResist', 'u_surfRelief',
@@ -2875,7 +3036,7 @@ export class GpuOilSolver {
     this.workOrigLit = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, true);
     this.workLit = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
     this.workUnpremult = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, false);
-    this.workSurf = this._makeTexFBO(WORK_SIZE, WORK_SIZE, false, false);
+    this.workSurf = this._makeTexFBO(WORK_SIZE, WORK_SIZE, true, true);
     this.packScratch = this._makeTexFBO(TILE_SIZE, TILE_SIZE, false, false);
 
     this.resA = this._makeTexFBO(MAX_CLUMPS, 4, true, false);
@@ -3521,6 +3682,7 @@ export class GpuOilSolver {
       gl.uniform1i(this.pickupLocs.u_depleteEnabled, 1);
       gl.uniform1f(this.pickupLocs.u_stepJitter, 0.5);
       gl.uniform1f(this.pickupLocs.u_spatulaHold, 0.0);
+      gl.uniform1i(this.pickupLocs.u_isInitTouch, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (stepIdx === 2) {
       gl.enable(gl.SCISSOR_TEST);
@@ -3897,6 +4059,7 @@ export class GpuOilSolver {
       gl.uniform1f(this.spatulaDepositLocs.u_paintSupply, 1.0);
       gl.uniform1f(this.spatulaDepositLocs.u_surfToothWeight, 0.72);
       gl.uniform1f(this.spatulaDepositLocs.u_heightShield, 0.65);
+      gl.uniform1f(this.spatulaDepositLocs.u_spatulaPush, 0.10);
       gl.uniform1i(this.spatulaDepositLocs.u_stackHeight, 1);
       gl.uniform1i(this.spatulaDepositLocs.u_alphaLock, 0);
       gl.uniform1i(this.spatulaDepositLocs.u_physicalMix, 1);
@@ -4761,9 +4924,11 @@ export class GpuOilSolver {
         Math.min(bw.workY + WORK_SIZE, fy1 + apron),
         false
       );
+      const bwSelInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, bw.workX, bw.workY, WORK_SIZE, WORK_SIZE, WORK_SIZE);
+      if (bwSelInfo.mode === 'allOutside') return;
       this._runLightPass(
         bw.workX, bw.workY, WORK_SIZE, WORK_SIZE, apron,
-        bw.selInfo, bw.hasSurf, bw.surfU, bw.surfTex,
+        bwSelInfo, bw.hasSurf, bw.surfU, bw.surfTex,
         this.lastShadeParams,
         localX, localY, fw, fh, !!bw.surfBaked
       );
@@ -4774,9 +4939,11 @@ export class GpuOilSolver {
     }
 
     if (count === 1 && single) {
+      const singleSelInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, single.workX, single.workY, single.boxW, single.boxH, WORK_SIZE);
+      if (singleSelInfo.mode === 'allOutside') return;
       this._runLightPass(
         single.workX, single.workY, single.boxW, single.boxH, apron,
-        single.selInfo, single.hasSurf, single.surfU, single.surfTex,
+        singleSelInfo, single.hasSurf, single.surfU, single.surfTex,
         this.lastShadeParams
       );
       this._blitLitToChunks(engine, single.workX, single.workY, single.boxW, single.boxH, apron);
@@ -4945,8 +5112,9 @@ export class GpuOilSolver {
         const bwWorkX = Math.floor(hydMinX - freeW * biasX);
         const bwWorkY = Math.floor(hydMinY - freeH * biasY);
 
-        const bwSelInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, bwWorkX, bwWorkY, WORK_SIZE, WORK_SIZE, WORK_SIZE);
-        if (bwSelInfo.mode === 'allOutside') return;
+        if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, bwWorkX, bwWorkY, bwWorkX + WORK_SIZE, bwWorkY + WORK_SIZE)) {
+          return;
+        }
 
         // Flush any overlapping async commits BEFORE clearing work FBOs so _hydrateBatchTiles never clobbers workPaint/workState
         this._flushCommitsInWorldRect(engine, layer, hydMinX, hydMinY, hydMaxX, hydMaxY);
@@ -4982,7 +5150,7 @@ export class GpuOilSolver {
           loadedTileKeys: new Set(),
           tiles: [],
           prevRect: null,
-          selInfo: bwSelInfo,
+          selInfo: null,
           hasSurf: bwHasSurf,
           surfBaked: !!(bwHasSurf && this.workSurf && this._ensureAux('progBakeSurf')),
           surfU: bwSurfU,
@@ -4994,6 +5162,9 @@ export class GpuOilSolver {
 
       this._hydrateBatchTiles(engine, bw, hydMinX, hydMinY, hydMaxX, hydMaxY, true);
       if (bw.tiles.length === 0) return;
+
+      bw.selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, bw.workX, bw.workY, WORK_SIZE, WORK_SIZE, WORK_SIZE);
+      if (bw.selInfo.mode === 'allOutside') return;
 
       workX = bw.workX;
       workY = bw.workY;
@@ -5016,11 +5187,13 @@ export class GpuOilSolver {
       workBoxW = Math.min(WORK_SIZE, Math.max(8, hydMaxX - hydMinX));
       workBoxH = Math.min(WORK_SIZE, Math.max(8, hydMaxY - hydMinY));
 
-      selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, workBoxW, workBoxH, WORK_SIZE);
-      if (selInfo.mode === 'allOutside') return;
+      if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, workX, workY, workX + workBoxW, workY + workBoxH)) return;
 
       tiles = this._assembleWorkBox(engine, workX, workY, workBoxW, workBoxH);
       if (tiles.length === 0) return;
+
+      selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, workBoxW, workBoxH, WORK_SIZE);
+      if (selInfo.mode === 'allOutside') return;
 
       scX = Math.max(0, depWorkX - workX);
       scY = Math.max(0, depWorkY - workY);
@@ -5342,6 +5515,7 @@ export class GpuOilSolver {
       gl.uniform1f(this.pickupLocs.u_prevDistTotal, params.prevDistTotal || 0.0);
       gl.uniform1f(this.pickupLocs.u_stepJitter, Math.random());
       gl.uniform1f(this.pickupLocs.u_spatulaHold, params.spatulaHold || 0.0);
+      gl.uniform1i(this.pickupLocs.u_isInitTouch, params.isInitTouch ? 1 : 0);
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       this._swapRes();
@@ -5448,6 +5622,7 @@ export class GpuOilSolver {
         gl.uniform1f(this.spatulaDepositLocs.u_paintSupply, params.paintSupply);
         gl.uniform1f(this.spatulaDepositLocs.u_surfToothWeight, params.surfToothWeight);
         gl.uniform1f(this.spatulaDepositLocs.u_heightShield, params.heightShield !== undefined ? params.heightShield : 0.65);
+        gl.uniform1f(this.spatulaDepositLocs.u_spatulaPush, params.spatulaPush !== undefined ? params.spatulaPush : 0.10);
         gl.uniform1i(this.spatulaDepositLocs.u_stackHeight, params.stackHeight ? 1 : 0);
         gl.uniform1i(this.spatulaDepositLocs.u_nSteps, nSteps);
 
@@ -5726,10 +5901,11 @@ export class GpuOilSolver {
   }
 
   _writeLitTileToCanvas2D(engine, job, scratchCanvas) {
-    const { worldMinX, worldMinY, rw, rh, layer, alphaLock } = job;
+    const { worldMinX, worldMinY, rw, rh, layer } = job;
     if (!scratchCanvas) return;
 
-    if (engine.activeSelectionPath) {
+    const hasMask = hasActivePaintMask(engine);
+    if (hasMask) {
       const scratchCtx = scratchCanvas.getContext('2d');
       if (scratchCtx) {
         scratchCtx.save();
@@ -5778,16 +5954,12 @@ export class GpuOilSolver {
         ctx.beginPath();
         ctx.rect(0, 0, chunk.width, chunk.height);
         ctx.clip();
-        if (alphaLock) {
-          ctx.globalCompositeOperation = 'source-atop';
+        if (hasMask) {
+          applySelectionMaskToCtx(engine, ctx, lx + pxMinX / scale, ly + pxMinY / scale, pxMinX, pxMinY, pxW, pxH, scale, 'destination-out');
         } else {
-          if (engine.activeSelectionPath) {
-            applySelectionMaskToCtx(engine, ctx, lx + pxMinX / scale, ly + pxMinY / scale, pxMinX, pxMinY, pxW, pxH, scale, 'destination-out');
-          } else {
-            ctx.clearRect(ox - lx, oy - ly, ow, oh);
-          }
-          ctx.globalCompositeOperation = 'source-over';
+          ctx.clearRect(ox - lx, oy - ly, ow, oh);
         }
+        ctx.globalCompositeOperation = 'source-over';
         ctx.drawImage(scratchCanvas, ox - worldMinX, oy - worldMinY, ow, oh, ox - lx, oy - ly, ow, oh);
         ctx.restore();
 
@@ -5930,11 +6102,7 @@ export class GpuOilSolver {
       const boxW = rw + 2;
       const boxH = rh + 2;
 
-      const selInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, workX, workY, boxW, boxH, WORK_SIZE);
-      if (selInfo.mode === 'allOutside') continue;
-      const hasSelMask = (selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
-      const selTex = hasSelMask ? selInfo.tex : this.tipTex;
-      const selRect = selInfo.rect || [0, 0, 1, 1];
+      if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, workX, workY, workX + boxW, workY + boxH)) continue;
 
       const worldMinX = t.wx + rx0;
       const worldMinY = t.wy + ry0;
@@ -5948,7 +6116,7 @@ export class GpuOilSolver {
         t, rw, rh, workX, workY, boxW, boxH,
         worldMinX, worldMinY,
         layer, projId, alphaLock,
-        hasSelMask, selTex, selRect,
+        hasSelMask: 0, selTex: this.tipTex, selRect: [0, 0, 1, 1],
         hasSurf, surfU: { ...surfU }, surfTex,
         doShade, impasto, gloss, heightShield,
         tilesMap,
@@ -5956,8 +6124,16 @@ export class GpuOilSolver {
         coalesceMode: 'replace',
         pinsTiles: true,
         bufferCount: hasPackProg ? 3 : 2,
-        renderMultiSources: (glCtx, _eng, job, capture) => {
+        renderMultiSources: (glCtx, eng, job, capture) => {
           if (!this.ready || !this.workUnpremult || !this.packScratch) return false;
+
+          const targetEng = eng || this.gpuRenderer?.engine;
+          const selInfo = this.gpuRenderer.prepareWorkSelectionMask(targetEng, job.workX, job.workY, job.boxW, job.boxH, WORK_SIZE);
+          if (selInfo.mode === 'allOutside') return false;
+          const hasSelMask = (selInfo.mode === 'mask' && selInfo.tex) ? 1 : 0;
+          job.hasSelMask = hasSelMask;
+          job.selTex = hasSelMask ? selInfo.tex : this.tipTex;
+          job.selRect = selInfo.rect || [0, 0, 1, 1];
 
           // 1. Render lit & unpremult
           this._renderTileCommitSourcesToFbos(job);

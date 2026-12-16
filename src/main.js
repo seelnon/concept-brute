@@ -539,6 +539,7 @@ class App {
         oilLoadSpan: 750,
         oilAutoReload: true,
         oilSpatulaHold: 0,
+        oilSpatulaPush: 10,
         oilDeplete: true,
         oilImpasto: valid === 'blender' ? 0 : 75,
         oilViscosity: valid === 'blender' ? 65 : 70,
@@ -4959,6 +4960,7 @@ class App {
     setDisp('fluid-tip-pickup-control', isClassicFluid ? 'block' : 'none');
     setDisp('fluid-tip-depth-control', isClassicFluid ? 'block' : 'none');
     setDisp('oil-spatula-hold-control', (isFluid && activeFluidMode === 'spatula') ? 'block' : 'none');
+    setDisp('oil-spatula-push-control', (isFluid && activeFluidMode === 'spatula') ? 'block' : 'none');
     setDisp('sumi-span-control', isSumi ? 'block' : 'none');
     setDisp('sumi-bristles-control', isSumiOrDry ? 'block' : 'none');
     const bristlesLbl = el('lbl-sumi-bristles');
@@ -5302,6 +5304,7 @@ class App {
         syncFluidUiSlider('slider-oil-height-shield', 'val-oil-height-shield', 'fluidHeightShield', 65);
         const holdVal = Math.max(0, Math.min(10, Math.round(getVal('oilSpatulaHold', 0))));
         setValSlider('slider-oil-spatula-hold', 'val-oil-spatula-hold', holdVal, (v) => (v <= 0 ? 'AUTO CLEAN' : `${Math.round(v)}x`));
+        syncFluidUiSlider('slider-oil-spatula-push', 'val-oil-spatula-push', 'oilSpatulaPush', 10);
 
         const chkOilStack = el('chk-oil-stack');
         if (chkOilStack) chkOilStack.checked = getVal('oilStackHeight', true);
@@ -5545,6 +5548,7 @@ class App {
             oilLoadSpan: settings.oilLoadSpan ?? 750,
             oilAutoReload: settings.oilAutoReload ?? true,
             oilSpatulaHold: settings.oilSpatulaHold ?? 0,
+            oilSpatulaPush: settings.oilSpatulaPush ?? 10,
             oilDeplete: settings.oilDeplete ?? true,
             oilImpasto: settings.oilImpasto ?? (activeFluidMode === 'blender' ? 0 : 75),
             oilViscosity: settings.oilViscosity ?? (activeFluidMode === 'blender' ? 65 : 70),
