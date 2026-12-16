@@ -1165,7 +1165,7 @@ export function deactivateSumiPaint(app, nextTool = null) {
   const panel = document.getElementById('panel-sumi');
   if (panel && nextTool !== TOOLS.DRY) panel.classList.add('hidden');
   if (app && app.engine) {
-    flushSumiToChunks(app.engine, nextTool === TOOLS.DRY);
+    stopSumiSimulation(app.engine);
     flushDryBrushCaches(app.engine);
   }
 }

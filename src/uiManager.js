@@ -3087,9 +3087,22 @@ function renderLayerStack(app) {
             lockBtn.onclick = (e) => {
                 e.stopPropagation();
                 if (!app.engine.layerSettings[i]) return;
-                app.engine.layerSettings[i].alphaLock = !app.engine.layerSettings[i].alphaLock;
+                const wasLocked = !!app.engine.layerSettings[i].alphaLock;
+                if (wasLocked) {
+                    if (app.engine.isDrawing) {
+                        try { app.engine._endStroke?.(); } catch (_) { app.engine.isDrawing = false; }
+                    }
+                    if (app.engine.activeLayer === i || app.engine.gpuRenderer?.sumiSolver?.layer === i) {
+                        stopSumiSimulation(app.engine);
+                    }
+                    if (app.engine.activeLayer === i) {
+                        app.engine.flushPendingGpuCommits?.({ keepSumiSession: false });
+                    }
+                }
+                app.engine.layerSettings[i].alphaLock = !wasLocked;
                 app.engine.layerSettingsDirty = true;
-                lockBtn.classList.toggle('lock-active');
+                lockBtn.classList.toggle('lock-active', !wasLocked);
+                app.engine.gpuRenderer?.requestRender?.();
                 if (app.autosaveEnabled) app._triggerAutoSave?.();
             };
             controls.appendChild(lockBtn);
