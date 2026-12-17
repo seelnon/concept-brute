@@ -1581,7 +1581,7 @@ export async function runPhantomToolsPrewarm(app, {
         evaporation: 24,
         capillarity: 75,
         backrun: 80,
-        turbulence: 8,
+        turbulence: 15,
         sootSnag: 55,
         depleteEnabled: true,
         splitEnabled: true,
@@ -2214,7 +2214,7 @@ export async function runSingleToolPrewarm(app, tool, {
       Object.assign(sumiSettings, {
         mode: 'draw', ink: 92, water: 76, bleed: 72, bristles: 24, stiffness: 58,
         splitDry: 54, depleteSpan: 550, glue: 40, warmth: 12, evaporation: 24,
-        capillarity: 75, backrun: 80, turbulence: 8, sootSnag: 55, depleteEnabled: true,
+        capillarity: 75, backrun: 80, turbulence: 15, sootSnag: 55, depleteEnabled: true,
         splitEnabled: true, tiltEnabled: false, autoReDip: true, followStroke: false,
         tipAngle: 0, pressureFlow: 35, pressureGate: 20, maxWater: 110, useHeightmap: false
       });

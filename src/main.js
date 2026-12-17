@@ -973,7 +973,7 @@ class App {
         sumiEvaporation: 28,
         sumiCapillarity: 62,
         sumiBackrun: 68,
-        sumiTurbulence: 0,
+        sumiTurbulence: 15,
         sumiSootSnag: 55,
         sumiDeplete: true,
         sumiSplitEnabled: true,
@@ -1162,7 +1162,7 @@ class App {
             sumiEvaporation: 28,
             sumiCapillarity: 62,
             sumiBackrun: 68,
-            sumiTurbulence: 0,
+            sumiTurbulence: 15,
             sumiSootSnag: 55,
             sumiDeplete: true,
             sumiSplitEnabled: true,
@@ -1263,7 +1263,7 @@ class App {
     map[TOOLS.SUMI].sumiEvaporation = 28;
     map[TOOLS.SUMI].sumiCapillarity = 62;
     map[TOOLS.SUMI].sumiBackrun = 68;
-    map[TOOLS.SUMI].sumiTurbulence = 0;
+    map[TOOLS.SUMI].sumiTurbulence = 15;
     map[TOOLS.SUMI].sumiSootSnag = 55;
     map[TOOLS.SUMI].sumiDeplete = true;
     map[TOOLS.SUMI].sumiSplitEnabled = true;
@@ -3234,6 +3234,29 @@ class App {
                             });
                         }
                         migrated._sumiQualDefaultV1 = true;
+                        changed = true;
+                    }
+                    if (tool === TOOLS.SUMI && !migrated._sumiTurb15CalibratedV1) {
+                        const patchTurb15 = (obj) => {
+                            if (!obj || typeof obj !== 'object') return;
+                            if (obj.sumiTurbulence === undefined || obj.sumiTurbulence === 0) {
+                                obj.sumiTurbulence = 15;
+                            }
+                        };
+                        patchTurb15(migrated);
+                        if (migrated.tips) {
+                            Object.keys(migrated.tips).forEach(tid => patchTurb15(migrated.tips[tid]));
+                        }
+                        if (migrated.sumiSubtools && typeof migrated.sumiSubtools === 'object') {
+                            Object.keys(migrated.sumiSubtools).forEach(m => {
+                                const sub = migrated.sumiSubtools[m];
+                                patchTurb15(sub);
+                                if (sub && sub.tips) {
+                                    Object.keys(sub.tips).forEach(tid => patchTurb15(sub.tips[tid]));
+                                }
+                            });
+                        }
+                        migrated._sumiTurb15CalibratedV1 = true;
                         changed = true;
                     }
                     if ((tool === TOOLS.SUMI || tool === TOOLS.DRY) && 'sumiDryMediaMode' in migrated) {
@@ -5353,7 +5376,7 @@ class App {
         syncSumiSlider('adv-sumi-evaporation', 'adv-sumi-evaporation-val', 'sumiEvaporation', 28, '%');
         syncSumiSlider('adv-sumi-capillarity', 'adv-sumi-capillarity-val', 'sumiCapillarity', 62, '%');
         syncSumiSlider('adv-sumi-backrun', 'adv-sumi-backrun-val', 'sumiBackrun', 68, '%');
-        syncSumiSlider('adv-sumi-turbulence', 'adv-sumi-turbulence-val', 'sumiTurbulence', 0, '%');
+        syncSumiSlider('adv-sumi-turbulence', 'adv-sumi-turbulence-val', 'sumiTurbulence', 15, '%');
         syncSumiSlider('adv-sumi-soot-snag', 'adv-sumi-soot-snag-val', 'sumiSootSnag', 55, '%');
         syncSumiSlider('adv-sumi-tip-angle', 'adv-sumi-tip-angle-val', 'sumiTipAngle', 0, '°');
         syncSumiSlider('adv-sumi-pressure-flow', 'adv-sumi-pressure-flow-val', 'sumiPressureFlow', 35, '%');
@@ -5584,7 +5607,7 @@ class App {
             sumiEvaporation: settings.sumiEvaporation ?? 28,
             sumiCapillarity: settings.sumiCapillarity ?? 62,
             sumiBackrun: settings.sumiBackrun ?? 68,
-            sumiTurbulence: settings.sumiTurbulence ?? 0,
+            sumiTurbulence: settings.sumiTurbulence ?? 15,
             sumiSootSnag: settings.sumiSootSnag ?? 55,
             sumiDeplete: settings.sumiDeplete ?? true,
             sumiSplitEnabled: settings.sumiSplitEnabled ?? true,

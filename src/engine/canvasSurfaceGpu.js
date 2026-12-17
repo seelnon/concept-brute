@@ -525,8 +525,9 @@ function sampleBastGrid(grid, wu, wv, kx, ky, perLong, perAcross) {
   const s = kx * wu + ky * wv;
   const t = -ky * wu + kx * wv;
   const n = sampleGridToroidal(grid, s, t, perLong, perAcross);
-  const ridge = 1.0 - Math.abs(n * 2.0 - 1.0);
-  return ridge * ridge;
+  const d = Math.abs(n * 2.0 - 1.0);
+  const smoothRidge = 1.0 - d * d * (3.0 - 2.0 * d);
+  return smoothRidge * smoothRidge * 0.88 + smoothRidge * 0.12;
 }
 
 /**
@@ -2779,11 +2780,12 @@ vec3 sampleSurfaceColorBiome(sampler2DArray tex, vec2 worldPos, float invScale, 
   return clamp(baseCol + vec3(macroCloud), 0.0, 1.0);
 }
 
-vec4 sampleSurfaceMapBiome(sampler2DArray mapTex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix) {
+vec4 sampleSurfaceMapBiome(sampler2DArray mapTex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix, float texelScale) {
   vec2 uvWorld = worldPos * invScale;
   vec2 uvBase = uvWorld + _sbSeedOffset(0.5);
-  vec2 ddx = vec2(invScale, 0.0);
-  vec2 ddy = vec2(0.0, invScale);
+  float dStep = invScale * max(1.0, texelScale);
+  vec2 ddx = vec2(dStep, 0.0);
+  vec2 ddy = vec2(0.0, dStep);
 
   vec4 outMap;
   if (biomeMix <= 0.01) {
@@ -2828,11 +2830,16 @@ vec4 sampleSurfaceMapBiome(sampler2DArray mapTex, vec2 worldPos, float invScale,
   return clamp(outMap, 0.0, 1.0);
 }
 
-vec4 sampleSurfacePoreBiome(sampler2DArray poreTex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix) {
+vec4 sampleSurfaceMapBiome(sampler2DArray mapTex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix) {
+  return sampleSurfaceMapBiome(mapTex, worldPos, invScale, biomeMix, allowRotate, scaleSpread, patchMix, 1.0);
+}
+
+vec4 sampleSurfacePoreBiome(sampler2DArray poreTex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix, float texelScale) {
   vec2 uvWorld = worldPos * invScale;
   vec2 uvBase = uvWorld + _sbSeedOffset(0.5);
-  vec2 ddx = vec2(invScale, 0.0);
-  vec2 ddy = vec2(0.0, invScale);
+  float dStep = invScale * max(1.0, texelScale);
+  vec2 ddx = vec2(dStep, 0.0);
+  vec2 ddy = vec2(0.0, dStep);
 
   vec4 outPore;
   if (biomeMix <= 0.01) {
@@ -2870,6 +2877,10 @@ vec4 sampleSurfacePoreBiome(sampler2DArray poreTex, vec2 worldPos, float invScal
   }
 
   return clamp(outPore, 0.0, 1.0);
+}
+
+vec4 sampleSurfacePoreBiome(sampler2DArray poreTex, vec2 worldPos, float invScale, float biomeMix, float allowRotate, float scaleSpread, float patchMix) {
+  return sampleSurfacePoreBiome(poreTex, worldPos, invScale, biomeMix, allowRotate, scaleSpread, patchMix, 1.0);
 }
 `;
 
