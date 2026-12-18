@@ -2320,7 +2320,7 @@ export function setupUI(app) {
                 if (isDry) {
                     syncDrySettingsFromTip(ts, true);
                 } else {
-                    syncSumiSettingsFromTip(ts);
+                    syncSumiSettingsFromTip(ts, app.engine || null);
                 }
             }
         }
@@ -2431,6 +2431,40 @@ export function setupUI(app) {
             };
         }
     });
+
+    const applySumiColorModeUI = (mode) => {
+        const nextMode = mode === 'km' ? 'km' : 'rgb';
+        const prevMode = sumiSettings.colorMode === 'km' ? 'km' : 'rgb';
+        if (nextMode !== prevMode && app.engine) {
+            if (app.engine.isDrawing && typeof app.engine._endStroke === 'function') {
+                try { app.engine._endStroke(); } catch (_) { app.engine.isDrawing = false; }
+            }
+            clearSumiPores(app.engine);
+        }
+        app.updateActiveSetting('sumiColorMode', nextMode);
+        syncSumiLive(false);
+        const btnKm = document.getElementById('btn-sumi-color-km');
+        const btnRgb = document.getElementById('btn-sumi-color-rgb');
+        if (btnKm) btnKm.classList.toggle('active-btn', nextMode === 'km');
+        if (btnRgb) btnRgb.classList.toggle('active-btn', nextMode === 'rgb');
+        const warmthGroup = document.getElementById('adv-sumi-warmth-group');
+        const warmthInput = document.getElementById('adv-sumi-warmth');
+        const warmthValEl = document.getElementById('adv-sumi-warmth-val');
+        if (warmthGroup) warmthGroup.style.opacity = nextMode === 'rgb' ? '0.4' : '1';
+        if (warmthInput) warmthInput.disabled = nextMode === 'rgb';
+        if (warmthValEl) {
+            warmthValEl.innerText = nextMode === 'rgb'
+                ? 'OFF (RGB)'
+                : `${Math.round(parseFloat(warmthInput?.value || '0') || 0)}`;
+        }
+        app._status(nextMode === 'rgb'
+            ? 'SUMI COLOR: RGB (BAKED PREVIOUS STROKES)'
+            : 'SUMI COLOR: KUBELKA-MUNK (BAKED PREVIOUS STROKES)');
+    };
+    const btnSumiColorKm = document.getElementById('btn-sumi-color-km');
+    if (btnSumiColorKm) btnSumiColorKm.onclick = () => applySumiColorModeUI('km');
+    const btnSumiColorRgb = document.getElementById('btn-sumi-color-rgb');
+    if (btnSumiColorRgb) btnSumiColorRgb.onclick = () => applySumiColorModeUI('rgb');
 
     const btnSumiAutoReDip = document.getElementById('btn-sumi-auto-redip');
     if (btnSumiAutoReDip) {
@@ -2763,6 +2797,12 @@ export function setupUI(app) {
         if (!el) return;
         el.oninput = (e) => {
             const val = parseFloat(e.target.value);
+            if (el.classList.contains('brutal-bar-range')) {
+                const min = parseFloat(el.min || '0');
+                const max = parseFloat(el.max || '100');
+                const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+                el.style.setProperty('--fill', `${pct}%`);
+            }
             const isBlender = oilSettings.mode === 'blender';
             const valEl = document.getElementById(valId);
             if (valEl) {
@@ -2792,6 +2832,7 @@ export function setupUI(app) {
     bindOilSlider('slider-oil-tip-angle', 'val-oil-tip-angle', 'oilTipAngle', '°', true);
     bindOilSlider('slider-oil-height-shield', 'val-oil-height-shield', 'fluidHeightShield', '%', false);
     bindOilSlider('slider-oil-spatula-push', 'val-oil-spatula-push', 'oilSpatulaPush', '%', false);
+    bindOilSlider('slider-oil-spatula-spread', 'val-oil-spatula-spread', 'oilSpatulaSpread', '%', false);
 
     const spatulaHoldSlider = document.getElementById('slider-oil-spatula-hold');
     if (spatulaHoldSlider) {

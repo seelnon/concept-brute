@@ -653,7 +653,7 @@ void main() {
     } else {
       if (resVol > 0.002) {
         MixboxLatent outLat = mixboxToLatent(clamp(resCol, 0.0, 1.0));
-        outRes = (row == 2) ? outLat.w : vec4(outLat.r, 0.0);
+        outRes = (row == 2) ? outLat.w : vec4(outLat.r, clamp(lifted, 0.0, 1.0));
       } else {
         outRes = vec4(0.0);
       }
@@ -882,6 +882,209 @@ void main() {
       outVal = vec4(globalCol, globalAlpha);
     } else {
       outVal = vec4(0.0);
+    }
+  }
+}
+`;
+
+// 48x4 Spatula Blade Mechanical Paint-Amount Spread Shader (bell curve centered at grab/load sites; preserves distinct slot colors)
+const KNIFE_SPREAD_FS = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_reservoir;
+uniform sampler2D u_clumpTex;
+uniform int u_clumpCount;
+uniform int u_physicalMix;
+uniform float u_spatulaSpread;
+uniform float u_radius;
+uniform int u_isInitTouch;
+
+${GLSL_RYB_MIX}
+
+out vec4 outRes;
+
+void main() {
+  int idx = int(gl_FragCoord.x);
+  int row = int(gl_FragCoord.y);
+  if (idx >= u_clumpCount) {
+    outRes = vec4(0.0);
+    return;
+  }
+
+  vec4 curTexel = texelFetch(u_reservoir, ivec2(idx, row), 0);
+  float s = clamp(u_spatulaSpread, 0.0, 1.0);
+  if (s <= 0.001 || u_clumpCount <= 1) {
+    outRes = (row == 3) ? vec4(curTexel.rgb, 0.0) : curTexel;
+    return;
+  }
+
+  int n = min(u_clumpCount, ${MAX_CLUMPS});
+  vec2 posArr[${MAX_CLUMPS}];
+  float effVolArr[${MAX_CLUMPS}];
+  float deltaArr[${MAX_CLUMPS}];
+  float validArr[${MAX_CLUMPS}];
+
+  float sumVol = 0.0;
+  float sumDelta = 0.0;
+  vec2 bMin = vec2(1e9);
+  vec2 bMax = vec2(-1e9);
+
+  for (int k = 0; k < ${MAX_CLUMPS}; k++) {
+    if (k >= n) break;
+    vec4 kr = texelFetch(u_reservoir, ivec2(k, 0), 0);
+    vec4 kz = texelFetch(u_reservoir, ivec2(k, 1), 0);
+    vec4 kl3 = texelFetch(u_reservoir, ivec2(k, 3), 0);
+    float kv = clamp(kr.a, 0.0, 1.0);
+    float ka = clamp(kz.b, 0.0, 1.0);
+    bool kValid = (kv > 0.005 && ka > 0.002);
+    float kEff = kValid ? kv : 0.0;
+    float kDelta = kValid ? clamp(kl3.a, 0.0, kEff) : 0.0;
+    vec2 kp = texelFetch(u_clumpTex, ivec2(k, 0), 0).zw;
+
+    posArr[k] = kp;
+    effVolArr[k] = kEff;
+    deltaArr[k] = kDelta;
+    validArr[k] = kValid ? 1.0 : 0.0;
+    sumVol += kEff;
+    sumDelta += kDelta;
+    bMin = min(bMin, kp);
+    bMax = max(bMax, kp);
+  }
+
+  bool hasGrab = (u_isInitTouch == 1) || (sumDelta > 0.003);
+  if (sumVol <= 0.005 || !hasGrab) {
+    outRes = (row == 3) ? vec4(curTexel.rgb, 0.0) : curTexel;
+    return;
+  }
+
+  float bladeSpan = max(max(u_radius * 1.5, 4.0), length(bMax - bMin));
+  float invSpanSq = 1.0 / (bladeSpan * bladeSpan);
+
+  float sCurve = pow(s, 1.35);
+  float sigmaNorm = mix(0.08, 1.05, sCurve);
+  float invTwoSigmaSq = 1.0 / (2.0 * sigmaNorm * sigmaNorm);
+  float flatMix = smoothstep(0.82, 1.0, s);
+
+  float baseParticipate = (u_isInitTouch == 1)
+    ? mix(0.60, 1.0, s)
+    : max(clamp(sumDelta / max(sumVol, 0.02), 0.12, 1.0) * s, flatMix);
+
+  float rowScale[${MAX_CLUMPS}];
+  for (int j = 0; j < ${MAX_CLUMPS}; j++) {
+    if (j >= n) break;
+    float rSum = 0.0;
+    vec2 pj = posArr[j];
+    for (int k = 0; k < ${MAX_CLUMPS}; k++) {
+      if (k >= n) break;
+      vec2 d = pj - posArr[k];
+      float d2Norm = dot(d, d) * invSpanSq;
+      float w = mix(exp(-d2Norm * invTwoSigmaSq), 1.0, flatMix);
+      rSum += w;
+    }
+    rowScale[j] = 1.0 / max(1e-5, rSum);
+  }
+
+  vec2 myPos = posArr[idx];
+  float myStay = max(0.0, effVolArr[idx] - deltaArr[idx]) * (1.0 - baseParticipate);
+  float spreadAccum = 0.0;
+
+  vec4 nbrWAccum = vec4(0.0);
+  vec3 nbrRAccum = vec3(0.0);
+  float nbrAlphaAccum = 0.0;
+  float nbrZAccum = 0.0;
+  float nbrColW = 0.0;
+  bool myValid = (validArr[idx] > 0.5);
+
+  for (int k = 0; k < ${MAX_CLUMPS}; k++) {
+    if (k >= n) break;
+    float seedK = deltaArr[k] + max(0.0, effVolArr[k] - deltaArr[k]) * baseParticipate;
+    vec2 pk = posArr[k];
+    vec2 dMy = myPos - pk;
+    float d2NormMy = dot(dMy, dMy) * invSpanSq;
+    float wMyK = mix(exp(-d2NormMy * invTwoSigmaSq), 1.0, flatMix);
+
+    if (seedK > 0.00001) {
+      float cSum = 0.0;
+      for (int m = 0; m < ${MAX_CLUMPS}; m++) {
+        if (m >= n) break;
+        vec2 dm = posArr[m] - pk;
+        float d2NormM = dot(dm, dm) * invSpanSq;
+        float wMK = mix(exp(-d2NormM * invTwoSigmaSq), 1.0, flatMix);
+        cSum += rowScale[m] * wMK;
+      }
+      float colScaleK = 1.0 / max(1e-5, cSum);
+      spreadAccum += (rowScale[idx] * wMyK * colScaleK) * seedK;
+    }
+
+    if (!myValid && validArr[k] > 0.5) {
+      float proxW = (wMyK + 0.0005 * exp(-d2NormMy * 6.0)) * effVolArr[k];
+      if (proxW > 0.000001) {
+        vec4 kr = texelFetch(u_reservoir, ivec2(k, 0), 0);
+        vec4 kz = texelFetch(u_reservoir, ivec2(k, 1), 0);
+        if (u_physicalMix == 1) {
+          vec4 latW = texelFetch(u_reservoir, ivec2(k, 2), 0);
+          vec3 latR = texelFetch(u_reservoir, ivec2(k, 3), 0).rgb;
+          nbrWAccum += latW * proxW;
+          nbrRAccum += latR * proxW;
+        } else {
+          nbrRAccum += kr.rgb * proxW;
+        }
+        nbrAlphaAccum += clamp(kz.b, 0.0, 1.0) * proxW;
+        nbrZAccum += max(0.0, kz.r) * proxW;
+        nbrColW += proxW;
+      }
+    }
+  }
+
+  float myOutVol = clamp(myStay + spreadAccum, 0.0, 1.0);
+  vec4 myRes = texelFetch(u_reservoir, ivec2(idx, 0), 0);
+  vec4 myZState = texelFetch(u_reservoir, ivec2(idx, 1), 0);
+
+  if (myOutVol <= 0.005) {
+    if (row == 1) {
+      outRes = vec4(0.0, clamp(myZState.g, 0.0, 1.0), 0.0, myZState.a);
+    } else {
+      outRes = vec4(0.0);
+    }
+    return;
+  }
+
+  vec3 outCol = myRes.rgb;
+  float outAlpha = clamp(myZState.b, 0.0, 1.0);
+  float outZ = max(0.0, myZState.r);
+
+  if (!myValid) {
+    if (nbrColW > 0.000001) {
+      float invC = 1.0 / nbrColW;
+      outCol = (u_physicalMix == 1)
+        ? mixboxFromAccum(nbrWAccum, nbrRAccum, invC)
+        : clamp(nbrRAccum * invC, 0.0, 1.0);
+      outAlpha = clamp(nbrAlphaAccum * invC, 0.0, 1.0);
+      outZ = max(0.0, nbrZAccum * invC);
+    } else {
+      myOutVol = 0.0;
+    }
+  }
+
+  if (myOutVol <= 0.005 || outAlpha <= 0.002) {
+    if (row == 1) {
+      outRes = vec4(0.0, clamp(myZState.g, 0.0, 1.0), 0.0, myZState.a);
+    } else {
+      outRes = vec4(0.0);
+    }
+    return;
+  }
+
+  if (row == 0) {
+    outRes = vec4(clamp(outCol, 0.0, 1.0), myOutVol);
+  } else if (row == 1) {
+    outRes = vec4(clamp(outZ, 0.0, ${MAX_HEIGHT.toFixed(1)}), clamp(myZState.g, 0.0, 1.0), clamp(outAlpha, 0.0, 1.0), myZState.a);
+  } else {
+    if (myValid) {
+      outRes = (row == 2) ? texelFetch(u_reservoir, ivec2(idx, 2), 0) : vec4(texelFetch(u_reservoir, ivec2(idx, 3), 0).rgb, 0.0);
+    } else {
+      MixboxLatent outLat = mixboxToLatent(clamp(outCol, 0.0, 1.0));
+      outRes = (row == 2) ? outLat.w : vec4(outLat.r, 0.0);
     }
   }
 }
@@ -2818,6 +3021,15 @@ export class GpuOilSolver {
         uniforms: ['u_paint', 'u_state']
       },
       {
+        prop: 'progKnifeSpread',
+        locsProp: 'knifeSpreadLocs',
+        vs: QUAD_UNIT_VS,
+        fs: KNIFE_SPREAD_FS,
+        label: 'Oil:knifeSpread',
+        tier: 'core',
+        uniforms: ['u_reservoir', 'u_clumpTex', 'u_clumpCount', 'u_physicalMix', 'u_spatulaSpread', 'u_radius', 'u_isInitTouch']
+      },
+      {
         prop: 'progKnifeReduce',
         locsProp: 'knifeReduceLocs',
         vs: QUAD_UNIT_VS,
@@ -3989,6 +4201,25 @@ export class GpuOilSolver {
       gl.uniform1f(this.bakeSurfLocs.u_surfaceDebrisOffMask, 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (stepIdx === 11 && this.progKnifeReduce && this.progDepositSpatula && this.knifeGlobal) {
+      if (this.progKnifeSpread) {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.viewport(0, 0, 1, 4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.resA.fbo);
+        gl.useProgram(this.progKnifeSpread);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.resB.tex);
+        gl.uniform1i(this.knifeSpreadLocs.u_reservoir, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
+        gl.uniform1i(this.knifeSpreadLocs.u_clumpTex, 1);
+        gl.uniform1i(this.knifeSpreadLocs.u_clumpCount, 1);
+        gl.uniform1i(this.knifeSpreadLocs.u_physicalMix, 1);
+        gl.uniform1f(this.knifeSpreadLocs.u_spatulaSpread, 0.5);
+        gl.uniform1f(this.knifeSpreadLocs.u_radius, 10.0);
+        gl.uniform1i(this.knifeSpreadLocs.u_isInitTouch, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+
       gl.disable(gl.SCISSOR_TEST);
       gl.viewport(0, 0, 1, 2);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.knifeGlobal.fbo);
@@ -5521,6 +5752,29 @@ export class GpuOilSolver {
       this._swapRes();
 
       if (params.modeInt === 1) {
+        if ((params.spatulaSpread || 0) > 0.001 && this.progKnifeSpread) {
+          gl.disable(gl.SCISSOR_TEST);
+          gl.viewport(0, 0, clumpCount, 4);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this._dstRes().fbo);
+          gl.useProgram(this.progKnifeSpread);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this._srcRes().tex);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
+          if (!this._samplerInitProgs.has(this.progKnifeSpread)) {
+            this._samplerInitProgs.add(this.progKnifeSpread);
+            gl.uniform1i(this.knifeSpreadLocs.u_reservoir, 0);
+            gl.uniform1i(this.knifeSpreadLocs.u_clumpTex, 1);
+          }
+          gl.uniform1i(this.knifeSpreadLocs.u_clumpCount, clumpCount);
+          gl.uniform1i(this.knifeSpreadLocs.u_physicalMix, physicalMix);
+          gl.uniform1f(this.knifeSpreadLocs.u_spatulaSpread, params.spatulaSpread);
+          gl.uniform1f(this.knifeSpreadLocs.u_radius, params.radius);
+          gl.uniform1i(this.knifeSpreadLocs.u_isInitTouch, params.isInitTouch ? 1 : 0);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          this._swapRes();
+        }
+
         // 2.5. Global 1x2 Spatula Reservoir Reduction + Mixbox Solve (runs once per step)
         gl.disable(gl.SCISSOR_TEST);
         gl.viewport(0, 0, 1, 2);

@@ -42,7 +42,8 @@ export const oilSettings = {
   shading: true,        // Real-time 3D Sobel impasto lighting
   heightShield: 65,     // Thick impasto shields paper texture (0..100%)
   spatulaHold: 0,       // Spatula Knife Auto Clean (0) <-> Hold Paint (1..10x)
-  spatulaPush: 10       // Spatula Paint Push / Liquify Bulldozer (0..100%, 10% = 1x, 100% = 10x)
+  spatulaPush: 10,      // Spatula Paint Push / Liquify Bulldozer (0..100%, 10% = 1x, 100% = 10x)
+  spatulaSpread: 0      // Spatula Paint Squash Spread (0% = off, 1..99% = bell curve around peak, 100% = equal across blade)
 };
 
 export function syncOilSettingsFromTip(tipSettings) {
@@ -55,6 +56,7 @@ export function syncOilSettingsFromTip(tipSettings) {
   oilSettings.loadSpan = tipSettings.oilLoadSpan ?? 750;
   oilSettings.spatulaHold = Math.max(0, Math.min(10, Math.round(tipSettings.oilSpatulaHold ?? 0)));
   oilSettings.spatulaPush = Math.max(0, Math.min(100, tipSettings.oilSpatulaPush ?? 10));
+  oilSettings.spatulaSpread = Math.max(0, Math.min(100, tipSettings.oilSpatulaSpread ?? 0));
   oilSettings.autoReload = mode === 'spatula'
     ? (oilSettings.spatulaHold <= 0)
     : (tipSettings.oilAutoReload !== undefined ? !!tipSettings.oilAutoReload : true);
@@ -853,6 +855,7 @@ export function updateOilSubtoolUI(mode, engine = null) {
   setElDisp('group-fluid-pressure-height', showClassicTipSliders ? '' : 'none');
   setElDisp('oil-spatula-hold-control', (isFluidToolActive && isSpatula) ? 'block' : 'none');
   setElDisp('oil-spatula-push-control', (isFluidToolActive && isSpatula) ? 'block' : 'none');
+  setElDisp('oil-spatula-spread-row', isSpatula ? 'flex' : 'none');
 
   const spatulaHoldSlider = document.getElementById('slider-oil-spatula-hold');
   const spatulaHoldValEl = document.getElementById('val-oil-spatula-hold');
@@ -865,6 +868,15 @@ export function updateOilSubtoolUI(mode, engine = null) {
   const pushVal = Math.max(0, Math.min(100, Math.round(oilSettings.spatulaPush ?? 10)));
   if (spatulaPushSlider) spatulaPushSlider.value = String(pushVal);
   if (spatulaPushValEl) spatulaPushValEl.innerText = `${pushVal}%`;
+
+  const spatulaSpreadSlider = document.getElementById('slider-oil-spatula-spread');
+  const spatulaSpreadValEl = document.getElementById('val-oil-spatula-spread');
+  const spreadVal = Math.max(0, Math.min(100, Math.round(oilSettings.spatulaSpread ?? 0)));
+  if (spatulaSpreadSlider) {
+    spatulaSpreadSlider.value = String(spreadVal);
+    spatulaSpreadSlider.style.setProperty('--fill', `${spreadVal}%`);
+  }
+  if (spatulaSpreadValEl) spatulaSpreadValEl.innerText = `${spreadVal}%`;
 
   const rowDeplete = document.getElementById('oil-row-deplete');
   if (rowDeplete) rowDeplete.style.display = activeMode === 'oil' ? 'block' : 'none';
@@ -1444,6 +1456,7 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         loadSpan,
         spatulaHold: modeInt === 1 ? Math.max(0, Math.min(10, oilSettings.spatulaHold ?? 0)) : 0,
         spatulaPush,
+        spatulaSpread: modeInt === 1 ? Math.max(0.0, Math.min(1.0, (oilSettings.spatulaSpread ?? 0) / 100.0)) : 0.0,
         depleteStep: stepInfo ? stepInfo.depleteStep : 0,
         depleteEnabled: isBlender ? true : !!oilSettings.depleteEnabled,
         paintR: (modeInt === 1 || modeInt === 2 || modeInt === 3) ? 0 : stepColor.r,

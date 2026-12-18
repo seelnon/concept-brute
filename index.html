@@ -1881,12 +1881,12 @@
                       </div>
                       <input type="range" id="adv-sumi-glue" min="0" max="100" step="1" value="42" class="brutal-range" style="width: 100%;">
                    </div>
-                   <div class="settings-group">
+                   <div class="settings-group" id="adv-sumi-warmth-group">
                       <div style="display: flex; justify-content: space-between; align-items: center;">
                           <label class="settings-label">INK WARMTH (BLUE ↔ WARM)</label>
-                          <span id="adv-sumi-warmth-val" style="font-size: 9px; font-weight: 900;">12</span>
+                          <span id="adv-sumi-warmth-val" style="font-size: 9px; font-weight: 900;">0</span>
                       </div>
-                      <input type="range" id="adv-sumi-warmth" min="-100" max="100" step="1" value="12" class="brutal-range" style="width: 100%;">
+                      <input type="range" id="adv-sumi-warmth" min="-100" max="100" step="1" value="0" class="brutal-range" style="width: 100%;">
                    </div>
                    <div class="settings-group">
                       <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -3524,10 +3524,17 @@
         <!-- BINGHAM OIL / SPATULA / BLENDER / SCRAPER CONTROLS (SUBTOOLS 2..5) -->
         <div id="oil-paint-controls" style="display: none; flex-direction: column; gap: 7px;">
           <!-- BRISTLE / BLADE PREVIEW & PAINT LOAD -->
-          <div style="display: flex; gap: 6px; align-items: stretch; border: 1px solid black; padding: 4px; background: white;">
+          <div style="display: flex; gap: 6px; align-items: center; border: 1px solid black; padding: 4px; background: white;">
             <canvas id="oil-bristle-preview" width="80" height="80" style="width: 60px; height: 60px; border: 1px solid black; flex-shrink: 0; background: #f5f3ec;"></canvas>
-            <div style="flex: 1; display: flex; flex-direction: column; justify-content: space-between; gap: 3px; min-width: 0;">
+            <div style="flex: 1; display: flex; flex-direction: column; justify-content: space-between; gap: 3px; min-width: 0; align-self: stretch;">
               <span id="oil-load-state" style="font-size: 7px; font-weight: 900; letter-spacing: 0.03em; background: black; color: white; padding: 2px 4px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">LOAD 100%</span>
+              <div id="oil-spatula-spread-row" class="slider-container" style="display: none; gap: 1px; margin: 0;" title="Distribute grabbed paint amount across the blade on a bell curve centered at peak load (100% = equal across whole blade, keeps distinct colors)">
+                <div class="slider-header" style="margin: 0; line-height: 1.05;">
+                  <label class="slider-label" style="font-size: 7px;">SPREAD PAINT</label>
+                  <span id="val-oil-spatula-spread" class="slider-value" style="font-size: 7px; font-weight: bold;">0%</span>
+                </div>
+                <input type="range" id="slider-oil-spatula-spread" min="0" max="100" step="1" value="0" class="brutal-range brutal-bar-range" style="--fill: 0%; margin: 0;">
+              </div>
               <button id="btn-oil-auto-reload" class="brutal-btn active-btn" style="font-size: 7px; height: 18px; padding: 0 4px;">AUTO LOAD</button>
               <button id="btn-oil-reload" class="brutal-btn" style="font-size: 7px; height: 18px; padding: 0 4px;">CLEAN / LOAD</button>
             </div>
@@ -3836,6 +3843,15 @@
               <span id="val-sumi-bleed" class="slider-value" style="font-size: 8px; font-weight: bold;">50%</span>
             </div>
             <input type="range" id="slider-sumi-bleed" min="0" max="100" value="50" class="brutal-range">
+          </div>
+
+          <!-- INK COLOR TRANSFER: KUBELKA-MUNK vs RGB -->
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 1px solid black; padding: 4px 6px; background: white;" title="K/M: Classic raw Kubelka-Munk soot stack + Ink Warmth. RGB: Calibrates the K/M stack so full ink concentration targets the exact palette RGB color and disables Ink Warmth.">
+            <span style="font-size: 8px; font-weight: bold; user-select: none;">COLOR MODE</span>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 3px;">
+              <button id="btn-sumi-color-km" class="brutal-btn" style="font-size: 7px; height: 17px; padding: 0 5px;">K/M</button>
+              <button id="btn-sumi-color-rgb" class="brutal-btn active-btn" style="font-size: 7px; height: 17px; padding: 0 5px;">RGB</button>
+            </div>
           </div>
         </div>
 

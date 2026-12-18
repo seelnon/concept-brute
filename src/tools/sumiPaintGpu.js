@@ -441,6 +441,7 @@ uniform float u_brushWaterHold;
 uniform float u_glueVisc;
 uniform vec3 u_pigmentK;
 uniform int u_physicalMix;
+uniform int u_rgbColorMode;
 
 in vec2 v_uv;
 
@@ -505,7 +506,9 @@ void main() {
     float wCharge = clamp(u_waterCharge, 0.0, 1.0);
     float waterGain = totalWatAdd * 0.45 * (0.28 + 0.72 * kTooth);
     float dilution = mix(1.18, 0.58, wCharge);
-    float inkGain = totalInkAdd * 0.52 * kTooth * dilution * (0.08 + 1.20 * u_inkConcentration);
+    float inkGain = (u_rgbColorMode == 1)
+      ? (totalInkAdd * 0.068 * kTooth * dilution)
+      : (totalInkAdd * 0.52 * kTooth * dilution * (0.08 + 1.20 * u_inkConcentration));
 
     surf.r = min(strokeCap, surf.r + waterGain * brushHeadroom);
     surf.g = clamp(surf.g + inkGain * (0.15 + u_glueVisc * 0.65) * 0.55, 0.0, 2.0);
@@ -523,7 +526,8 @@ void main() {
           vec3 refA = clamp(1.0 - surfPig.rgb, 0.0, 1.0);
           vec3 refB = clamp(1.0 - u_pigmentK, 0.0, 1.0);
           vec3 refMix = mixPaintCol(refA, refB, tMix, 1);
-          surfPig.rgb = clamp(1.0 - refMix, 0.02, 1.0);
+          float minKFloor = (u_rgbColorMode == 1) ? 0.0 : 0.02;
+          surfPig.rgb = clamp(1.0 - refMix, minKFloor, 1.0);
         } else {
           surfPig.rgb = mix(surfPig.rgb, u_pigmentK, tMix);
         }
@@ -1517,6 +1521,7 @@ uniform int u_alphaLock;
 uniform int u_unpremult;
 uniform int u_useHeightmap;
 uniform int u_heightSource;
+uniform int u_rgbColorMode;
 
 in vec2 v_uv;
 out vec4 outColor;
@@ -1545,7 +1550,9 @@ float evalKm(vec2 ab, float rgIn) {
 
 vec3 layerK(vec4 pig, vec3 warmShift) {
   if (pig.a <= 1e-5) return vec3(0.0);
-  vec3 kUnit = clamp(pig.rgb + warmShift * 0.35, 0.02, 1.0);
+  float minKFloor = (u_rgbColorMode == 1) ? 0.0 : 0.02;
+  vec3 shift = (u_rgbColorMode == 1) ? vec3(0.0) : (warmShift * 0.35);
+  vec3 kUnit = clamp(pig.rgb + shift, minKFloor, 1.0);
   return kUnit * pig.a;
 }
 
@@ -1615,7 +1622,9 @@ void main() {
   float maxK = max(max(K_eff.r, K_eff.g), K_eff.b);
   float minK = min(min(K_eff.r, K_eff.g), K_eff.b);
   float chromaSpread = max(0.0, maxK - minK);
-  vec3 S_total = max(vec3(0.0004), vec3(maxK * 0.020 + chromaSpread * 0.22));
+  vec3 S_total = (u_rgbColorMode == 1)
+    ? max(vec3(0.0004), K_eff * 0.0025)
+    : max(vec3(0.0004), vec3(maxK * 0.020 + chromaSpread * 0.22));
 
   // Compute (a, bc) once per channel; evaluate over white & black for exact halo-free optical alpha
   vec2 abR = kmPair(K_eff.r, S_total.r);
@@ -1756,6 +1765,7 @@ uniform float u_inkWarmth;
 uniform int u_alphaLock;
 uniform int u_useHeightmap;
 uniform int u_heightSource;
+uniform int u_rgbColorMode;
 
 in vec2 v_workUv;
 in vec2 v_tileUv;
@@ -1785,7 +1795,9 @@ float evalKm(vec2 ab, float rgIn) {
 
 vec3 layerK(vec4 pig, vec3 warmShift) {
   if (pig.a <= 1e-5) return vec3(0.0);
-  vec3 kUnit = clamp(pig.rgb + warmShift * 0.35, 0.02, 1.0);
+  float minKFloor = (u_rgbColorMode == 1) ? 0.0 : 0.02;
+  vec3 shift = (u_rgbColorMode == 1) ? vec3(0.0) : (warmShift * 0.35);
+  vec3 kUnit = clamp(pig.rgb + shift, minKFloor, 1.0);
   return kUnit * pig.a;
 }
 
@@ -1849,7 +1861,9 @@ void main() {
   float maxK = max(max(K_eff.r, K_eff.g), K_eff.b);
   float minK = min(min(K_eff.r, K_eff.g), K_eff.b);
   float chromaSpread = max(0.0, maxK - minK);
-  vec3 S_total = max(vec3(0.0004), vec3(maxK * 0.020 + chromaSpread * 0.22));
+  vec3 S_total = (u_rgbColorMode == 1)
+    ? max(vec3(0.0004), K_eff * 0.0025)
+    : max(vec3(0.0004), vec3(maxK * 0.020 + chromaSpread * 0.22));
 
   vec2 abR = kmPair(K_eff.r, S_total.r);
   vec2 abG = kmPair(K_eff.g, S_total.g);
@@ -2539,6 +2553,7 @@ export class GpuSumiSolver {
     this._consecutiveSimSkips = 0;
     this._secStarveCount = 0;
     this._retireDryQueue = new Set();
+    this._retireDryClusters = [];
 
     this._instSegData = new Float32Array(MAX_INSTANCES * 4);
     this._instPropData = new Float32Array(MAX_INSTANCES * 4);
@@ -2566,7 +2581,7 @@ export class GpuSumiSolver {
     s.passiveTiles = this.passiveTiles.size;
     s.inFlightSyncs = this.getInFlightSyncCount();
     s.inFlightBackups = this._inFlightChunkBackups.length;
-    s.retireQueue = this._retireDryQueue ? this._retireDryQueue.size : 0;
+    s.retireQueue = (this._retireDryQueue ? this._retireDryQueue.size : 0) + (this._retireDryClusters ? this._retireDryClusters.length : 0);
     s.isStatic = !!(engine && engine.isStatic);
     s.canvasDim = engine
       ? (engine.isStatic ? `${engine.staticWidth}x${engine.staticHeight}` : `${engine.chunkSize}x${engine.chunkSize}`)
@@ -2623,7 +2638,7 @@ export class GpuSumiSolver {
           'u_surfSlip', 'u_mode', 'u_alphaLock', 'u_useHeightmap', 'u_heightSource',
           'u_brushVel', 'u_inkConcentration',
           'u_inkAffection', 'u_waterCharge', 'u_maxWater', 'u_brushWaterHold', 'u_glueVisc',
-          'u_pigmentK', 'u_physicalMix',
+          'u_pigmentK', 'u_physicalMix', 'u_rgbColorMode',
           'u_hasSelMask', 'u_selMask', 'u_selMaskRect', 'u_workOrigin'
         ]
       },
@@ -2724,7 +2739,7 @@ export class GpuSumiSolver {
         tier: 'core',
         uniforms: [
           'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_dryPig', 'u_baseBg', 'u_sub', 'u_lockAlpha',
-          'u_inkWarmth', 'u_alphaLock', 'u_unpremult', 'u_useHeightmap', 'u_heightSource'
+          'u_inkWarmth', 'u_alphaLock', 'u_unpremult', 'u_useHeightmap', 'u_heightSource', 'u_rgbColorMode'
         ]
       },
       {
@@ -2737,7 +2752,7 @@ export class GpuSumiSolver {
         uniforms: [
           'u_srcRect', 'u_dstRect', 'u_workRect', 'u_tileRect', 'u_workUvClamp',
           'u_surf', 'u_surfPig', 'u_pore', 'u_porePig', 'u_dryPig', 'u_baseBg', 'u_sub', 'u_lockAlpha',
-          'u_hasBase', 'u_inkWarmth', 'u_alphaLock', 'u_useHeightmap', 'u_heightSource'
+          'u_hasBase', 'u_inkWarmth', 'u_alphaLock', 'u_useHeightmap', 'u_heightSource', 'u_rgbColorMode'
         ]
       },
       { prop: 'progEdgeProbe', locsProp: 'locEdgeProbe', vs: QUAD_VS, fs: EDGE_PROBE_FRAG, label: 'Sumi:edgeProbe', tier: 'core', uniforms: ['u_surf', 'u_pore', 'u_innerUv', 'u_bandUv', 'u_probePhase'] },
@@ -3344,6 +3359,7 @@ export class GpuSumiSolver {
           gl.uniform1i(this.locApply.u_heightSource, 0);
           gl.uniform1f(this.locApply.u_maxWater, 1.45);
           gl.uniform1f(this.locApply.u_brushWaterHold, 1.0);
+          gl.uniform1i(this.locApply.u_rgbColorMode, 0);
           this._bindSelectionMaskUniforms(this.locApply, null, 0, 0);
         });
         break;
@@ -3471,6 +3487,7 @@ export class GpuSumiSolver {
           gl.uniform1i(this.locComp.u_unpremult, 0);
           gl.uniform1i(this.locComp.u_useHeightmap, 0);
           gl.uniform1i(this.locComp.u_heightSource, 0);
+          gl.uniform1i(this.locComp.u_rgbColorMode, 0);
         });
         break;
       case 15:
@@ -3555,6 +3572,7 @@ export class GpuSumiSolver {
           gl.uniform1i(this.locCompRect.u_alphaLock, 0);
           gl.uniform1i(this.locCompRect.u_useHeightmap, 0);
           gl.uniform1i(this.locCompRect.u_heightSource, 0);
+          gl.uniform1i(this.locCompRect.u_rgbColorMode, 0);
         });
         break;
       default:
@@ -3682,6 +3700,7 @@ export class GpuSumiSolver {
       _ownerSeq: 0,
       _physSeq: 0,
       _simParams: null,
+      colorMode: null,
       _syncGen: 0
     };
   }
@@ -3881,6 +3900,7 @@ export class GpuSumiSolver {
     });
     this.activeTiles.clear();
     this._retireDryQueue.clear();
+    if (this._retireDryClusters) this._retireDryClusters.length = 0;
     this._hasCpuDirty = false;
     this._activeWetCount = 0;
   }
@@ -4038,6 +4058,7 @@ export class GpuSumiSolver {
         baseBgBytes: entry.baseBgBytes ? new Uint8Array(entry.baseBgBytes) : null,
         _bakedWarmth: !!entry._bakedWarmth,
         warmth: entry._bakedWarmth ? 0 : (entry.warmth ?? 12),
+        colorMode: entry.colorMode || 'km',
         useHeightmap: entry.useHeightmap !== undefined ? !!entry.useHeightmap : meta.useHeightmap,
         heightSource: entry.heightSource || meta.heightSource,
         chunkRevs: storedRevs
@@ -4108,6 +4129,7 @@ export class GpuSumiSolver {
         baseBgBytes: baseBytes,
         _bakedWarmth: !!item._bakedWarmth,
         warmth: item._bakedWarmth ? 0 : (Number.isFinite(item.warmth) ? item.warmth : 12),
+        colorMode: item.colorMode === 'rgb' ? 'rgb' : 'km',
         useHeightmap: item.useHeightmap !== undefined ? !!item.useHeightmap : metaUseH,
         heightSource: item.heightSource || metaHSrc,
         needsReconcile: !hasCleanRevs,
@@ -4443,6 +4465,7 @@ export class GpuSumiSolver {
       baseBgBytes: hasBase ? new Uint8Array(baseBytes.subarray(0, baseByteLen)) : null,
       _bakedWarmth: job._bakedWarmth !== undefined ? !!job._bakedWarmth : true,
       warmth: job._bakedWarmth === false ? (job.warmth ?? 12) : 0,
+      colorMode: job.colorMode || 'km',
       useHeightmap: job.useHeightmap,
       heightSource: job.heightSource,
       chunkRevs: job.chunkRevs,
@@ -4506,6 +4529,7 @@ export class GpuSumiSolver {
       dryReadMode,
       _bakedWarmth: true,
       warmth: 0,
+      colorMode: tile.colorMode || tileParams?.colorMode || this.lastParams?.colorMode || 'km',
       useHeightmap: !!(tileParams?.useHeightmap ?? this.lastParams?.useHeightmap),
       heightSource: tileParams?.heightSource || this.lastParams?.heightSource || 'surface',
       chunkRevs: this._captureTileChunkRevs(engine, layer, tile.wx, tile.wy),
@@ -4767,6 +4791,7 @@ export class GpuSumiSolver {
       baseBgBytes,
       _bakedWarmth: true,
       warmth: 0,
+      colorMode: tile.colorMode || tileParams?.colorMode || this.lastParams?.colorMode || 'km',
       useHeightmap: !!(tileParams?.useHeightmap ?? this.lastParams?.useHeightmap),
       heightSource: tileParams?.heightSource || this.lastParams?.heightSource || 'surface',
       chunkRevs,
@@ -5133,6 +5158,7 @@ export class GpuSumiSolver {
     gl.uniform1i(this.locComp.u_unpremult, 0);
     gl.uniform1i(this.locComp.u_useHeightmap, params?.useHeightmap ? 1 : 0);
     gl.uniform1i(this.locComp.u_heightSource, params?.heightSource === 'composite' ? 2 : (params?.heightSource === 'layer' ? 1 : 0));
+    gl.uniform1i(this.locComp.u_rgbColorMode, ((tile?.colorMode || tile?._simParams?.colorMode || params?.colorMode) === 'rgb') ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     const trimTarget = (target, mode, res, scratch) => {
@@ -5302,6 +5328,7 @@ export class GpuSumiSolver {
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
     tile.loadedFromPassive = true;
+    tile.colorMode = passive.colorMode || 'km';
     tile.hasBasePixels = !!passive.baseBgBytes;
     tile.hasPigment = !!(passive.dryPigF16 || passive.dryPigBytes);
     tile.hasBaseAffect = false;
@@ -5311,17 +5338,37 @@ export class GpuSumiSolver {
   _evictLruTile(engine, excludeBox = null) {
     let oldest = null;
     let oldestTick = Infinity;
+    const isExcluded = (t) => !!(
+      excludeBox &&
+      t.wx + TILE_SIZE > excludeBox.x && t.wx < excludeBox.x + excludeBox.w &&
+      t.wy + TILE_SIZE > excludeBox.y && t.wy < excludeBox.y + excludeBox.h
+    );
+    // Prioritize evicting completely dry tiles before ever touching an active wet tile
     this.activeTiles.forEach((t) => {
-      if (excludeBox &&
-          t.wx + TILE_SIZE > excludeBox.x && t.wx < excludeBox.x + excludeBox.w &&
-          t.wy + TILE_SIZE > excludeBox.y && t.wy < excludeBox.y + excludeBox.h) {
-        return;
-      }
+      if ((t.wetTicks || 0) > 0 || isExcluded(t)) return;
       if (t.lastUsed < oldestTick) {
         oldestTick = t.lastUsed;
         oldest = t;
       }
     });
+    if (!oldest) {
+      this.activeTiles.forEach((t) => {
+        if ((t.wetTicks || 0) > 0) return;
+        if (t.lastUsed < oldestTick) {
+          oldestTick = t.lastUsed;
+          oldest = t;
+        }
+      });
+    }
+    if (!oldest) {
+      this.activeTiles.forEach((t) => {
+        if (isExcluded(t)) return;
+        if (t.lastUsed < oldestTick) {
+          oldestTick = t.lastUsed;
+          oldest = t;
+        }
+      });
+    }
     if (!oldest) {
       this.activeTiles.forEach((t) => {
         if (t.lastUsed < oldestTick) {
@@ -5372,6 +5419,7 @@ export class GpuSumiSolver {
     oldest._ownerSeq = 0;
     oldest._physSeq = 0;
     oldest._simParams = null;
+    oldest.colorMode = null;
     oldest._syncGen = (oldest._syncGen || 0) + 1;
     return oldest;
   }
@@ -5446,6 +5494,7 @@ export class GpuSumiSolver {
     tile._ownerSeq = this._strokeSeq;
     tile._physSeq = 0;
     tile._simParams = null;
+    tile.colorMode = null;
     tile._syncGen = (tile._syncGen || 0) + 1;
 
     gl.disable(gl.BLEND);
@@ -5598,6 +5647,7 @@ export class GpuSumiSolver {
     gl.uniform1i(this.locComp.u_unpremult, 0);
     gl.uniform1i(this.locComp.u_useHeightmap, params?.useHeightmap ? 1 : 0);
     gl.uniform1i(this.locComp.u_heightSource, params?.heightSource === 'composite' ? 2 : (params?.heightSource === 'layer' ? 1 : 0));
+    gl.uniform1i(this.locComp.u_rgbColorMode, ((tile?.colorMode || tile?._simParams?.colorMode || params?.colorMode) === 'rgb') ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     tile.hasLockAlpha = true;
@@ -6170,6 +6220,7 @@ export class GpuSumiSolver {
             gl.activeTexture(gl.TEXTURE7);
             gl.bindTexture(gl.TEXTURE_2D, (alphaLock && t.lockAlpha) ? t.lockAlpha.tex : this.dummyTex);
             gl.uniform1i(this.locCompRect.u_hasBase, t.hasBasePixels ? 1 : 0);
+            gl.uniform1i(this.locCompRect.u_rgbColorMode, ((t.colorMode || t._simParams?.colorMode || compParams?.colorMode) === 'rgb') ? 1 : 0);
             gl.drawArrays(gl.TRIANGLES, 0, 6);
           }
         }
@@ -6747,6 +6798,7 @@ export class GpuSumiSolver {
     gl.uniform1i(this.locComp.u_unpremult, 0);
     gl.uniform1i(this.locComp.u_useHeightmap, params?.useHeightmap ? 1 : 0);
     gl.uniform1i(this.locComp.u_heightSource, params?.heightSource === 'composite' ? 2 : (params?.heightSource === 'layer' ? 1 : 0));
+    gl.uniform1i(this.locComp.u_rgbColorMode, (params?.colorMode === 'rgb') ? 1 : 0);
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     if (_sPerf) {
@@ -6768,6 +6820,7 @@ export class GpuSumiSolver {
       turbulence: pick('turbulence', 15),
       capillarity: pick('capillarity', 62),
       sootSnag: pick('sootSnag', 55),
+      colorMode: pick('colorMode', 'km'),
       useHeightmap: !!pick('useHeightmap', false),
       heightSource: pick('heightSource', 'surface')
     };
@@ -6784,6 +6837,7 @@ export class GpuSumiSolver {
       Math.abs((a.turbulence ?? 15) - (b.turbulence ?? 15)) <= 2 &&
       Math.abs((a.sootSnag ?? 55) - (b.sootSnag ?? 55)) <= 2 &&
       Math.abs((a.maxWater ?? 100) - (b.maxWater ?? 100)) <= 5 &&
+      (a.colorMode || 'km') === (b.colorMode || 'km') &&
       !!a.useHeightmap === !!b.useHeightmap &&
       (a.heightSource || 'surface') === (b.heightSource || 'surface')
     );
@@ -6794,7 +6848,12 @@ export class GpuSumiSolver {
     const isWet = (tile.wetTicks || 0) > 0 && !!tile._simParams;
     if (!isWet) {
       tile._physSeq = pSeq;
-      tile._simParams = sParams;
+      if ((modeInt === 1 || modeInt === 2 || modeInt === 3) && tile.colorMode) {
+        tile._simParams = { ...sParams, colorMode: tile.colorMode };
+      } else {
+        tile._simParams = sParams;
+        tile.colorMode = sParams.colorMode || tile.colorMode || 'km';
+      }
       return;
     }
     // Blow & Dry blot never overwrite the fluid physics of an already-wet pool
@@ -6810,6 +6869,7 @@ export class GpuSumiSolver {
       tile._simParams = {
         ...cur,
         mode: 'water',
+        colorMode: sParams.colorMode || cur.colorMode || 'km',
         bleed: Math.max(cur.bleed ?? 50, sParams.bleed ?? 50),
         capillarity: Math.max(cur.capillarity ?? 62, sParams.capillarity ?? 62),
         maxWater: Math.max(cur.maxWater ?? 100, sParams.maxWater ?? 100),
@@ -6819,6 +6879,7 @@ export class GpuSumiSolver {
         glue: Math.round((cur.glue ?? 42) * 0.65 + (sParams.glue ?? 42) * 0.35),
         sootSnag: Math.min(cur.sootSnag ?? 55, sParams.sootSnag ?? 55)
       };
+      tile.colorMode = tile._simParams.colorMode;
       return;
     }
     if (curMode === 'draw' && nextMode === 'water') {
@@ -6827,6 +6888,7 @@ export class GpuSumiSolver {
       tile._simParams = {
         ...sParams,
         mode: 'water',
+        colorMode: cur.colorMode || tile.colorMode || sParams.colorMode || 'km',
         bleed: Math.max(cur.bleed ?? 50, sParams.bleed ?? 50),
         capillarity: Math.max(cur.capillarity ?? 62, sParams.capillarity ?? 62),
         maxWater: Math.max(cur.maxWater ?? 100, sParams.maxWater ?? 100),
@@ -6834,11 +6896,17 @@ export class GpuSumiSolver {
         backrun: Math.max(cur.backrun ?? 68, sParams.backrun ?? 68),
         turbulence: Math.max(cur.turbulence ?? 15, sParams.turbulence ?? 15)
       };
+      tile.colorMode = tile._simParams.colorMode;
       return;
     }
     if (!tile._physSeq || pSeq >= tile._physSeq) {
       tile._physSeq = pSeq;
-      tile._simParams = sParams;
+      if (modeInt === 1 && tile.colorMode) {
+        tile._simParams = { ...sParams, colorMode: tile.colorMode };
+      } else {
+        tile._simParams = sParams;
+        tile.colorMode = sParams.colorMode || tile.colorMode || 'km';
+      }
     }
   }
 
@@ -6983,37 +7051,96 @@ export class GpuSumiSolver {
 
   _retireExcessWetTiles() {
     const maxWet = this.maxActiveWet || 145;
-    let wetList = null;
-    this.activeTiles.forEach((t) => {
-      if (t.wetTicks > 0) {
-        if (!wetList) wetList = [];
-        wetList.push(t);
-      }
+    const wetMap = new Map();
+    this.activeTiles.forEach((t, k) => {
+      if (t && t.wetTicks > 0) wetMap.set(k, t);
     });
-    this._activeWetCount = wetList ? wetList.length : 0;
-    if (wetList && wetList.length > maxWet) {
-      const fx = this._focusX || 0;
-      const fy = this._focusY || 0;
-      wetList.sort((a, b) => {
-        const dpDiff = (b.dryProbes || 0) - (a.dryProbes || 0);
-        if (dpDiff !== 0) return dpDiff;
-        const genDiff = (b.genDepth || 0) - (a.genDepth || 0);
-        if (genDiff !== 0) return genDiff;
-        const da = (a.wx + 128 - fx) ** 2 + (a.wy + 128 - fy) ** 2;
-        const db = (b.wx + 128 - fx) ** 2 + (b.wy + 128 - fy) ** 2;
-        const scoreA = a.lastUsed - (da > 65536 ? 40 : 0);
-        const scoreB = b.lastUsed - (db > 65536 ? 40 : 0);
-        return scoreA - scoreB;
-      });
-      const retireCount = wetList.length - maxWet;
-      for (let i = 0; i < retireCount; i++) {
-        const t = wetList[i];
-        t.wetTicks = 0;
-        // Schedule graceful GPU force-dry so semi-wet pigment never freezes along 256px borders
-        this._retireDryQueue.add(t);
+    this._activeWetCount = wetMap.size;
+    if (wetMap.size <= maxWet) return;
+
+    // Group into 8-neighbor connected components and retire ONLY whole disconnected older components,
+    // never slicing individual 256px tiles out of an active wet stroke/pool.
+    const visited = new Set();
+    const components = [];
+    const fx = this._focusX || 0;
+    const fy = this._focusY || 0;
+
+    wetMap.forEach((seed, seedKey) => {
+      if (visited.has(seedKey)) return;
+      const queue = [seed];
+      visited.add(seedKey);
+      let maxPhysSeq = 0;
+      let maxOwnerSeq = 0;
+      let minDistSq = Infinity;
+      let qi = 0;
+      while (qi < queue.length) {
+        const cur = queue[qi++];
+        if ((cur._physSeq || 0) > maxPhysSeq) maxPhysSeq = cur._physSeq || 0;
+        if ((cur._ownerSeq || 0) > maxOwnerSeq) maxOwnerSeq = cur._ownerSeq || 0;
+        const dx = cur.wx + 128 - fx;
+        const dy = cur.wy + 128 - fy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < minDistSq) minDistSq = d2;
+
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            if (ox === 0 && oy === 0) continue;
+            const nk = `${cur.tx + ox},${cur.ty + oy}`;
+            if (visited.has(nk)) continue;
+            const nt = wetMap.get(nk);
+            if (nt) {
+              visited.add(nk);
+              queue.push(nt);
+            }
+          }
+        }
       }
-      this._activeWetCount = maxWet;
+      const isCurStroke = maxOwnerSeq >= this._strokeSeq || maxPhysSeq >= this._strokeSeq;
+      components.push({
+        tiles: queue,
+        physSeq: maxPhysSeq,
+        ownerSeq: maxOwnerSeq,
+        isCurStroke,
+        minDistSq
+      });
+    });
+
+    if (components.length <= 1) return;
+
+    // Sort oldest/farthest disconnected components first; always keep newest/focused stroke last
+    components.sort((a, b) => {
+      if (a.isCurStroke !== b.isCurStroke) return a.isCurStroke ? 1 : -1;
+      const seqDiff = (a.physSeq || a.ownerSeq) - (b.physSeq || b.ownerSeq);
+      if (seqDiff !== 0) return seqDiff;
+      return b.minDistSq - a.minDistSq;
+    });
+
+    let remaining = wetMap.size;
+    for (let c = 0; c < components.length - 1 && remaining > maxWet; c++) {
+      const comp = components[c];
+      if (comp.isCurStroke) continue;
+      let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
+      for (let i = 0; i < comp.tiles.length; i++) {
+        const t = comp.tiles[i];
+        t.wetTicks = 0;
+        t.dryProbes = 0;
+        cMinX = Math.min(cMinX, t.wx);
+        cMinY = Math.min(cMinY, t.wy);
+        cMaxX = Math.max(cMaxX, t.wx + TILE_SIZE);
+        cMaxY = Math.max(cMaxY, t.wy + TILE_SIZE);
+      }
+      this._retireDryClusters.push({
+        tiles: comp.tiles,
+        minX: cMinX,
+        minY: cMinY,
+        maxX: cMaxX,
+        maxY: cMaxY,
+        physSeq: comp.physSeq || 0,
+        simParams: this._resolveParamsForTiles(comp.tiles, this.lastParams)
+      });
+      remaining -= comp.tiles.length;
     }
+    this._activeWetCount = remaining;
   }
 
   _markWetTilesFromSegments(segments, count, pad = 48, ticks = 480, physSeq = 0, simParams = null, modeInt = -1) {
@@ -7057,12 +7184,21 @@ export class GpuSumiSolver {
         }
       }
     }
+    // Keep the entire active stroke synchronized so early tiles never expire ahead of later tiles
+    this.activeTiles.forEach((t) => {
+      if (t && t.wetTicks > 0 && (t._physSeq === pSeq || t._ownerSeq === pSeq)) {
+        t.wetTicks = Math.max(t.wetTicks, ticks);
+        t.dryProbes = 0;
+        t.surfClean = false;
+        t.drySurfProbes = 0;
+      }
+    });
     this._retireExcessWetTiles();
   }
 
   _expandWetBounds(engine, minX, minY, maxX, maxY, parentTicks, parentGenDepth = 0, ownerSeq = 0, resetSurf = true, physSeq = 0, simParams = null) {
-    const maxWet = this.maxActiveWet || 145;
-    if (this._activeWetCount >= maxWet + 8 && parentGenDepth >= 4) return;
+    const softCap = Math.round((this.maxActiveWet || 145) * 1.6);
+    if (this._activeWetCount >= softCap && parentGenDepth >= 5) return;
     this.dirtyMinX = Math.min(this.dirtyMinX, minX);
     this.dirtyMinY = Math.min(this.dirtyMinY, minY);
     this.dirtyMaxX = Math.max(this.dirtyMaxX, maxX);
@@ -7075,6 +7211,7 @@ export class GpuSumiSolver {
     const effectiveSeq = ownerSeq || this._strokeSeq;
     const effectivePhysSeq = physSeq || ownerSeq || this._strokeSeq;
     const effectiveSimParams = simParams || (effectivePhysSeq && this._strokeParamsBySeq?.get(effectivePhysSeq)) || null;
+    const fullTicks = Math.max(1, parentTicks || 240);
     const tx0 = Math.floor(minX / TILE_SIZE);
     const tx1 = Math.floor((maxX - 1e-4) / TILE_SIZE);
     const ty0 = Math.floor(minY / TILE_SIZE);
@@ -7085,7 +7222,7 @@ export class GpuSumiSolver {
         let t = this.activeTiles.get(key);
         const wasWet = !!(t && t.wetTicks > 0);
         if (!t) {
-          if (parentGenDepth >= 4 && this._activeWetCount >= maxWet) continue;
+          if (parentGenDepth >= 5 && this._activeWetCount >= softCap) continue;
           t = this._ensureTile(engine, tx, ty);
         }
         if (!t) continue;
@@ -7108,10 +7245,15 @@ export class GpuSumiSolver {
         if (!wasWet) {
           t._ownerSeq = effectiveSeq;
           t._physSeq = effectivePhysSeq;
-          if (effectiveSimParams) t._simParams = effectiveSimParams;
+          if (effectiveSimParams) {
+            t._simParams = effectiveSimParams;
+            if (!t.colorMode && effectiveSimParams.colorMode) {
+              t.colorMode = effectiveSimParams.colorMode;
+            }
+          }
           t.genDepth = Math.min(8, parentGenDepth + 1);
-          const progressiveCap = Math.max(40, Math.min(parentTicks, 240 - t.genDepth * 16));
-          t.wetTicks = Math.max(t.wetTicks || 0, progressiveCap);
+          // Inherit full parent cluster ticks so outer expansion tiles never dry out ahead of the stroke body
+          t.wetTicks = Math.max(t.wetTicks || 0, fullTicks);
           this._activeWetCount++;
         } else {
           if (effectiveSeq > (t._ownerSeq || 0)) {
@@ -7120,6 +7262,9 @@ export class GpuSumiSolver {
           if (!t._physSeq && effectiveSimParams) {
             t._physSeq = effectivePhysSeq;
             t._simParams = effectiveSimParams;
+            if (!t.colorMode && effectiveSimParams.colorMode) {
+              t.colorMode = effectiveSimParams.colorMode;
+            }
           }
         }
       }
@@ -7316,6 +7461,7 @@ export class GpuSumiSolver {
     gl.uniform1f(this.locApply.u_glueVisc, (params?.glue ?? 42) / 100);
     gl.uniform3f(this.locApply.u_pigmentK, pigmentK[0], pigmentK[1], pigmentK[2]);
     gl.uniform1i(this.locApply.u_physicalMix, engine.physicalColorMix !== false ? 1 : 0);
+    gl.uniform1i(this.locApply.u_rgbColorMode, (params?.colorMode === 'rgb') ? 1 : 0);
     this._bindSelectionMaskUniforms(this.locApply, selInfo, workX, workY);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
@@ -7514,18 +7660,20 @@ export class GpuSumiSolver {
         let anyPigment = false;
         let anyBaseAffect = false;
         let anyDirtyTiles = false;
-        let allSurfClean = !forceDry;
+        let allSurfClean = options.clusterSurfClean !== undefined
+          ? (!forceDry && !!options.clusterSurfClean)
+          : !forceDry;
         for (let r = 0; r < readTiles.length; r++) {
           const srcT = (preStepOverrides && preStepOverrides.get(readTiles[r])) || readTiles[r];
           if (srcT.hasBasePixels) anyReadBase = true;
           if (srcT.hasPigment) anyPigment = true;
           if (srcT.hasBaseAffect) anyBaseAffect = true;
           if (srcT.dirty || srcT.loadedFromPassive) anyDirtyTiles = true;
-          if (!srcT.surfClean) allSurfClean = false;
+          if (options.clusterSurfClean === undefined && !srcT.surfClean) allSurfClean = false;
         }
         const hasVisualOut = anyPigment || anyBaseAffect || anyDirtyTiles;
         const runBaseStep = anyReadBase && anyBaseAffect;
-        const boxParams = (options.perBoxParams || boxJobs.length > 1)
+        const boxParams = options.perBoxParams
           ? this._resolveParamsForTiles(writeTiles, activeParams)
           : activeParams;
         const boxSel = this.gpuRenderer.prepareWorkSelectionMask(engine, b.workX, b.workY, b.boxW, b.boxH, WORK_RES);
@@ -7729,7 +7877,7 @@ export class GpuSumiSolver {
           if (_sPerf) _sPerf.stampBoxes++;
         }
       }
-      this._runSynchronizedBoxes(engine, stepBoxes, 0.016, false, params, apron, {
+      this._runSynchronizedBoxes(engine, stepBoxes, 0.016, false, curSimSnap, apron, {
         shouldProbe: !pausePhysics && stepBoxes.length <= 6,
         skipPhysics: pausePhysics,
         skipTileWrite: pausePhysics,
@@ -7771,10 +7919,10 @@ export class GpuSumiSolver {
       }
     }
 
-    const expW = wAt(0, 1) >= 2 || wAt(0, 0) >= 2 || wAt(0, 2) >= 2;
-    const expE = wAt(2, 1) >= 2 || wAt(2, 0) >= 2 || wAt(2, 2) >= 2;
-    const expS = wAt(1, 0) >= 2 || wAt(0, 0) >= 2 || wAt(2, 0) >= 2;
-    const expN = wAt(1, 2) >= 2 || wAt(0, 2) >= 2 || wAt(2, 2) >= 2;
+    const expW = wAt(0, 1) >= 1 || wAt(0, 0) >= 1 || wAt(0, 2) >= 1;
+    const expE = wAt(2, 1) >= 1 || wAt(2, 0) >= 1 || wAt(2, 2) >= 1;
+    const expS = wAt(1, 0) >= 1 || wAt(0, 0) >= 1 || wAt(2, 0) >= 1;
+    const expN = wAt(1, 2) >= 1 || wAt(0, 2) >= 1 || wAt(2, 2) >= 1;
 
     if (expW || expE || expS || expN) {
       const STEP_OUT = 56;
@@ -7816,15 +7964,13 @@ export class GpuSumiSolver {
           ct.surfClean = false;
         } else {
           ct.drySurfProbes = (ct.drySurfProbes || 0) + 1;
-          if (ct.drySurfProbes >= 2) ct.surfClean = true;
+          if (ct.drySurfProbes >= 4) ct.surfClean = true;
         }
         if (anyWet) {
           ct.dryProbes = 0;
         } else {
-          ct.dryProbes = (ct.dryProbes || 0) + 1;
-          if (ct.dryProbes >= 6) {
-            ct.wetTicks = 0;
-          }
+          // Record dry probes only; stepSimulation will cleanly force-dry the entire cluster together
+          ct.dryProbes = Math.min(8, (ct.dryProbes || 0) + 1);
         }
       }
     }
@@ -8022,6 +8168,16 @@ export class GpuSumiSolver {
 
   _runWetCluster(engine, clusterMinX, clusterMinY, clusterMaxX, clusterMaxY, dt, forceDry, activeParams, maxTicks = 240, minGen = 0, clusterTiles = null, physSeq = 0) {
     const snap = this.snapWorld || 4;
+    if (forceDry && clusterTiles && clusterTiles.length > 0) {
+      for (let i = 0; i < clusterTiles.length; i++) {
+        const ct = clusterTiles[i];
+        if (!ct) continue;
+        clusterMinX = Math.min(clusterMinX, ct.wx);
+        clusterMinY = Math.min(clusterMinY, ct.wy);
+        clusterMaxX = Math.max(clusterMaxX, ct.wx + TILE_SIZE);
+        clusterMaxY = Math.max(clusterMaxY, ct.wy + TILE_SIZE);
+      }
+    }
     const minX = Math.floor(clusterMinX / snap) * snap;
     const minY = Math.floor(clusterMinY / snap) * snap;
     const maxX = Math.ceil(clusterMaxX / snap) * snap;
@@ -8062,6 +8218,11 @@ export class GpuSumiSolver {
     }
     if (!clusterOwnerSeq) clusterOwnerSeq = this._strokeSeq;
     const clusterParams = activeParams || this._resolveParamsForTiles(clusterTiles, this.lastParams);
+    const clusterSurfClean = !forceDry && (
+      (clusterTiles && clusterTiles.length > 0)
+        ? clusterTiles.every((t) => !t || t.surfClean)
+        : false
+    );
 
     const apron = 20;
     const spanX = maxX - minX;
@@ -8082,7 +8243,7 @@ export class GpuSumiSolver {
         const anyBaseAffect = tiles.some((t) => t.hasBaseAffect);
         const anyDirtyTiles = tiles.some((t) => t.dirty || t.loadedFromPassive);
         const hasVisualOut = anyPigment || anyBaseAffect || anyDirtyTiles;
-        const allSurfClean = !forceDry && tiles.every((t) => t.surfClean);
+        const allSurfClean = !forceDry && ((clusterTiles && clusterTiles.length > 0) ? clusterSurfClean : tiles.every((t) => t.surfClean));
         const runBaseStep = anyReadBase && anyBaseAffect;
         this._runPhysicsOnWorkBox(engine, workX, workY, boxW, boxH, dt, forceDry, clusterParams, -1, {
           skipBaseStep: !runBaseStep,
@@ -8118,7 +8279,7 @@ export class GpuSumiSolver {
 
     // Partition multi-box wet cluster with rotating grid phase and step EVERY box synchronously from the same pre-step snapshot
     const STEP_SPAN = 640;
-    const phaseShift = Math.floor(((this._simSweepCount & 3) * 32) / snap) * snap;
+    const phaseShift = forceDry ? 0 : Math.floor(((this._simSweepCount & 3) * 32) / snap) * snap;
     const gridMinX = minX - phaseShift;
     const gridMinY = minY - phaseShift;
     const boxes = [];
@@ -8137,7 +8298,19 @@ export class GpuSumiSolver {
         if (innerH <= 0) continue;
         const boxH = Math.min(WORK_RES, innerH + apron * 2);
         const workY = innerStartY - apron;
-        if (!this._boxHasWetTiles(innerStartX, innerStartY, innerEndX, innerEndY)) continue;
+        let hasActiveBox = this._boxHasWetTiles(innerStartX, innerStartY, innerEndX, innerEndY);
+        if (!hasActiveBox && forceDry && clusterTiles && clusterTiles.length > 0) {
+          for (let ci = 0; ci < clusterTiles.length; ci++) {
+            const ct = clusterTiles[ci];
+            if (ct &&
+                ct.wx + TILE_SIZE > innerStartX && ct.wx < innerEndX &&
+                ct.wy + TILE_SIZE > innerStartY && ct.wy < innerEndY) {
+              hasActiveBox = true;
+              break;
+            }
+          }
+        }
+        if (!hasActiveBox) continue;
         boxes.push({
           x: innerStartX,
           y: innerStartY,
@@ -8160,7 +8333,8 @@ export class GpuSumiSolver {
       ownerSeq: clusterOwnerSeq,
       physSeq: clusterPhysSeq,
       simParams: clusterParams,
-      compParams: clusterParams
+      compParams: clusterParams,
+      clusterSurfClean
     });
   }
 
@@ -8293,6 +8467,44 @@ export class GpuSumiSolver {
     this._consecutiveSimSkips = 0;
     this._lastSimStepMs = simStartMs;
 
+    if (this._retireDryClusters && this._retireDryClusters.length > 0 && (forceDry || !stampedRecently)) {
+      const maxFlush = forceDry ? this._retireDryClusters.length : 1;
+      for (let ci = 0; ci < maxFlush && this._retireDryClusters.length > 0; ci++) {
+        const rc = this._retireDryClusters.shift();
+        if (!rc || !rc.tiles || rc.tiles.length === 0) continue;
+        let rewettedTicks = 0;
+        const liveTiles = [];
+        let fMinX = Infinity, fMinY = Infinity, fMaxX = -Infinity, fMaxY = -Infinity;
+        for (let ti = 0; ti < rc.tiles.length; ti++) {
+          const t = rc.tiles[ti];
+          if (!t || this.activeTiles.get(`${t.tx},${t.ty}`) !== t) continue;
+          if (t.wetTicks > rewettedTicks) rewettedTicks = t.wetTicks;
+          liveTiles.push(t);
+          fMinX = Math.min(fMinX, t.wx);
+          fMinY = Math.min(fMinY, t.wy);
+          fMaxX = Math.max(fMaxX, t.wx + TILE_SIZE);
+          fMaxY = Math.max(fMaxY, t.wy + TILE_SIZE);
+        }
+        if (liveTiles.length === 0) continue;
+        if (rewettedTicks > 0 && !forceDry) {
+          for (let ti = 0; ti < liveTiles.length; ti++) {
+            liveTiles[ti].wetTicks = Math.max(liveTiles[ti].wetTicks || 0, rewettedTicks);
+            liveTiles[ti].dryProbes = 0;
+          }
+          continue;
+        }
+        this._runWetCluster(engine, fMinX, fMinY, fMaxX, fMaxY, 0.016, true, rc.simParams || activeParams, 0, 0, liveTiles, rc.physSeq || 0);
+        for (let ti = 0; ti < liveTiles.length; ti++) {
+          const t = liveTiles[ti];
+          t.wetTicks = 0;
+          t.dryProbes = 0;
+          t.surfClean = true;
+          t.drySurfProbes = 0;
+        }
+        if (_sPerf) _sPerf.retireDryBoxes += liveTiles.length;
+      }
+    }
+
     const wetMap = new Map();
     this.activeTiles.forEach((t, k) => {
       if (t.wetTicks > 0) wetMap.set(k, t);
@@ -8311,12 +8523,13 @@ export class GpuSumiSolver {
       }
     }
 
-    // Group active wet tiles into 8-neighbor connected islands so distant wet strokes run independently & merge seamlessly
+    // Group active wet tiles into 8-neighbor connected islands so touching pools always simulate & dry seamlessly
     if (wetMap.size === 0) {
       this._lastStepSimBoxes = 0;
-      this._activeSolverCount = (!forceDry && this._retireDryQueue && this._retireDryQueue.size > 0) ? 1 : 0;
-      if (!this._retireDryQueue || this._retireDryQueue.size === 0) {
-        this.simActiveFrames = Math.min(this.simActiveFrames, 1);
+      const pendingRetire = (this._retireDryQueue && this._retireDryQueue.size > 0) || (this._retireDryClusters && this._retireDryClusters.length > 0);
+      this._activeSolverCount = (!forceDry && pendingRetire) ? 1 : 0;
+      if (!pendingRetire && !engine.isDrawing) {
+        this.simActiveFrames = 0;
       }
       if (_sPerf) {
         _sPerf.simMs += performance.now() - simStartMs;
@@ -8329,25 +8542,26 @@ export class GpuSumiSolver {
     const clusters = [];
     wetMap.forEach((seed, seedKey) => {
       if (visited.has(seedKey)) return;
-      const seedParams = seed._simParams || activeParams;
       const queue = [seed];
       visited.add(seedKey);
       let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
       let maxTicks = 0;
       let minGen = 999;
+      let minDryProbes = 999;
       let qi = 0;
       while (qi < queue.length) {
         const cur = queue[qi++];
-        const curMinX = cur.wMaxX > cur.wMinX ? (cur.wx + cur.wMinX) : cur.wx;
-        const curMinY = cur.wMaxY > cur.wMinY ? (cur.wy + cur.wMinY) : cur.wy;
-        const curMaxX = cur.wMaxX > cur.wMinX ? (cur.wx + cur.wMaxX) : (cur.wx + TILE_SIZE);
-        const curMaxY = cur.wMaxY > cur.wMinY ? (cur.wy + cur.wMaxY) : (cur.wy + TILE_SIZE);
+        const curMinX = (!forceDry && cur.wMaxX > cur.wMinX) ? (cur.wx + cur.wMinX) : cur.wx;
+        const curMinY = (!forceDry && cur.wMaxY > cur.wMinY) ? (cur.wy + cur.wMinY) : cur.wy;
+        const curMaxX = (!forceDry && cur.wMaxX > cur.wMinX) ? (cur.wx + cur.wMaxX) : (cur.wx + TILE_SIZE);
+        const curMaxY = (!forceDry && cur.wMaxY > cur.wMinY) ? (cur.wy + cur.wMaxY) : (cur.wy + TILE_SIZE);
         if (curMinX < cMinX) cMinX = curMinX;
         if (curMinY < cMinY) cMinY = curMinY;
         if (curMaxX > cMaxX) cMaxX = curMaxX;
         if (curMaxY > cMaxY) cMaxY = curMaxY;
         if (cur.wetTicks > maxTicks) maxTicks = cur.wetTicks;
         if ((cur.genDepth || 0) < minGen) minGen = cur.genDepth || 0;
+        if ((cur.dryProbes || 0) < minDryProbes) minDryProbes = cur.dryProbes || 0;
 
         for (let dx = -1; dx <= 1; dx++) {
           for (let dy = -1; dy <= 1; dy++) {
@@ -8355,7 +8569,7 @@ export class GpuSumiSolver {
             const nk = `${cur.tx + dx},${cur.ty + dy}`;
             if (visited.has(nk)) continue;
             const nt = wetMap.get(nk);
-            if (nt && (!seed._simParams || !nt._simParams || this._areSimParamsCompatible(seedParams, nt._simParams))) {
+            if (nt) {
               visited.add(nk);
               queue.push(nt);
             }
@@ -8379,6 +8593,7 @@ export class GpuSumiSolver {
         maxY: cMaxY,
         maxTicks,
         minGen,
+        allProbedDry: !engine.isDrawing && minDryProbes >= 6,
         tiles: queue,
         physSeq: clPhysSeq,
         simParams: clParams,
@@ -8389,29 +8604,25 @@ export class GpuSumiSolver {
     const recentStampCost = (simStartMs - this._lastStampEndTime) < 12 ? this._lastStampElapsedMs : 0;
     const budgetMs = engine.isDrawing ? Math.max(5.5, 10.5 - recentStampCost * 0.85) : 12.0;
 
-    const steppedTilesLists = [];
+    const steppedClusters = [];
     if (forceDry) {
       for (let c = 0; c < clusters.length; c++) {
         const cl = clusters[c];
-        const stepped = this._runWetCluster(
+        this._runWetCluster(
           engine, cl.minX, cl.minY, cl.maxX, cl.maxY, dt, true, cl.simParams,
           cl.maxTicks, cl.minGen, cl.tiles, cl.physSeq
         );
-        steppedTilesLists.push(stepped || cl.tiles);
+        steppedClusters.push(cl);
       }
     } else {
       // Always step every box of a wet cluster synchronously as a unit so border seams can never desync
       clusters.sort((a, b) => a.distSq - b.distSq);
       const primary = clusters[0];
-      const stepped1 = this._runWetCluster(
+      this._runWetCluster(
         engine, primary.minX, primary.minY, primary.maxX, primary.maxY, dt, false, primary.simParams,
         primary.maxTicks, primary.minGen, primary.tiles, primary.physSeq
       );
-      if (stepped1 === null) {
-        steppedTilesLists.push(primary.tiles);
-      } else if (stepped1.length > 0) {
-        steppedTilesLists.push(stepped1);
-      }
+      steppedClusters.push(primary);
 
       if (clusters.length > 1) {
         const distCount = clusters.length - 1;
@@ -8426,15 +8637,11 @@ export class GpuSumiSolver {
             this._clusterCursor++;
             const sec = clusters[secIdx];
             const sliceDt = Math.min(0.042, dt * Math.min(2.4, Math.max(1, distCount - secRan)));
-            const stepped2 = this._runWetCluster(
+            this._runWetCluster(
               engine, sec.minX, sec.minY, sec.maxX, sec.maxY, sliceDt, false, sec.simParams,
               sec.maxTicks, sec.minGen, sec.tiles, sec.physSeq
             );
-            if (stepped2 === null) {
-              steppedTilesLists.push(sec.tiles);
-            } else if (stepped2.length > 0) {
-              steppedTilesLists.push(stepped2);
-            }
+            steppedClusters.push(sec);
             secRan++;
           }
         } else {
@@ -8445,19 +8652,39 @@ export class GpuSumiSolver {
       }
     }
 
-    for (let c = 0; c < steppedTilesLists.length; c++) {
-      const tiles = steppedTilesLists[c];
-      for (let i = 0; i < tiles.length; i++) {
-        if (forceDry) {
+    for (let c = 0; c < steppedClusters.length; c++) {
+      const cl = steppedClusters[c];
+      const tiles = cl.tiles;
+      if (forceDry) {
+        for (let i = 0; i < tiles.length; i++) {
           tiles[i].wetTicks = 0;
           tiles[i].dryProbes = 0;
-        } else if (tiles[i].wetTicks > 0) {
-          tiles[i].wetTicks--;
+          tiles[i].surfClean = true;
+          tiles[i].drySurfProbes = 0;
+        }
+        continue;
+      }
+      const nextTicks = Math.max(0, (cl.maxTicks || 0) - 1);
+      if (nextTicks <= 0 || cl.allProbedDry) {
+        // Retire the entire connected stroke/pool via a single synchronized force-dry pass over full tile bounds
+        this._runWetCluster(
+          engine, cl.minX, cl.minY, cl.maxX, cl.maxY, dt, true, cl.simParams,
+          0, 0, cl.tiles, cl.physSeq
+        );
+        for (let i = 0; i < tiles.length; i++) {
+          tiles[i].wetTicks = 0;
+          tiles[i].dryProbes = 0;
+          tiles[i].surfClean = true;
+          tiles[i].drySurfProbes = 0;
+        }
+      } else {
+        for (let i = 0; i < tiles.length; i++) {
+          tiles[i].wetTicks = nextTicks;
         }
       }
     }
 
-    let anyWetLeft = this._retireDryQueue.size > 0;
+    let anyWetLeft = (this._retireDryQueue && this._retireDryQueue.size > 0) || (this._retireDryClusters && this._retireDryClusters.length > 0);
     if (!anyWetLeft) {
       this.activeTiles.forEach((t) => {
         if (t.wetTicks > 0) anyWetLeft = true;
@@ -8465,15 +8692,15 @@ export class GpuSumiSolver {
     }
     this._activeSolverCount = forceDry
       ? 0
-      : (anyWetLeft ? Math.max(clusters.length, (this._retireDryQueue && this._retireDryQueue.size > 0) ? 1 : 0) : 0);
+      : (anyWetLeft ? Math.max(clusters.length, ((this._retireDryQueue && this._retireDryQueue.size > 0) || (this._retireDryClusters && this._retireDryClusters.length > 0)) ? 1 : 0) : 0);
     if (!anyWetLeft && !engine.isDrawing) {
-      this.simActiveFrames = Math.min(this.simActiveFrames, 1);
+      this.simActiveFrames = 0;
     }
 
     if (_sPerf) {
       this._lastStepSimBoxes = Math.max(0, _sPerf.simBoxes - _simBoxesBefore);
       _sPerf.simMs += performance.now() - simStartMs;
-      _sPerf.simClusters += steppedTilesLists.length;
+      _sPerf.simClusters += steppedClusters.length;
       this._snapContextStats(engine, wetMap.size);
     } else {
       this._lastStepSimBoxes = 0;
@@ -8488,6 +8715,7 @@ export class GpuSumiSolver {
   hasActiveWetTiles() {
     if (!this.ready || !this.active) return false;
     if (this._retireDryQueue && this._retireDryQueue.size > 0) return true;
+    if (this._retireDryClusters && this._retireDryClusters.length > 0) return true;
     let found = false;
     this.activeTiles.forEach((t) => {
       if (t.wetTicks > 0) found = true;
@@ -8508,7 +8736,8 @@ export class GpuSumiSolver {
       this._hasCpuDirty ||
       this.gpuRenderer?.commitQueue?.hasPendingForOwner?.(this) ||
       this._inFlightChunkBackups.length > 0 ||
-      (this._retireDryQueue && this._retireDryQueue.size > 0)
+      (this._retireDryQueue && this._retireDryQueue.size > 0) ||
+      (this._retireDryClusters && this._retireDryClusters.length > 0)
     );
   }
 
@@ -8582,6 +8811,7 @@ export class GpuSumiSolver {
     for (let i = 0; i < this._chunkBackupPboRing.length; i++) this._chunkBackupPboRing[i].inUse = false;
     for (let i = 0; i < this._largeBackupPboRing.length; i++) this._largeBackupPboRing[i].inUse = false;
     if (this._retireDryQueue) this._retireDryQueue.clear();
+    if (this._retireDryClusters) this._retireDryClusters.length = 0;
   }
 
   _flushSyncForTile(engine, tile) {
@@ -9730,6 +9960,7 @@ export class GpuSumiSolver {
     gl.uniform1i(this.locComp.u_unpremult, 1);
     gl.uniform1i(this.locComp.u_useHeightmap, tileParams?.useHeightmap ? 1 : 0);
     gl.uniform1i(this.locComp.u_heightSource, tileParams?.heightSource === 'composite' ? 2 : (tileParams?.heightSource === 'layer' ? 1 : 0));
+    gl.uniform1i(this.locComp.u_rgbColorMode, ((t.colorMode || tileParams?.colorMode) === 'rgb') ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     const job = {
@@ -10002,7 +10233,33 @@ export class GpuSumiSolver {
         }
       }
     }
+    this.activeTiles.forEach((t) => {
+      if (t) {
+        t.wetTicks = 0;
+        t.dryProbes = 0;
+        t.surfClean = true;
+        t.drySurfProbes = 0;
+      }
+    });
+    if (this._retireDryQueue) this._retireDryQueue.clear();
+    if (this._retireDryClusters) this._retireDryClusters.length = 0;
+    this._activeWetCount = 0;
+    this._activeSolverCount = 0;
+    this.simActiveFrames = 0;
     this._needsDryOnClose = false;
+  }
+
+  dryAllActiveTilesNow(engine, params = {}) {
+    if (!this.ready || !this.active) return false;
+    const activeParams = (params && Object.keys(params).length > 0) ? params : (this.lastParams || {});
+    if (this.activeTiles.size > 0) {
+      this._dryAllActiveTilesForArchive(engine, activeParams);
+    } else {
+      this._needsDryOnClose = false;
+      this.simActiveFrames = 0;
+      this._activeSolverCount = 0;
+    }
+    return true;
   }
 
   onSelectionWillChange(engine) {
@@ -10208,6 +10465,7 @@ export class GpuSumiSolver {
 
         let warmth = 0;
         let bakedWarmth = true;
+        let seColorMode = 'km';
         let se0UseH = !!(this.lastParams?.useHeightmap);
         let se0HSrc = this.lastParams?.heightSource || 'surface';
         for (let s = 0; s < srcEntries.length; s++) {
@@ -10216,6 +10474,7 @@ export class GpuSumiSolver {
             bakedWarmth = false;
             warmth = se.warmth ?? 12;
           }
+          if (se.colorMode === 'rgb') seColorMode = 'rgb';
           if (se.useHeightmap !== undefined) se0UseH = !!se.useHeightmap;
           if (se.heightSource) se0HSrc = se.heightSource;
           const pRes = this._getPassiveEntryRes(se);
@@ -10311,6 +10570,7 @@ export class GpuSumiSolver {
           baseBgBytes: hasBase ? new Uint8Array(baseSub) : null,
           _bakedWarmth: bakedWarmth,
           warmth: bakedWarmth ? 0 : warmth,
+          colorMode: seColorMode,
           useHeightmap: se0UseH,
           heightSource: se0HSrc,
           chunkRevs: this._captureTileChunkRevs(engine, layer, dWx, dWy),
@@ -10460,7 +10720,7 @@ export class GpuSumiSolver {
     return false;
   }
 
-  _packDryBaseFbosToEntry(engine, layer, projId, tx, ty, dryObj, baseObj, tr, warmth, bakedWarmth = true) {
+  _packDryBaseFbosToEntry(engine, layer, projId, tx, ty, dryObj, baseObj, tr, warmth, bakedWarmth = true, colorMode = 'km') {
     const gl = this.gl;
     if (!gl || !dryObj || !baseObj) return null;
     const useF16 = this._isDryPackF16();
@@ -10520,6 +10780,7 @@ export class GpuSumiSolver {
       baseBgBytes: hasBase ? new Uint8Array(baseSub) : null,
       _bakedWarmth: !!bakedWarmth,
       warmth: bakedWarmth ? 0 : (warmth ?? 12),
+      colorMode: colorMode === 'rgb' ? 'rgb' : 'km',
       useHeightmap: !!(this.lastParams?.useHeightmap),
       heightSource: this.lastParams?.heightSource || 'surface',
       chunkRevs: this._captureTileChunkRevs(engine, layer, tx * TILE_SIZE, ty * TILE_SIZE),
@@ -10611,6 +10872,7 @@ export class GpuSumiSolver {
       dirty: false,
       _bakedWarmth: passive ? !!passive._bakedWarmth : true,
       warmth: passive ? (passive._bakedWarmth ? 0 : (passive.warmth ?? 12)) : 0,
+      colorMode: passive ? (passive.colorMode || 'km') : 'km',
       dry,
       base,
       hasPores
@@ -10913,7 +11175,7 @@ export class GpuSumiSolver {
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
 
-      const nextEntry = this._packDryBaseFbosToEntry(engine, layer, pid, t.tx, t.ty, t.dry, t.base, tr, t.warmth, t._bakedWarmth);
+      const nextEntry = this._packDryBaseFbosToEntry(engine, layer, pid, t.tx, t.ty, t.dry, t.base, tr, t.warmth, t._bakedWarmth, t.colorMode || 'km');
       if (nextEntry) {
         // Keep pre-smudge chunkRevs so the next Sumi-e pass reconciles smudged regions against actual layer chunks.
         const bef = this._smudgeBefore.get(pKey);
@@ -11032,6 +11294,7 @@ export class GpuSumiSolver {
     const touchedKeys = [];
     let warmth = 0;
     let bakedWarmth = true;
+    let selColorMode = 'km';
 
     for (let i = 0; i < srcEntries.length; i++) {
       const { pKey, entry } = srcEntries[i];
@@ -11039,6 +11302,7 @@ export class GpuSumiSolver {
         bakedWarmth = false;
         warmth = entry.warmth ?? 12;
       }
+      if (entry.colorMode === 'rgb') selColorMode = 'rgb';
       const wasExact = this._revsMatchPassive(engine, layer, entry);
       const ok = this._loadPassiveEntryIntoDryBase(engine, entry, layer, tDry, tBase, tr);
       if (!ok) continue;
@@ -11123,7 +11387,7 @@ export class GpuSumiSolver {
         gl.uniform1i(this.locSelTileMask.u_isFloatDry, 0);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-        const nextEntry = this._packDryBaseFbosToEntry(engine, layer, pid, entry.tx, entry.ty, tDry, tBase, tr, entry.warmth, !!entry._bakedWarmth);
+        const nextEntry = this._packDryBaseFbosToEntry(engine, layer, pid, entry.tx, entry.ty, tDry, tBase, tr, entry.warmth, !!entry._bakedWarmth, entry.colorMode || 'km');
         if (nextEntry) {
           this.passiveTiles.set(pKey, nextEntry);
         } else {
@@ -11181,7 +11445,8 @@ export class GpuSumiSolver {
         dryBytes: dryRes.isF16 ? null : dryRes.data,
         baseBytes,
         _bakedWarmth: bakedWarmth,
-        warmth: bakedWarmth ? 0 : warmth
+        warmth: bakedWarmth ? 0 : warmth,
+        colorMode: selColorMode
       } : null,
       affectedPassive,
       touchedKeys,
@@ -11443,7 +11708,8 @@ export class GpuSumiSolver {
       dryBytes: dryRes.isF16 ? null : dryRes.data,
       baseBytes,
       _bakedWarmth: sel.sumiPoreData._bakedWarmth !== undefined ? !!sel.sumiPoreData._bakedWarmth : true,
-      warmth: sel.sumiPoreData._bakedWarmth === false ? (sel.sumiPoreData.warmth ?? 12) : 0
+      warmth: sel.sumiPoreData._bakedWarmth === false ? (sel.sumiPoreData.warmth ?? 12) : 0,
+      colorMode: sel.sumiPoreData.colorMode === 'rgb' ? 'rgb' : 'km'
     };
   }
 
@@ -11615,6 +11881,7 @@ export class GpuSumiSolver {
 
     const bakedWarmth = sel.sumiPoreData._bakedWarmth !== undefined ? !!sel.sumiPoreData._bakedWarmth : true;
     const warmth = bakedWarmth ? 0 : (sel.sumiPoreData.warmth ?? 12);
+    const colorMode = sel.sumiPoreData.colorMode === 'rgb' ? 'rgb' : 'km';
     const staged = [];
 
     for (let tx = tx0; tx <= tx1; tx++) {
@@ -11720,7 +11987,7 @@ export class GpuSumiSolver {
     this._delTexFBO(baseFbo);
     this._resetGlStateForExternal();
 
-    return { pid, layer, tr, warmth, bakedWarmth, staged };
+    return { pid, layer, tr, warmth, bakedWarmth, colorMode, staged };
   }
 
   applySelectionPores(engine, layer, sel, historyAction = null, preApplyCtx = null) {
@@ -11729,7 +11996,7 @@ export class GpuSumiSolver {
     const ctx = preApplyCtx || this.prepareApplySelectionPores(engine, layer, sel);
     if (!ctx || !ctx.staged || ctx.staged.length === 0) return false;
 
-    const { pid, tr, warmth, bakedWarmth, staged } = ctx;
+    const { pid, tr, warmth, bakedWarmth, colorMode, staged } = ctx;
     const beforeMap = (historyAction && historyAction.sumiPassive) ? historyAction.sumiPassive : new Map();
     const useH = !!(this.lastParams?.useHeightmap);
     const hSrc = this.lastParams?.heightSource || 'surface';
@@ -11757,6 +12024,7 @@ export class GpuSumiSolver {
         baseBgBytes: item.baseBytes,
         _bakedWarmth: bakedWarmth !== undefined ? !!bakedWarmth : true,
         warmth: bakedWarmth === false ? (warmth ?? 12) : 0,
+        colorMode: colorMode === 'rgb' ? 'rgb' : (item.existing?.colorMode || 'km'),
         useHeightmap: useH,
         heightSource: hSrc,
         chunkRevs: this._captureTileChunkRevs(engine, layer, item.tx * TILE_SIZE, item.ty * TILE_SIZE),
@@ -11955,6 +12223,7 @@ export class GpuSumiSolver {
       gl.uniform1i(this.locComp.u_unpremult, 1);
       gl.uniform1i(this.locComp.u_useHeightmap, activeParams.useHeightmap ? 1 : 0);
       gl.uniform1i(this.locComp.u_heightSource, activeParams.heightSource === 'composite' ? 2 : (activeParams.heightSource === 'layer' ? 1 : 0));
+      gl.uniform1i(this.locComp.u_rgbColorMode, (entry?.colorMode === 'rgb') ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       gl.readPixels(0, 0, compTr, compTr, gl.RGBA, gl.UNSIGNED_BYTE, view);
@@ -12026,6 +12295,9 @@ export class GpuSumiSolver {
   }
 
   clearPoreAndFiberLayers(engine, params = {}) {
+    if (this._smudgeActive && engine) {
+      this.endPassiveSmudge(engine);
+    }
     const activeParams = (params && Object.keys(params).length > 0) ? params : (this.lastParams || {});
     if (this.ready && this.active) {
       if (this.activeTiles.size > 0) {
@@ -12033,6 +12305,10 @@ export class GpuSumiSolver {
       } else {
         this.commitToChunks(engine, activeParams, true, true);
       }
+    } else if (engine) {
+      this.flushPendingChunkBackups();
+      this.flushPendingSyncs(engine);
+      this.flushPendingPacks();
     }
 
     const targetPid = engine?.currentProjectId || this.projectId || 'default';
@@ -12040,6 +12316,12 @@ export class GpuSumiSolver {
     this.cancel(engine, false);
     this.clearPassiveArchive(null, null, false);
     this._markPassiveChanged(targetPid);
+    this.lastParams = {};
+    if (this._strokeParamsBySeq) this._strokeParamsBySeq.clear();
+    if (this._strokeRecordBySeq) this._strokeRecordBySeq.clear();
+    this._activeSolverCount = 0;
+    this.simActiveFrames = 0;
+    this._activeWetCount = 0;
     if (this.gpuRenderer) {
       this.gpuRenderer._pendingSumiPores = null;
     }
@@ -12268,6 +12550,7 @@ export class GpuSumiSolver {
     this.tilePool = [];
     this.touchedChunks.clear();
     this._retireDryQueue.clear();
+    if (this._retireDryClusters) this._retireDryClusters.length = 0;
     this._probePboRing = [];
     this._packPboRing = [];
     this._packTexPool = [];

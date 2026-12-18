@@ -833,6 +833,31 @@ button:focus, input:focus, select:focus, .tool-btn:focus, .brutal-btn:focus, .mi
     border-right: 2px solid white;
 }
 
+.brutal-range.brutal-bar-range {
+    height: 14px;
+    background: linear-gradient(to right, black var(--fill, 0%), white var(--fill, 0%));
+    cursor: ew-resize;
+    padding: 0;
+}
+
+.brutal-range.brutal-bar-range::-webkit-slider-thumb {
+    appearance: none;
+    width: 2px;
+    height: 14px;
+    background: transparent;
+    border: none;
+    cursor: ew-resize;
+}
+
+.brutal-range.brutal-bar-range::-moz-range-thumb {
+    width: 2px;
+    height: 14px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    cursor: ew-resize;
+}
+
 .minimal-range.s-range {
     background: linear-gradient(to right, transparent calc(50% - 1px), black calc(50% - 1px), black calc(50% + 1px), transparent calc(50% + 1px));
     background-size: 100% 10px;
