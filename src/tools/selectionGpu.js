@@ -2,7 +2,8 @@ import {
     hasSelectionPerspective,
     computeUnitToNormQuadHomography,
     getSelectionOpList,
-    computeFloatingSelectionWorldBounds
+    computeFloatingSelectionWorldBounds,
+    buildBinaryMaskCanvasForPath
 } from './selection.js';
 import { captureLayerSnapshot } from '../engine/backupPool.js';
 import { LAYERS_COUNT } from '../constants.js';
@@ -220,6 +221,17 @@ void main() {
 }
 `;
 
+const SEL_CLIP_MASK_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 outColor;
+void main() {
+    float a = texture(u_tex, v_uv).a;
+    outColor = vec4(1.0, 1.0, 1.0, a >= 0.5 ? 1.0 : 0.0);
+}
+`;
+
 export class SelectionGpuRenderer {
     constructor(gpuRenderer) {
         this.gpu = gpuRenderer;
@@ -250,6 +262,8 @@ export class SelectionGpuRenderer {
         this.blitLocs = null;
         this.rectBlitProgram = null;
         this.rectBlitLocs = null;
+        this.clipMaskProgram = null;
+        this.clipMaskLocs = null;
         this.chunkFbo = null;
         this._worldReadBuf = null;
 
@@ -292,6 +306,16 @@ export class SelectionGpuRenderer {
                 u_tex: gl.getUniformLocation(this.rectBlitProgram, 'u_tex'),
                 u_opacity: gl.getUniformLocation(this.rectBlitProgram, 'u_opacity'),
                 u_bw: gl.getUniformLocation(this.rectBlitProgram, 'u_bw')
+            };
+        }
+        if (!this.clipMaskProgram) {
+            this.clipMaskProgram = this.gpu._createProgram(SEL_RECT_BLIT_VS, SEL_CLIP_MASK_FS);
+            if (!this.clipMaskProgram) return false;
+            this.clipMaskLocs = {
+                u_srcRect: gl.getUniformLocation(this.clipMaskProgram, 'u_srcRect'),
+                u_dstRect: gl.getUniformLocation(this.clipMaskProgram, 'u_dstRect'),
+                u_uvSubRect: gl.getUniformLocation(this.clipMaskProgram, 'u_uvSubRect'),
+                u_tex: gl.getUniformLocation(this.clipMaskProgram, 'u_tex')
             };
         }
 
@@ -738,7 +762,7 @@ export class SelectionGpuRenderer {
         };
     }
 
-    bakeSelectionIntoChunks(engine, sel, applyHistory) {
+    bakeSelectionIntoChunks(engine, sel, applyHistory, clipPath = null) {
         if (!engine || !sel || !(sel.originalCanvas || sel.canvas)) return false;
         const layer = engine.activeLayer;
         const queue = this.gpu && this.gpu.commitQueue;
@@ -859,6 +883,42 @@ export class SelectionGpuRenderer {
             const pixelExactBake = this._isPixelExactSel(sel) && (!engine.isStatic || Math.abs((engine.dpiScale || 1) - 1) < 1e-4);
             this._bindSrcTexWithFilter(pixelExactBake, false);
             gl.drawArrays(gl.TRIANGLES, 0, this.gridVertCount);
+
+            if (clipPath && this.clipMaskProgram) {
+                const clipScale = (rectW > 0) ? (pixW / rectW) : 1;
+                const maskCv = buildBinaryMaskCanvasForPath(clipPath, rectX, rectY, rectW, rectH, clipScale);
+                const maskTex = gl.createTexture();
+                if (maskTex) {
+                    gl.activeTexture(gl.TEXTURE0);
+                    gl.bindTexture(gl.TEXTURE_2D, maskTex);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, maskCv);
+                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+
+                    gl.disable(gl.DEPTH_TEST);
+                    gl.enable(gl.BLEND);
+                    gl.blendEquation(gl.FUNC_ADD);
+                    gl.blendFunc(gl.ZERO, gl.SRC_ALPHA);
+                    gl.useProgram(this.clipMaskProgram);
+                    gl.bindVertexArray(this.gpu.vao);
+                    gl.uniform4f(this.clipMaskLocs.u_srcRect, rectX, rectY, rectW, rectH);
+                    gl.uniform4f(this.clipMaskLocs.u_dstRect, rectX, rectY, rectW, rectH);
+                    gl.uniform4f(this.clipMaskLocs.u_uvSubRect, 0, 0, 1, 1);
+                    gl.uniform1i(this.clipMaskLocs.u_tex, 0);
+                    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+                    gl.bindTexture(gl.TEXTURE_2D, null);
+                    gl.deleteTexture(maskTex);
+                    gl.disable(gl.BLEND);
+                }
+                maskCv.width = 1;
+                maskCv.height = 1;
+            }
         };
 
         if (singleSharedBake) {
@@ -996,6 +1056,8 @@ export class SelectionGpuRenderer {
         this.blitLocs = null;
         this.rectBlitProgram = null;
         this.rectBlitLocs = null;
+        this.clipMaskProgram = null;
+        this.clipMaskLocs = null;
         this.chunkFbo = null;
         this.gridVao = null;
         this.gridVbo = null;
@@ -1022,6 +1084,7 @@ export class SelectionGpuRenderer {
             if (this.program) gl.deleteProgram(this.program);
             if (this.blitProgram) gl.deleteProgram(this.blitProgram);
             if (this.rectBlitProgram) gl.deleteProgram(this.rectBlitProgram);
+            if (this.clipMaskProgram) gl.deleteProgram(this.clipMaskProgram);
             if (this.chunkFbo) gl.deleteFramebuffer(this.chunkFbo);
             if (this.gridVao) gl.deleteVertexArray(this.gridVao);
             if (this.gridVbo) gl.deleteBuffer(this.gridVbo);

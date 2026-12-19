@@ -218,24 +218,158 @@ export function getCachedSelectionMaskTile(engine, tx, ty, pixelScale = 1) {
         canvas.height = ph;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         const bits = scaleKey === 1 ? new Uint8Array(total) : null;
-        if (bits) {
-            for (let p = 0, i = 3; p < total; p++, i += 4) {
-                if (d[i] >= 128) bits[p] = 1;
+        let binAny = false;
+        let binAll = true;
+        for (let p = 0, i = 0; p < total; p++, i += 4) {
+            if (d[i + 3] >= 128) {
+                d[i] = 255;
+                d[i + 1] = 255;
+                d[i + 2] = 255;
+                d[i + 3] = 255;
+                if (bits) bits[p] = 1;
+                binAny = true;
+            } else {
+                d[i] = 0;
+                d[i + 1] = 0;
+                d[i + 2] = 0;
+                d[i + 3] = 0;
+                binAll = false;
             }
         }
-        ctx.putImageData(img, 0, 0);
-        tile = {
-            allOutside: false,
-            allInside: false,
-            canvas,
-            bits,
-            pw,
-            ph
-        };
+        if (!binAny) {
+            tile = _EMPTY_MASK_TILE;
+        } else if (binAll) {
+            tile = {
+                allOutside: false,
+                allInside: true,
+                canvas: null,
+                bits: null,
+                pw,
+                ph
+            };
+        } else {
+            ctx.putImageData(img, 0, 0);
+            tile = {
+                allOutside: false,
+                allInside: false,
+                canvas,
+                bits,
+                pw,
+                ph
+            };
+        }
     }
 
     tileMap.set(key, tile);
     return tile;
+}
+
+function _thresholdMaskCanvasAlphaInPlace(ctx, w, h) {
+    if (!ctx || w <= 0 || h <= 0) return;
+    const img = ctx.getImageData(0, 0, w, h);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] >= 128) {
+            d[i] = 255;
+            d[i + 1] = 255;
+            d[i + 2] = 255;
+            d[i + 3] = 255;
+        } else {
+            d[i] = 0;
+            d[i + 1] = 0;
+            d[i + 2] = 0;
+            d[i + 3] = 0;
+        }
+    }
+    ctx.putImageData(img, 0, 0);
+}
+
+export function buildBinarySelectionMaskCanvas(engine, worldX, worldY, width, height, pixelScale = 1) {
+    const pw = Math.max(1, Math.round(width * pixelScale));
+    const ph = Math.max(1, Math.round(height * pixelScale));
+    const canvas = document.createElement('canvas');
+    canvas.width = pw;
+    canvas.height = ph;
+    const ctx = canvas.getContext('2d');
+    if (!engine || !engine.activeSelectionPath || width <= 0 || height <= 0) {
+        return canvas;
+    }
+    const b = getCachedSelectionBounds(engine);
+    if (!b || worldX + width <= b.minX || worldX >= b.maxX || worldY + height <= b.minY || worldY >= b.maxY) {
+        return canvas;
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = '#ffffff';
+    const tx0 = Math.floor(worldX / SEL_MASK_TILE_SIZE);
+    const tx1 = Math.floor((Math.max(worldX, worldX + width - 1e-4)) / SEL_MASK_TILE_SIZE);
+    const ty0 = Math.floor(worldY / SEL_MASK_TILE_SIZE);
+    const ty1 = Math.floor((Math.max(worldY, worldY + height - 1e-4)) / SEL_MASK_TILE_SIZE);
+    for (let ty = ty0; ty <= ty1; ty++) {
+        const wy = ty * SEL_MASK_TILE_SIZE;
+        for (let tx = tx0; tx <= tx1; tx++) {
+            const tile = getCachedSelectionMaskTile(engine, tx, ty, pixelScale);
+            if (tile.allOutside) continue;
+            const wx = tx * SEL_MASK_TILE_SIZE;
+            const dx0 = Math.round((wx - worldX) * pixelScale);
+            const dy0 = Math.round((wy - worldY) * pixelScale);
+            const dx1 = Math.round((wx + SEL_MASK_TILE_SIZE - worldX) * pixelScale);
+            const dy1 = Math.round((wy + SEL_MASK_TILE_SIZE - worldY) * pixelScale);
+            const ox0 = Math.max(0, dx0);
+            const oy0 = Math.max(0, dy0);
+            const ox1 = Math.min(pw, dx1);
+            const oy1 = Math.min(ph, dy1);
+            const ow = ox1 - ox0;
+            const oh = oy1 - oy0;
+            if (ow <= 0 || oh <= 0) continue;
+            if (tile.allInside) {
+                ctx.fillRect(ox0, oy0, ow, oh);
+            } else if (tile.canvas) {
+                ctx.drawImage(tile.canvas, ox0 - dx0, oy0 - dy0, ow, oh, ox0, oy0, ow, oh);
+            }
+        }
+    }
+    ctx.restore();
+    return canvas;
+}
+
+export function buildBinaryMaskCanvasForPath(path, worldX, worldY, width, height, pixelScale = 1) {
+    const pw = Math.max(1, Math.round(width * pixelScale));
+    const ph = Math.max(1, Math.round(height * pixelScale));
+    const canvas = document.createElement('canvas');
+    canvas.width = pw;
+    canvas.height = ph;
+    if (!path || width <= 0 || height <= 0) return canvas;
+    const tempEngine = {
+        activeSelectionPath: path,
+        _selectionVersion: 1,
+        _selMaskCache: null
+    };
+    const b = getCachedSelectionBounds(tempEngine);
+    if (!b || worldX + width <= b.minX || worldX >= b.maxX || worldY + height <= b.minY || worldY >= b.maxY) {
+        return canvas;
+    }
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.save();
+    ctx.setTransform(pw / width, 0, 0, ph / height, 0, 0);
+    drawSelectionMask(ctx, path, worldX, worldY, width, height);
+    ctx.restore();
+    _thresholdMaskCanvasAlphaInPlace(ctx, pw, ph);
+    return canvas;
+}
+
+export function applyBinaryMaskForPathToCtx(path, dstCtx, worldX, worldY, dstX, dstY, width, height, pixelScale = 1, op = 'destination-in') {
+    if (!path || !dstCtx || width <= 0 || height <= 0) return true;
+    const maskCanvas = buildBinaryMaskCanvasForPath(path, worldX, worldY, width / pixelScale, height / pixelScale, pixelScale);
+    dstCtx.save();
+    dstCtx.setTransform(1, 0, 0, 1, 0, 0);
+    dstCtx.imageSmoothingEnabled = false;
+    dstCtx.globalAlpha = 1.0;
+    dstCtx.globalCompositeOperation = op;
+    dstCtx.drawImage(maskCanvas, 0, 0, maskCanvas.width, maskCanvas.height, dstX, dstY, width, height);
+    dstCtx.restore();
+    return true;
 }
 
 export function doesBoxIntersectSelection(engine, minX, minY, maxX, maxY, _pixelScale = 1) {
@@ -412,8 +546,7 @@ function _applyPathSelectionMaskOnly(engine, dstCtx, worldX, worldY, dstX, dstY,
     dstCtx.beginPath();
     dstCtx.rect(dstX, dstY, width, height);
     dstCtx.clip();
-    dstCtx.imageSmoothingEnabled = true;
-    dstCtx.imageSmoothingQuality = 'high';
+    dstCtx.imageSmoothingEnabled = false;
     dstCtx.globalAlpha = 1.0;
 
     for (let i = 0; i < tiles.length; i++) {
@@ -538,8 +671,7 @@ export function getCachedGpuSelectionMask(engine, maxDim = 2048) {
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, cw, ch);
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
+        ctx.imageSmoothingEnabled = false;
         const tx0 = Math.floor(rx / SEL_MASK_TILE_SIZE);
         const tx1 = Math.floor((rx + rw - 1) / SEL_MASK_TILE_SIZE);
         const ty0 = Math.floor(ry / SEL_MASK_TILE_SIZE);
@@ -574,11 +706,11 @@ export function getCachedGpuSelectionMask(engine, maxDim = 2048) {
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, cw, ch);
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
+        ctx.imageSmoothingEnabled = false;
         ctx.scale(cw / rw, ch / rh);
         drawSelectionMask(ctx, cache.pathRef, rx, ry);
         ctx.restore();
+        _thresholdMaskCanvasAlphaInPlace(ctx, cw, ch);
     }
 
     const result = {
@@ -1240,10 +1372,17 @@ function _computeTransformedMaskSubpath(sub, sel) {
         const skewX = sel.skewX || 0;
         const skewY = sel.skewY || 0;
         const rot = sel.rotation || 0;
+        const isMaskExact = Math.abs(scX - 1) <= 1e-4 &&
+            Math.abs(scY - 1) <= 1e-4 &&
+            Math.abs(rot) <= 1e-5 &&
+            Math.abs(skewX) <= 1e-5 &&
+            Math.abs(skewY) <= 1e-5;
         const origW = sel.width || (sel.originalCanvas || sel.canvas)?.width || sw;
         const origH = sel.height || (sel.originalCanvas || sel.canvas)?.height || sh;
         const pivotX = sel.x + origW * 0.5;
         const pivotY = sel.y + origH * 0.5;
+        ctx.imageSmoothingEnabled = !isMaskExact;
+        if (!isMaskExact) ctx.imageSmoothingQuality = 'high';
         ctx.translate(pivotX, pivotY);
         ctx.rotate(rot);
         ctx.transform(1, skewY, skewX, 1, 0, 0);
@@ -3603,16 +3742,9 @@ export function invertSelection(engine) {
     mctx.fillStyle = '#ffffff';
     mctx.fillRect(0, 0, bw, bh);
     if (engine.activeSelectionPath) {
-        const cutMask = document.createElement('canvas');
-        cutMask.width = bw;
-        cutMask.height = bh;
-        const cutCtx = cutMask.getContext('2d');
-        cutCtx.imageSmoothingEnabled = true;
-        cutCtx.imageSmoothingQuality = 'high';
-        drawSelectionMask(cutCtx, engine.activeSelectionPath, bx0, by0);
+        const cutMask = buildBinarySelectionMaskCanvas(engine, bx0, by0, bw, bh, 1);
         mctx.save();
-        mctx.imageSmoothingEnabled = true;
-        mctx.imageSmoothingQuality = 'high';
+        mctx.imageSmoothingEnabled = false;
         mctx.globalCompositeOperation = 'destination-out';
         mctx.drawImage(cutMask, 0, 0);
         mctx.restore();
@@ -3844,6 +3976,21 @@ export function applySelection(engine) {
     const hasSkew = Math.abs(skewX) > 1e-4 || Math.abs(skewY) > 1e-4;
     const hasPersp = hasSelectionPerspective(sel);
     const hasBaseOps = Array.isArray(sel.baseOps) && sel.baseOps.length > 0;
+    const isPixelExact = !hasWarp && !hasSkew && !hasPersp && !hasBaseOps &&
+        Math.abs(scX - 1) <= 1e-4 &&
+        Math.abs(scY - 1) <= 1e-4 &&
+        Math.abs(rot) <= 1e-5;
+    if (isPixelExact) {
+        // Snap sel.x/sel.y ONCE so pixels, Sumi-e pores, and keptPath share the exact same integer grid!
+        sel.x = Math.round(sel.x);
+        sel.y = Math.round(sel.y);
+    }
+
+    // Transform selection contour BEFORE baking so newly baked pixels are clipped to the exact keptPath mask!
+    const keptPath = (selectionSettings.keepAfterApply && sel.sourcePath)
+        ? transformSelectionPath(sel.sourcePath, sel)
+        : null;
+
     const applyHistory = new Map();
     const sumiSolver = engine.gpuRenderer && engine.gpuRenderer.sumiSolver;
     const sumiApplyPre = (
@@ -3854,10 +4001,47 @@ export function applySelection(engine) {
         ? sumiSolver.prepareApplySelectionPores(engine, engine.activeLayer, sel)
         : null;
 
+    const compositeMaskedToChunk = (chunk, id, ox, oy, ow, oh, drawFn, useSmoothing = true) => {
+        const ctx = chunk.ctxs[engine.activeLayer];
+        const lx = engine.isStatic ? -engine.staticWidth / 2 : Number(id.split(',')[0]) * engine.chunkSize;
+        const ly = engine.isStatic ? -engine.staticHeight / 2 : Number(id.split(',')[1]) * engine.chunkSize;
+        const rx = Math.floor(ox);
+        const ry = Math.floor(oy);
+        const rw = Math.max(1, Math.ceil(ox + ow) - rx);
+        const rh = Math.max(1, Math.ceil(oy + oh) - ry);
+        if (!keptPath) {
+            ctx.save();
+            ctx.globalAlpha = op;
+            drawFn(ctx, lx, ly);
+            ctx.restore();
+            return;
+        }
+        const scale = engine.isStatic ? (engine.dpiScale || 1) : 1;
+        const pw = Math.max(1, Math.round(rw * scale));
+        const ph = Math.max(1, Math.round(rh * scale));
+        const tmp = document.createElement('canvas');
+        tmp.width = pw;
+        tmp.height = ph;
+        const tCtx = tmp.getContext('2d');
+        tCtx.save();
+        tCtx.setTransform(pw / rw, 0, 0, ph / rh, 0, 0);
+        tCtx.globalAlpha = op;
+        drawFn(tCtx, rx, ry);
+        tCtx.restore();
+        applyBinaryMaskForPathToCtx(keptPath, tCtx, rx, ry, 0, 0, pw, ph, scale, 'destination-in');
+        ctx.save();
+        ctx.imageSmoothingEnabled = useSmoothing && scale !== 1;
+        ctx.globalAlpha = 1.0;
+        ctx.drawImage(tmp, 0, 0, pw, ph, rx - lx, ry - ly, rw, rh);
+        ctx.restore();
+        tmp.width = 1;
+        tmp.height = 1;
+    };
+
     // Fast seamless GPU bake path when pin-warped, skewed, perspectived, or multi-step rebased
     const selGpu = engine.gpuRenderer && engine.gpuRenderer.selectionGpu;
     if ((hasWarp || hasSkew || hasPersp || hasBaseOps) && selGpu) {
-        const bakedToChunks = selGpu.bakeSelectionIntoChunks?.(engine, sel, applyHistory);
+        const bakedToChunks = selGpu.bakeSelectionIntoChunks?.(engine, sel, applyHistory, keptPath);
         if (!bakedToChunks) {
             const baked = selGpu.bakeSelectionWorldCanvas(engine, sel);
             if (baked && baked.canvas) {
@@ -3866,25 +4050,30 @@ export function applySelection(engine) {
                 const startCY = engine.isStatic ? 0 : Math.floor(worldY / engine.chunkSize);
                 const endCX = engine.isStatic ? 0 : Math.floor((worldX + worldW) / engine.chunkSize);
                 const endCY = engine.isStatic ? 0 : Math.floor((worldY + worldH) / engine.chunkSize);
+                const exactBaked = bakedCanvas.width === worldW && bakedCanvas.height === worldH;
 
                 for (let cx = startCX; cx <= endCX; cx++) {
                     for (let cy = startCY; cy <= endCY; cy++) {
                         const id = `${cx},${cy}`;
                         const chunk = engine._getChunk(cx, cy);
-                        const ctx = chunk.ctxs[engine.activeLayer];
                         const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
                         const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
                         if (!applyHistory.has(id)) {
                             applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
                         }
-                        ctx.save();
-                        const exactBaked = bakedCanvas.width === worldW && bakedCanvas.height === worldH;
-                        ctx.imageSmoothingEnabled = !exactBaked;
-                        if (!exactBaked) ctx.imageSmoothingQuality = 'high';
-                        ctx.globalAlpha = 1.0; // opacity already baked cleanly in world FBO
-                        ctx.drawImage(bakedCanvas, worldX - lx, worldY - ly, worldW, worldH);
-                        ctx.restore();
-                        engine._markDirty(id, engine.activeLayer);
+                        const ox = Math.max(worldX, lx);
+                        const oy = Math.max(worldY, ly);
+                        const ow = Math.min(worldX + worldW, lx + chunk.width) - ox;
+                        const oh = Math.min(worldY + worldH, ly + chunk.height) - oy;
+                        if (ow > 0 && oh > 0) {
+                            compositeMaskedToChunk(chunk, id, ox, oy, ow, oh, (targetCtx, oxBase, oyBase) => {
+                                targetCtx.imageSmoothingEnabled = !exactBaked;
+                                if (!exactBaked) targetCtx.imageSmoothingQuality = 'high';
+                                targetCtx.globalAlpha = 1.0; // opacity already baked cleanly in world FBO
+                                targetCtx.drawImage(bakedCanvas, worldX - oxBase, worldY - oyBase, worldW, worldH);
+                            }, !exactBaked);
+                            engine._markDirty(id, engine.activeLayer);
+                        }
                     }
                 }
                 bakedCanvas.width = 1;
@@ -3902,18 +4091,22 @@ export function applySelection(engine) {
             for (let cy = startCY; cy <= endCY; cy++) {
                 const id = `${cx},${cy}`;
                 const chunk = engine._getChunk(cx, cy);
-                const ctx = chunk.ctxs[engine.activeLayer];
                 const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
                 const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
                 if (!applyHistory.has(id)) {
                     applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
                 }
-                ctx.save();
-                ctx.globalAlpha = op;
-                ctx.translate(-lx, -ly);
-                _drawCanvasSelectionMesh(ctx, sel.originalCanvas || sel.canvas, sel, 20);
-                ctx.restore();
-                engine._markDirty(id, engine.activeLayer);
+                const ox = Math.max(wb.minX, lx);
+                const oy = Math.max(wb.minY, ly);
+                const ow = Math.min(wb.maxX, lx + chunk.width) - ox;
+                const oh = Math.min(wb.maxY, ly + chunk.height) - oy;
+                if (ow > 0 && oh > 0) {
+                    compositeMaskedToChunk(chunk, id, ox, oy, ow, oh, (targetCtx, oxBase, oyBase) => {
+                        targetCtx.translate(-oxBase, -oyBase);
+                        _drawCanvasSelectionMesh(targetCtx, sel.originalCanvas || sel.canvas, sel, 20);
+                    }, true);
+                    engine._markDirty(id, engine.activeLayer);
+                }
             }
         }
     } else if (hasPersp) {
@@ -3947,18 +4140,22 @@ export function applySelection(engine) {
             for (let cy = startCY; cy <= endCY; cy++) {
                 const id = `${cx},${cy}`;
                 const chunk = engine._getChunk(cx, cy);
-                const ctx = chunk.ctxs[engine.activeLayer];
                 const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
                 const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
                 if (!applyHistory.has(id)) {
                     applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
                 }
-                ctx.save();
-                ctx.globalAlpha = op;
-                ctx.translate(-lx, -ly);
-                _drawCanvasQuadPerspective(ctx, sel.canvas, sel, worldPivotX, worldPivotY);
-                ctx.restore();
-                engine._markDirty(id, engine.activeLayer);
+                const ox = Math.max(minWX, lx);
+                const oy = Math.max(minWY, ly);
+                const ow = Math.min(maxWX, lx + chunk.width) - ox;
+                const oh = Math.min(maxWY, ly + chunk.height) - oy;
+                if (ow > 0 && oh > 0) {
+                    compositeMaskedToChunk(chunk, id, ox, oy, ow, oh, (targetCtx, oxBase, oyBase) => {
+                        targetCtx.translate(-oxBase, -oyBase);
+                        _drawCanvasQuadPerspective(targetCtx, sel.canvas, sel, worldPivotX, worldPivotY);
+                    }, true);
+                    engine._markDirty(id, engine.activeLayer);
+                }
             }
         }
     } else {
@@ -3966,17 +4163,15 @@ export function applySelection(engine) {
         const sin = Math.abs(Math.sin(rot));
         const bbW = (sel.canvas.width * scX * (1 + Math.abs(skewX)) * cos + sel.canvas.height * scY * (1 + Math.abs(skewY)) * sin);
         const bbH = (sel.canvas.width * scX * (1 + Math.abs(skewX)) * sin + sel.canvas.height * scY * (1 + Math.abs(skewY)) * cos);
+        const bbMinX = sel.x + selW / 2 - bbW / 2;
+        const bbMinY = sel.y + selH / 2 - bbH / 2;
+        const bbMaxX = sel.x + selW / 2 + bbW / 2;
+        const bbMaxY = sel.y + selH / 2 + bbH / 2;
 
-        const startCX = engine.isStatic ? 0 : Math.floor((sel.x + selW / 2 - bbW / 2) / engine.chunkSize);
-        const startCY = engine.isStatic ? 0 : Math.floor((sel.y + selH / 2 - bbH / 2) / engine.chunkSize);
-        const endCX = engine.isStatic ? 0 : Math.floor((sel.x + selW / 2 + bbW / 2) / engine.chunkSize);
-        const endCY = engine.isStatic ? 0 : Math.floor((sel.y + selH / 2 + bbH / 2) / engine.chunkSize);
-
-        const isPixelExact = Math.abs(scX - 1) <= 1e-4 &&
-            Math.abs(scY - 1) <= 1e-4 &&
-            Math.abs(rot) <= 1e-5 &&
-            Math.abs(skewX) <= 1e-5 &&
-            Math.abs(skewY) <= 1e-5;
+        const startCX = engine.isStatic ? 0 : Math.floor(bbMinX / engine.chunkSize);
+        const startCY = engine.isStatic ? 0 : Math.floor(bbMinY / engine.chunkSize);
+        const endCX = engine.isStatic ? 0 : Math.floor(bbMaxX / engine.chunkSize);
+        const endCY = engine.isStatic ? 0 : Math.floor(bbMaxY / engine.chunkSize);
         const drawX = Math.round(sel.x);
         const drawY = Math.round(sel.y);
 
@@ -3984,7 +4179,6 @@ export function applySelection(engine) {
             for (let cy = startCY; cy <= endCY; cy++) {
                 const id = `${cx},${cy}`;
                 const chunk = engine._getChunk(cx, cy);
-                const ctx = chunk.ctxs[engine.activeLayer];
                 const lx = engine.isStatic ? -engine.staticWidth / 2 : cx * engine.chunkSize;
                 const ly = engine.isStatic ? -engine.staticHeight / 2 : cy * engine.chunkSize;
 
@@ -3992,41 +4186,40 @@ export function applySelection(engine) {
                     applyHistory.set(id, captureLayerSnapshot(engine, chunk, engine.activeLayer));
                 }
 
-                ctx.save();
-                ctx.globalAlpha = op;
-                if (isPixelExact) {
-                    ctx.imageSmoothingEnabled = false;
-                    const ox = drawX - lx;
-                    const oy = drawY - ly;
-                    if (sel.mirrorX || sel.mirrorY) {
-                        ctx.translate(ox + (sel.mirrorX ? sel.canvas.width : 0), oy + (sel.mirrorY ? sel.canvas.height : 0));
-                        ctx.scale(sel.mirrorX ? -1 : 1, sel.mirrorY ? -1 : 1);
-                        ctx.drawImage(sel.canvas, 0, 0);
-                    } else {
-                        ctx.drawImage(sel.canvas, ox, oy);
-                    }
-                } else {
-                    ctx.imageSmoothingEnabled = true;
-                    ctx.imageSmoothingQuality = 'high';
-                    const worldPivotX = sel.x + selW / 2;
-                    const worldPivotY = sel.y + selH / 2;
-                    ctx.translate(worldPivotX - lx, worldPivotY - ly);
-                    if (rot) ctx.rotate(rot);
-                    if (skewX || skewY) ctx.transform(1, skewY, skewX, 1, 0, 0);
-                    ctx.scale(scX * (sel.mirrorX ? -1 : 1), scY * (sel.mirrorY ? -1 : 1));
-                    ctx.drawImage(sel.canvas, -sel.canvas.width / 2, -sel.canvas.height / 2);
+                const ox = Math.max(isPixelExact ? drawX : bbMinX, lx);
+                const oy = Math.max(isPixelExact ? drawY : bbMinY, ly);
+                const ow = Math.min(isPixelExact ? (drawX + sel.canvas.width) : bbMaxX, lx + chunk.width) - ox;
+                const oh = Math.min(isPixelExact ? (drawY + sel.canvas.height) : bbMaxY, ly + chunk.height) - oy;
+                if (ow > 0 && oh > 0) {
+                    compositeMaskedToChunk(chunk, id, ox, oy, ow, oh, (targetCtx, oxBase, oyBase) => {
+                        if (isPixelExact) {
+                            targetCtx.imageSmoothingEnabled = false;
+                            const px = drawX - oxBase;
+                            const py = drawY - oyBase;
+                            if (sel.mirrorX || sel.mirrorY) {
+                                targetCtx.translate(px + (sel.mirrorX ? sel.canvas.width : 0), py + (sel.mirrorY ? sel.canvas.height : 0));
+                                targetCtx.scale(sel.mirrorX ? -1 : 1, sel.mirrorY ? -1 : 1);
+                                targetCtx.drawImage(sel.canvas, 0, 0);
+                            } else {
+                                targetCtx.drawImage(sel.canvas, px, py);
+                            }
+                        } else {
+                            targetCtx.imageSmoothingEnabled = true;
+                            targetCtx.imageSmoothingQuality = 'high';
+                            const worldPivotX = sel.x + selW / 2;
+                            const worldPivotY = sel.y + selH / 2;
+                            targetCtx.translate(worldPivotX - oxBase, worldPivotY - oyBase);
+                            if (rot) targetCtx.rotate(rot);
+                            if (skewX || skewY) targetCtx.transform(1, skewY, skewX, 1, 0, 0);
+                            targetCtx.scale(scX * (sel.mirrorX ? -1 : 1), scY * (sel.mirrorY ? -1 : 1));
+                            targetCtx.drawImage(sel.canvas, -sel.canvas.width / 2, -sel.canvas.height / 2);
+                        }
+                    }, !isPixelExact);
+                    engine._markDirty(id, engine.activeLayer);
                 }
-                ctx.restore();
-
-                engine._markDirty(id, engine.activeLayer);
             }
         }
     }
-
-    // Transform selection contour so it stays active as a Trafaret / Stencil after APPLY!
-    const keptPath = (selectionSettings.keepAfterApply && sel.sourcePath)
-        ? transformSelectionPath(sel.sourcePath, sel)
-        : null;
 
     const applyAction = {
         type: 'stroke',
