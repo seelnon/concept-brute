@@ -2209,6 +2209,14 @@ export class Engine {
       if (this.chunks.has(id)) {
           const chunk = this.chunks.get(id);
           if (chunk.isEmpty) chunk.isEmpty[layer] = isEmpty;
+          if (!chunk._knownNonEmpty) chunk._knownNonEmpty = new Array(LAYERS_COUNT).fill(false);
+          if (!chunk._needsEmptyCheck) chunk._needsEmptyCheck = new Array(LAYERS_COUNT).fill(false);
+          if (isEmpty) {
+              chunk._knownNonEmpty[layer] = false;
+              chunk._needsEmptyCheck[layer] = false;
+          } else {
+              chunk._needsEmptyCheck[layer] = true;
+          }
           if (!chunk.gpuDirtyRects) chunk.gpuDirtyRects = new Array(LAYERS_COUNT).fill(null);
           if (chunk.gpuDirty && (!keepGpuClean || !chunk.gpuTextures || !chunk.gpuTextures[layer])) {
               const wasAlreadyDirty = !!chunk.gpuDirty[layer];

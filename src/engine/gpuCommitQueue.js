@@ -397,20 +397,43 @@ export class GpuAsyncCommitQueue {
     const ctx = chunk && chunk.ctxs ? chunk.ctxs[layer] : null;
     if (!ctx || !canvas || canvas.width <= 0 || canvas.height <= 0) return;
 
-    const scratchCanvas = this.putReadBytesToScratch(u8, w, h);
-    const rx = job.rx | 0;
-    const ry = job.ry | 0;
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.beginPath();
-    ctx.rect(0, 0, canvas.width, canvas.height);
-    ctx.clip();
-    ctx.globalAlpha = 1.0;
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(rx, ry, w, h);
-    ctx.drawImage(scratchCanvas, 0, 0, w, h, rx, ry, w, h);
-    ctx.restore();
+    // Fast alpha scan on the already-cached Uint8Array tile before writing (zero extra readback!)
+    const byteLen = w * h * 4;
+    let hasAlpha = false;
+    for (let i = 3; i < byteLen; i += 4) {
+      if (u8[i] !== 0) {
+        hasAlpha = true;
+        break;
+      }
+    }
+    if (chunk) {
+      const layerCount = (chunk.canvases && chunk.canvases.length) || 8;
+      if (!chunk._knownNonEmpty) chunk._knownNonEmpty = new Array(layerCount).fill(false);
+      if (!chunk._needsEmptyCheck) chunk._needsEmptyCheck = new Array(layerCount).fill(false);
+      if (hasAlpha) {
+        if (chunk.isEmpty) chunk.isEmpty[layer] = false;
+        chunk._knownNonEmpty[layer] = true;
+        chunk._needsEmptyCheck[layer] = false;
+      } else {
+        // One empty tile doesn't prove the whole chunk is empty; flag lazy worker check on save.
+        chunk._needsEmptyCheck[layer] = true;
+        chunk._knownNonEmpty[layer] = false;
+      }
+    }
+
+    // Write directly into the target Canvas2D via putImageData (skips scratchCanvas drawImage + clearRect!)
+    const { imgData } = this._ensureScratch();
+    const dst = imgData.data;
+    if (w === TILE_SIZE && h === TILE_SIZE) {
+      dst.set(u8.subarray(0, TILE_BYTES));
+    } else {
+      const rowBytes = w * 4;
+      for (let row = 0; row < h; row++) {
+        const sOff = row * rowBytes;
+        dst.set(u8.subarray(sOff, sOff + rowBytes), row * TILE_SIZE * 4);
+      }
+    }
+    ctx.putImageData(imgData, job.rx | 0, job.ry | 0, 0, 0, w, h);
     if (chunk._cachedOffscreenImageData) {
       chunk._cachedOffscreenImageData[layer] = null;
     }
@@ -1628,6 +1651,28 @@ export class GpuAsyncCommitQueue {
     return false;
   }
 
+  // Non-blocking drain first, then wait/drain ONLY up to the last matching FIFO entry
+  // so unrelated trailing PBOs remain in flight asynchronously.
+  _drainInFlightUpTo(gl, targetEngine, matchFn) {
+    if (this._inFlight.length === 0) return false;
+    let drainedAny = this._drainSignaledCommits(gl, targetEngine, 0, 0);
+    let lastIdx = -1;
+    for (let i = this._inFlight.length - 1; i >= 0; i--) {
+      if (matchFn(this._inFlight[i])) {
+        lastIdx = i;
+        break;
+      }
+    }
+    if (lastIdx === -1) return drainedAny;
+    gl.finish();
+    for (let i = 0; i <= lastIdx; i++) {
+      const entry = this._inFlight.shift();
+      this._completeInFlightEntry(gl, targetEngine, entry);
+      drainedAny = true;
+    }
+    return drainedAny;
+  }
+
   flushForChunk(engine, cx, cy, layer, projId = null) {
     if (!this.hasPending()) return false;
     const targetEngine = engine || (this.gpuRenderer ? this.gpuRenderer.engine : null);
@@ -1676,14 +1721,13 @@ export class GpuAsyncCommitQueue {
 
     let didWork = false;
     try {
-      // 1. If any in-flight PBO touches this chunk, finish & drain in-flight jobs in FIFO order
+      // 1. Drain only up through the last matching in-flight entry (preserves trailing async PBOs!)
       if (hasInFlightMatch) {
-        gl.finish();
-        while (this._inFlight.length > 0) {
-          const entry = this._inFlight.shift();
-          this._completeInFlightEntry(gl, targetEngine, entry);
-          didWork = true;
-        }
+        didWork = this._drainInFlightUpTo(
+          gl,
+          targetEngine,
+          (entry) => this._jobMatchesChunk(entry.job, cxCyKey, layer, pid)
+        ) || didWork;
       }
 
       // 2. Drain ONLY matching pending jobs in FIFO order, leaving other chunks queued asynchronously
@@ -1753,11 +1797,11 @@ export class GpuAsyncCommitQueue {
       }
     }
     if (hasInFlightMatch) {
-      gl.finish();
-      while (this._inFlight.length > 0) {
-        const entry = this._inFlight.shift();
-        this._completeInFlightEntry(gl, targetEngine, entry);
-      }
+      this._drainInFlightUpTo(
+        gl,
+        targetEngine,
+        (entry) => this._jobHasOwner(entry.job, owner) && (!predicate || predicate(entry.job))
+      );
     }
 
     if (this._pending.length > 0 && this.hasPendingForOwner(owner)) {
@@ -1805,11 +1849,11 @@ export class GpuAsyncCommitQueue {
       }
     }
     if (hasKeepInFlight) {
-      gl.finish();
-      while (this._inFlight.length > 0) {
-        const entry = this._inFlight.shift();
-        this._completeInFlightEntry(gl, targetEngine, entry);
-      }
+      this._drainInFlightUpTo(
+        gl,
+        targetEngine,
+        (entry) => !entry.discarded && this._jobHasOwner(entry.job, owner) && (!keepPredicate || keepPredicate(entry.job))
+      );
     }
 
     if (this._pending.length > 0 && this.hasPendingForOwner(owner)) {
@@ -1872,11 +1916,11 @@ export class GpuAsyncCommitQueue {
       }
     }
     if (hasInFlightProj) {
-      gl.finish();
-      while (this._inFlight.length > 0) {
-        const entry = this._inFlight.shift();
-        this._completeInFlightEntry(gl, targetEngine, entry);
-      }
+      this._drainInFlightUpTo(
+        gl,
+        targetEngine,
+        (entry) => entry.job.projId === projId
+      );
     }
 
     if (this._pending.length > 0) {
