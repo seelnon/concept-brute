@@ -48,15 +48,6 @@ import { TipBranchesController } from './tipBranchesUi.js';
 import { KeybindsManager } from './keybinds.js';
 import { KeybindsModalController } from './keybindsUi.js';
 
-// Optional standalone tool hook: auto-hide & skip if oil_exploration folder is absent.
-const _oilLabBtn = document.getElementById('btn-oil-lab');
-const _oilLabMod = import.meta.glob('./tools/oil_exploration/launcher.js', { eager: true })['./tools/oil_exploration/launcher.js'];
-if (_oilLabMod) {
-  _oilLabBtn?.classList.remove('hidden');
-} else {
-  _oilLabBtn?.remove();
-}
-
 const FLUID_SUBTOOLS = ['fluid', 'oil', 'spatula', 'blender', 'scraper'];
 const DRY_SUBTOOLS = ['charcoal', 'graphite', 'wax', 'smudge', 'eraser'];
 const SUMI_SUBTOOLS = ['draw', 'water', 'blow', 'dry', 'eraser'];
